@@ -56,7 +56,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-alerts` | mdadm and smartd report through hb-notify, no mail server needed |
 | `hb-backup` | restic from a read-only btrfs snapshot, plus a state dump for rebuilding; each run notes what it covered (missing paths, live reads, mounts and subvolumes left out) |
 | `hb-dump` | the cluster's databases dumped by their own tools before each backup: every running container from the images `backup.dumps` names, on any node, and with `each` every database in it, one file each; a dump that fails shows in the check, and so does a database container no rule covers |
-| `hb-restore` | files back from the backup (into a folder, or over the live ones after a yes), and a quarterly drill that restores a random sample and compares it byte for byte with the live files |
+| `hb-restore` | files back from the backup (into a folder, or over the live ones after a yes), and a quarterly drill that restores a random sample and compares it byte for byte with the live files, and loads the Postgres dumps `restore.dumps` names into a throwaway Postgres; every drill's result is kept |
 | `hb-clean` | build output in idle projects, stale caches, Docker leftovers; dry-run first. Measures the image registry, never cleans it |
 | `hb-disk` | what's eating the disk: the biggest folders, what grew since last week, big folders nobody has touched in a month; reports only |
 | `hb-inventory` | the state dump a rebuild needs (packages, snaps, accounts, units, every Kubernetes object you made, ...), written before each backup, and what changed since the one before: new packages, accounts, listening ports, SSH keys, sudoers, firewall rules, Kubernetes objects (in the morning digest) |

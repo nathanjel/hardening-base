@@ -98,6 +98,7 @@ DEFAULTS = {
         "max_file_mb": 200,
         "must_have": ["/etc/hb/hb.toml", "/var/lib/hb/state"],
         "drill_days": 92,
+        "dumps": [],            # dumps (as hb dump names them) the drill loads into a throwaway Postgres
     },
     "rebuild": {
         # copied from the snapshot's /etc and /usr/local where the box has none

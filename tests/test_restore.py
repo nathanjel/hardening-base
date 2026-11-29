@@ -1,4 +1,8 @@
-"""hb-restore: the drill against a real restic repository in a temp folder, and getting files back."""
+"""hb-restore: the drill against a real restic repository in a temp folder, getting files back, and
+the drill's throwaway Postgres (against a kubectl stand-in)."""
+import io
+import contextlib
+import json
 import os
 import random
 import shutil
@@ -19,6 +23,184 @@ def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(data)
+
+
+# kubectl: logs each call; `get namespace` prints {d}/ns (NotFound without it); `get pod` prints
+# {d}/pod-reason; `delete namespace` removes {d}/ns (fails with {d}/ns-stuck); `apply` keeps its
+# input as apply-N.json (fails with apply-fail); `wait` fails with never-ready; `exec -i` keeps its
+# input as in-N; the existence query prints 1 with db-there, the count query {d}/counts (else
+# "3 42"); a load into database DB fails with loadfail-DB.
+KUBECTL = """#!/bin/sh
+d={d}
+echo "$*" >> "$d/log"
+case "$1" in
+  get) if [ "$2" = namespace ]; then
+         [ -e "$d/ns" ] && {{ cat "$d/ns"; exit 0; }}
+         echo 'Error from server (NotFound): namespaces "hb-restore-drill" not found' >&2; exit 1
+       fi
+       cat "$d/pod-reason" 2>/dev/null; exit 0 ;;
+  delete) if [ "$2" = namespace ]; then
+            [ -e "$d/ns-stuck" ] && {{ echo "error: timed out waiting for the condition" >&2; exit 1; }}
+            rm -f "$d/ns"
+          fi; exit 0 ;;
+  apply) n=$(ls "$d" | grep -c '^apply-'); cat > "$d/apply-$n.json"
+         [ -e "$d/apply-fail" ] && {{ echo 'Error: pods "restore-0" is forbidden: violates PodSecurity' >&2; exit 1; }}; exit 0 ;;
+  wait) [ -e "$d/never-ready" ] && {{ echo "error: timed out waiting for the condition on pods/restore-0" >&2; exit 1; }}; exit 0 ;;
+  exec) [ "$2" = -i ] && {{ n=$(ls "$d" | grep -c '^in-'); cat > "$d/in-$n"; }}
+        db=""; prev=""; for a in "$@"; do [ "$prev" = -d ] && db="$a"; prev="$a"; done
+        case "$*" in
+          *"SELECT 1 FROM pg_database"*) [ -e "$d/db-there" ] && echo 1; exit 0 ;;
+          *"CREATE DATABASE"*) exit 0 ;;
+          *"information_schema.tables"*) cat "$d/counts" 2>/dev/null || echo "3 42"; exit 0 ;;
+        esac
+        [ -e "$d/loadfail-$db" ] && {{ echo 'psql:<stdin>:12: ERROR:  relation "x" does not exist' >&2; exit 3; }}
+        exit 0 ;;
+esac
+"""
+APP = "shop/postgres-0/postgres/app.sql"
+CRM = "shop/postgres-0/postgres/crm.sql"
+
+
+def fake_kubectl(testcase):
+    """A kubectl stand-in in a temp folder, for restore.KUBECTL; returns the folder."""
+    d = tempfile.mkdtemp()
+    testcase.addCleanup(shutil.rmtree, d, True)
+    with open(f"{d}/kubectl", "w") as f:
+        f.write(KUBECTL.format(d=d))
+    os.chmod(f"{d}/kubectl", 0o755)
+    testcase.addCleanup(setattr, restore, "KUBECTL", restore.KUBECTL)
+    restore.KUBECTL = [f"{d}/kubectl"]
+    return d
+
+
+def dump_tree(root, entries, files):
+    """A restored tree under root: hb dump's folder with its record and the files."""
+    folder = root + restore.dumps_folder()
+    write(os.path.join(folder, "hb-dump.json"), json.dumps({"ts": 1, "dumps": entries}).encode())
+    for key, data in files.items():
+        write(os.path.join(folder, key), data)
+
+
+GOOD = {APP: {"image": "postgres:17-bookworm", "name": "app", "ok": True},
+        CRM: {"image": "postgres:17-bookworm", "name": "crm", "ok": True}}
+FILES = {APP: b"-- the app dump\n", CRM: b"-- the crm dump\n", "shop/postgres-0/postgres.globals.sql": b"-- roles\n"}
+
+
+class ThrowawayTest(unittest.TestCase):
+    def setUp(self):
+        temp_state(self)
+        self.k = fake_kubectl(self)
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        dump_tree(self.root, GOOD, FILES)
+
+    def log(self):
+        with open(os.path.join(self.k, "log")) as f:
+            return f.read().splitlines()
+
+    def kept(self, name):
+        with open(os.path.join(self.k, name), "rb") as f:
+            return f.read()
+
+    def touch(self, name, text=""):
+        write(os.path.join(self.k, name), text.encode())
+
+    def test_a_dump_and_its_roles_load_into_a_throwaway_postgres_of_its_own_image(self):
+        r = restore.restore_dumps([APP], self.root)
+        self.assertEqual(r, [{"dump": APP, "ok": True, "image": "postgres:17-bookworm", "database": "app", "roles": True,
+                              "tables": 3, "rows": 42, "seconds": r[0]["seconds"]}])
+        ns, pod = json.loads(self.kept("apply-0.json")), json.loads(self.kept("apply-1.json"))
+        kinds = {o["kind"]: o for o in ns["items"]}
+        self.assertEqual(kinds["Namespace"]["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "restricted")
+        self.assertEqual(kinds["NetworkPolicy"]["spec"], {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]})
+        spec, c = pod["spec"], pod["spec"]["containers"][0]
+        self.assertEqual((pod["metadata"]["namespace"], c["image"]), ("hb-restore-drill", "postgres:17-bookworm"))
+        self.assertEqual((spec["securityContext"]["runAsNonRoot"], spec["securityContext"]["seccompProfile"]),
+                         (True, {"type": "RuntimeDefault"}))
+        self.assertEqual(c["securityContext"], {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                "capabilities": {"drop": ["ALL"]}})
+        self.assertFalse(spec["automountServiceAccountToken"])
+        self.assertTrue(all("emptyDir" in v for v in spec["volumes"]))
+        self.assertIn("127.0.0.1", c["readinessProbe"]["exec"]["command"])
+        self.assertEqual(self.kept("in-0"), b"-- roles\n")                   # roles first, then the dump
+        self.assertEqual(self.kept("in-1"), b"-- the app dump\n")
+        steps = [line.split()[0] + (" CREATE" if "CREATE DATABASE" in line else "") for line in self.log()]
+        self.assertEqual(steps, ["get", "apply", "apply", "wait", "exec", "exec", "exec CREATE", "exec", "exec",
+                                 "delete", "delete"])
+        self.assertTrue(self.log()[-1].startswith("delete namespace hb-restore-drill"))
+        self.assertIn("ON_ERROR_STOP=1", self.log()[4])
+
+    def test_one_that_doesnt_load_fails_alone_and_the_namespace_still_goes(self):
+        self.touch("loadfail-app")
+        r = restore.restore_dumps([APP, CRM], self.root)
+        self.assertEqual((r[0]["ok"], r[1]["ok"]), (False, True))
+        self.assertEqual(r[0]["error"], 'the dump didn\'t load: psql:<stdin>:12: ERROR:  relation "x" does not exist')
+        self.assertTrue(self.log()[-1].startswith("delete namespace"))
+
+    def test_a_dump_the_snapshot_doesnt_have_says_what_that_night_said(self):
+        entries = dict(GOOD, **{CRM: {"image": "postgres:17", "name": "crm", "ok": False, "error": "exit 1: no such db"}})
+        dump_tree(self.root, entries, {})
+        os.unlink(self.root + restore.dumps_folder() + "/" + CRM)
+        r = restore.restore_dumps([CRM], self.root)
+        self.assertEqual(r[0]["error"], "not in the snapshot (that night's dump: exit 1: no such db)")
+        self.assertNotIn("apply-1.json", os.listdir(self.k))                 # no pod for it
+
+    def test_a_dump_that_brings_back_no_table_fails(self):
+        self.touch("counts", "0 0\n")
+        self.assertEqual(restore.restore_dumps([APP], self.root)[0]["error"], "it loaded, but no table came back")
+
+    def test_a_postgres_that_never_gets_ready_says_why(self):
+        self.touch("never-ready")
+        self.touch("pod-reason", "ImagePullBackOff")
+        self.assertEqual(restore.restore_dumps([APP], self.root)[0]["error"],
+                         "the throwaway Postgres wasn't ready in 300 s (ImagePullBackOff)")
+
+    def test_a_pod_pod_security_refuses_fails(self):
+        self.touch("apply-fail")
+        r = restore.restore_dumps([APP], self.root)
+        self.assertIn("the drill's namespace couldn't be made", r[0]["error"])
+
+    def test_a_namespace_of_that_name_that_isnt_hbs_is_left_alone(self):
+        self.touch("ns", json.dumps({"metadata": {"name": "hb-restore-drill", "labels": {}}}))
+        r = restore.restore_dumps([APP], self.root)
+        self.assertIn("isn't hb's", r[0]["error"])
+        self.assertFalse([line for line in self.log() if line.startswith(("delete", "apply"))])
+
+    def test_an_earlier_drills_namespace_is_deleted_first(self):
+        self.touch("ns", json.dumps({"metadata": {"labels": {"app.kubernetes.io/managed-by": "hb"}}}))
+        self.assertTrue(restore.restore_dumps([APP], self.root)[0]["ok"])
+        self.assertTrue(self.log()[1].startswith("delete namespace hb-restore-drill"))
+
+    def test_a_namespace_that_stays_is_noted(self):
+        self.touch("ns-stuck")
+        r = restore.restore_dumps([APP], self.root)
+        self.assertTrue(r[0]["ok"])
+        self.assertIn("wasn't deleted", r[0]["cleanup"])
+        self.assertIn("wasn't deleted", "; ".join(restore.problems({"dumps": r}, paths=False)))
+
+    def test_without_roles_or_with_the_database_there_already(self):
+        os.unlink(self.root + restore.dumps_folder() + "/shop/postgres-0/postgres.globals.sql")
+        self.touch("db-there")
+        r = restore.restore_dumps([APP], self.root)
+        self.assertEqual((r[0]["ok"], r[0]["roles"]), (True, False))
+        self.assertFalse([line for line in self.log() if "CREATE DATABASE" in line])
+        self.assertEqual(self.kept("in-0"), b"-- the app dump\n")
+
+    def test_a_snapshot_without_the_record_fails_every_dump(self):
+        os.unlink(self.root + restore.dumps_folder() + "/hb-dump.json")
+        r = restore.restore_dumps([APP, CRM], self.root)
+        self.assertEqual({x["error"] for x in r}, {"the snapshot has no dump record (hb-dump.json)"})
+        self.assertFalse(os.path.exists(os.path.join(self.k, "log")))
+
+    def test_names_and_roles_files(self):
+        self.assertIsNone(restore.dumps_problem([APP, "shop/postgres-0/postgres.sql", "a/b.c-0/d/x.y.sql"]))
+        for bad in ("../etc/passwd", "/var/lib/hb/dumps/" + APP, "shop/postgres-0/postgres/../x.sql",
+                    "shop/postgres-0/postgres.globals.sql", "Shop/p/c/x.sql", "shop/p", "x"):
+            self.assertIsNotNone(restore.dumps_problem([bad]), bad)
+        self.assertIsNotNone(restore.dumps_problem("shop/postgres-0/postgres/app.sql"))
+        self.assertEqual(restore.roles_key(APP), "shop/postgres-0/postgres.globals.sql")
+        self.assertEqual(restore.roles_key("shop/postgres-0/postgres.sql"), "shop/postgres-0/postgres.globals.sql")
+        self.assertEqual(restore.verdict({"restore": {"drill_days": 92, "dumps": ["../x"]}})[0], 2)
 
 
 @unittest.skipUnless(HAVE_RESTIC, "restic not installed")
@@ -106,6 +288,55 @@ class DrillTest(unittest.TestCase):
         r = restore.drill(self.cfg(), host="other")
         self.assertFalse(r["ok"])
         self.assertIn("no snapshots yet", r["errors"][0])
+
+    def dumps_in_the_backup(self):
+        """hb dump's folder in the tree, backed up again; the drill then loads APP."""
+        self.addCleanup(setattr, restore.util, "STATE", restore.util.STATE)
+        restore.util.STATE = os.path.join(self.tree, "state")
+        dump_tree("", GOOD, FILES)
+        subprocess.run(["restic", "backup", "-q", "--host", "box", "--tag", "hb", self.tree], check=True,
+                       capture_output=True)
+        return fake_kubectl(self)
+
+    def test_a_drill_loads_the_dumps_restore_dumps_names(self):
+        k = self.dumps_in_the_backup()
+        r = restore.drill(self.cfg(dumps=[APP]), host="box")
+        self.assertTrue(r["ok"], r)
+        self.assertEqual([(d["dump"], d["tables"], d["rows"]) for d in r["dumps"]], [(APP, 3, 42)])
+        with open(os.path.join(k, "in-1"), "rb") as f:                  # what was loaded: the snapshot's copy
+            self.assertEqual(f.read(), FILES[APP])
+        rc, line = restore.verdict(self.cfg(dumps=[APP]))
+        self.assertEqual(rc, 0, line)
+        self.assertIn("1 of 1 dumps restored (3 tables, 42 rows)", line)
+        self.assertEqual(restore.verdict(self.cfg(dumps=[APP, CRM]))[0], 1)   # one the last drill didn't do
+        restore.drill(self.cfg(dumps=[APP]), host="box")
+        with open(os.path.join(restore.util.state_dir("restore"), "drills.jsonl")) as f:
+            self.assertEqual(len(f.read().splitlines()), 2)                 # every drill kept
+        self.assertEqual(os.stat(os.path.join(restore.util.state_dir("restore"), "drills.jsonl")).st_mode & 0o077, 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            restore.do_status(self.cfg(dumps=[APP]))
+        self.assertIn(f"restored {APP}: 3 tables, 42 rows, into a throwaway postgres:17-bookworm with its roles", out.getvalue())
+        self.assertFalse([n for n in os.listdir(self.d) if n.startswith("hb-drill-")])   # nothing restored stays
+
+    def test_a_dump_that_doesnt_restore_fails_the_drill(self):
+        k = self.dumps_in_the_backup()
+        write(os.path.join(k, "loadfail-app"), b"")
+        r = restore.drill(self.cfg(dumps=[APP]), host="box")
+        self.assertFalse(r["ok"])
+        self.assertEqual(restore.problems(r, paths=False), ["1 of 1 dumps didn't restore into a throwaway Postgres"])
+        rc, line = restore.verdict(self.cfg(dumps=[APP]))
+        self.assertEqual(rc, 2)
+        self.assertEqual(restore.do_drill(self.cfg(dumps=[APP]), "box"), 1)
+        self.assertEqual([n[:2] for n in self.notes], [("warn", "restore.drill")])
+
+    def test_a_namespace_left_behind_fails_the_drill(self):
+        k = self.dumps_in_the_backup()
+        write(os.path.join(k, "ns-stuck"), b"")
+        r = restore.drill(self.cfg(dumps=[APP]), host="box")
+        self.assertTrue(r["dumps"][0]["ok"])
+        self.assertFalse(r["ok"])                                          # restored data may still be there
+        self.assertIn("wasn't deleted", "; ".join(restore.problems(r)))
 
     def test_do_drill_notifies_once_per_outcome(self):
         restore.do_drill(self.cfg(), "box")

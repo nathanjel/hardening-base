@@ -139,6 +139,11 @@ sample_files = 200
 max_file_mb = 200             # bigger files aren't picked
 must_have = ["/etc/hb/hb.toml", "/var/lib/hb/state"]   # the drill fails if a snapshot lacks one
 drill_days = 92               # the check warns a week after this
+dumps = []                    # Postgres dumps (as hb dump status names them) the drill also loads into a
+                              # throwaway Postgres from their own image, roles first, and counts the tables
+                              # and rows of; e.g. ["shop/postgres-0/postgres/orders.sql"]. It runs as a pod
+                              # in namespace hb-restore-drill (Pod Security restricted, no traffic in or out),
+                              # deleted afterwards. Every drill is kept in /var/lib/hb/restore/drills.jsonl
 
 [rebuild]
 # hb rebuild sets up a fresh box from the newest snapshot; it only ever adds what's missing.

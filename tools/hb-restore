@@ -23,10 +23,18 @@ modification time to the nanosecond) must match the live one byte for byte;
 files changed since are counted, not compared. A mismatch, a failed restore or a
 must_have path missing from the snapshot fails the check, which sends an SMS.
 
+Each Postgres dump restore.dumps names (as hb dump status does) is restored as well and loaded
+into a throwaway Postgres: a pod from the image hb dump recorded for it (so the versions match),
+in a namespace of its own (hb-restore-drill) that Pod Security holds to restricted and a
+NetworkPolicy closes both ways. The container's roles (<container>.globals.sql) load first, then
+the dump into its database, both with ON_ERROR_STOP, and its tables and rows are counted. A dump
+that is missing, doesn't load or brings back no table fails the drill; so does a namespace that
+isn't deleted afterwards. Each drill's result is kept in /var/lib/hb/restore/drills.jsonl too.
+
 Snapshots are the ones hb backup makes (this host, tag hb). The repository, the
 password and the mount check come from [backup], through hb backup restic.
 
-Config ([restore] in hb.toml): sample_files, max_file_mb, must_have, drill_days.
+Config ([restore] in hb.toml): sample_files, max_file_mb, must_have, drill_days, dumps.
 """
 import datetime
 import hashlib
@@ -34,7 +42,9 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -49,6 +59,24 @@ GRACE_DAYS = 7
 MUST_HAVE_FILES = 3                         # files restored from each must_have folder
 MAX_TOTAL = 5 * 10**9                       # the sample's biggest files go until it fits
 GLOB = re.compile(r"[*?\[\\\n]")            # restic reads --include as patterns: skip such paths
+
+# The drill's throwaway Postgres: a pod from the dump's own image, in a namespace of its own that
+# Pod Security holds to restricted and a NetworkPolicy closes both ways, deleted afterwards.
+KUBECTL = ["/snap/bin/microk8s", "kubectl"]
+DRILL_NS = "hb-restore-drill"
+DB_USER = "hb_drill"                        # the throwaway's own superuser, never one a dump has
+POD_SECONDS = 300                           # for the pod to be ready
+LOAD_SECONDS = 1800                         # for one file to load
+ROLES_SUFFIX = ".globals.sql"               # a container's roles, beside its databases (hb dump)
+# A dump as hb dump names it: <namespace>/<pod>/<container><suffix>, or with each,
+# <namespace>/<pod>/<container>/<database><suffix>; no segment can be . or ..
+DUMP_KEY = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?/"
+                      r"(?:[a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,200}")
+DB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")      # as hb dump uses one
+COUNT_SQL = ("SELECT count(*), coalesce(sum((xpath('/row/c/text()', query_to_xml(format("
+             "'select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]"
+             "::text::bigint), 0) FROM information_schema.tables WHERE table_type = 'BASE TABLE' "
+             "AND table_schema NOT IN ('pg_catalog', 'information_schema')")
 
 
 def mtime_ns(text):
@@ -134,25 +162,228 @@ def compare(picked, root):
     return res
 
 
+# --- the drill's throwaway Postgres ------------------------------------------------------------
+
+def dumps_folder():
+    return os.path.join(util.STATE, "dumps")
+
+
+def dumps_problem(dumps):
+    """What is wrong with restore.dumps, or None."""
+    if not (isinstance(dumps, list) and all(isinstance(k, str) for k in dumps)):
+        return "restore.dumps must be a list of dumps, as hb dump status names them"
+    for k in dumps:
+        if not DUMP_KEY.fullmatch(k):
+            return (f"restore.dumps: {k!r} isn't a dump as hb dump status names it "
+                    "(<namespace>/<pod>/<container>/<database>.sql)")
+        if k.count("/") == 2 and k.endswith(ROLES_SUFFIX):
+            return f"restore.dumps: {k!r} is a container's roles; they load with its databases' dumps"
+    return None
+
+
+def roles_key(key):
+    """The roles file (<container>.globals.sql) of the container a dump came from."""
+    parts = key.split("/")
+    container = parts[2] if len(parts) == 4 else parts[2].split(".", 1)[0]
+    return f"{parts[0]}/{parts[1]}/{container}{ROLES_SUFFIX}"
+
+
+def kube(*args, stdin=None, timeout=120, out=False):
+    """kubectl: (exit code, its output when out, the end of its error output). stdin: a file it
+    reads, so a big dump never sits in memory."""
+    try:
+        with open(stdin or os.devnull, "rb") as f:
+            p = subprocess.run([*KUBECTL, *args], stdin=f, stdout=subprocess.PIPE if out else subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, timeout=timeout)
+    except FileNotFoundError:
+        return 127, "", f"{KUBECTL[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout} s"
+    return p.returncode, (p.stdout or b"").decode(errors="replace"), p.stderr.decode(errors="replace").strip()[-300:]
+
+
+def kube_doc(*args, doc, timeout=120):
+    """kubectl reading a JSON document on its standard input."""
+    rc, _, err = util.run(*KUBECTL, *args, "-f", "-", input=json.dumps(doc), timeout=timeout)
+    return rc, (err or "").strip()[-300:]
+
+
+def namespace_doc():
+    labels = {"app.kubernetes.io/managed-by": "hb", "pod-security.kubernetes.io/enforce": "restricted"}
+    return {"apiVersion": "v1", "kind": "List", "items": [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": DRILL_NS, "labels": labels}},
+        {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+         "metadata": {"name": "nothing-in-or-out", "namespace": DRILL_NS},
+         "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}]}
+
+
+def pod_doc(name, image, password):
+    """A Postgres that runs as its image's postgres user (999; nss_wrapper covers images where it
+    isn't), on a read-only root, with nothing but its data, socket and /tmp writable."""
+    mounts = [("data", "/var/lib/postgresql/data"), ("run", "/var/run/postgresql"), ("tmp", "/tmp")]
+    return {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "namespace": DRILL_NS, "labels": {"app.kubernetes.io/managed-by": "hb"}},
+        "spec": {
+            "restartPolicy": "Never", "automountServiceAccountToken": False, "enableServiceLinks": False,
+            "terminationGracePeriodSeconds": 5,
+            "securityContext": {"runAsNonRoot": True, "runAsUser": 999, "runAsGroup": 999, "fsGroup": 999,
+                                "seccompProfile": {"type": "RuntimeDefault"}},
+            "containers": [{
+                "name": "pg", "image": image, "imagePullPolicy": "IfNotPresent",
+                "env": [{"name": "POSTGRES_USER", "value": DB_USER}, {"name": "POSTGRES_DB", "value": DB_USER},
+                        {"name": "POSTGRES_PASSWORD", "value": password},
+                        {"name": "PGDATA", "value": "/var/lib/postgresql/data/pgdata"}],
+                "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                    "capabilities": {"drop": ["ALL"]}},
+                "resources": {"requests": {"cpu": "100m", "memory": "256Mi"}, "limits": {"memory": "1Gi"}},
+                # TCP: the image's first start runs a server on the socket only, before the database is there
+                "readinessProbe": {"exec": {"command": ["pg_isready", "-h", "127.0.0.1", "-U", DB_USER, "-d", DB_USER]},
+                                   "periodSeconds": 2, "timeoutSeconds": 5, "failureThreshold": 3},
+                "volumeMounts": [{"name": v, "mountPath": p} for v, p in mounts]}],
+            "volumes": [{"name": "data", "emptyDir": {"sizeLimit": "8Gi"}}, {"name": "run", "emptyDir": {}},
+                        {"name": "tmp", "emptyDir": {}}]}}
+
+
+def setup_namespace():
+    """The drill's namespace, fresh: one an earlier drill left is deleted first. None, or why not."""
+    rc, out, err = kube("get", "namespace", DRILL_NS, "-o", "json", out=True, timeout=60)
+    if rc == 0:
+        try:
+            labels = json.loads(out).get("metadata", {}).get("labels") or {}
+        except ValueError:
+            labels = {}
+        if labels.get("app.kubernetes.io/managed-by") != "hb":
+            return f"namespace {DRILL_NS} is there and isn't hb's: nothing was restored into it"
+        rc, _, err = kube("delete", "namespace", DRILL_NS, "--wait=true", f"--timeout={POD_SECONDS}s",
+                          timeout=POD_SECONDS + 30)
+        if rc:
+            return f"an earlier drill's namespace {DRILL_NS} couldn't be deleted: {err}"
+    elif "NotFound" not in err and "not found" not in err:
+        return f"kubectl get namespace: {err or f'exit {rc}'}"
+    rc, err = kube_doc("apply", doc=namespace_doc())
+    return f"the drill's namespace couldn't be made: {err or f'exit {rc}'}" if rc else None
+
+
+def teardown_namespace():
+    """The drill's namespace and everything restored into it gone: None, or why not."""
+    rc, _, err = kube("delete", "namespace", DRILL_NS, "--ignore-not-found", "--wait=true",
+                      f"--timeout={POD_SECONDS}s", timeout=POD_SECONDS + 30)
+    return f"the drill's namespace {DRILL_NS} wasn't deleted: {err or f'exit {rc}'}" if rc else None
+
+
+def throwaway_restore(i, image, db, dump, roles):
+    """Load roles (a file, or None) and then dump into database db of a new Postgres from image:
+    (tables, rows, None) or (None, None, why not)."""
+    pod = f"restore-{i}"
+    rc, err = kube_doc("apply", doc=pod_doc(pod, image, secrets.token_hex(16)))
+    if rc:
+        return None, None, f"the throwaway Postgres couldn't be made: {err or f'exit {rc}'}"
+    try:
+        rc, _, err = kube("wait", "-n", DRILL_NS, "--for=condition=Ready", f"pod/{pod}", f"--timeout={POD_SECONDS}s",
+                          timeout=POD_SECONDS + 30)
+        if rc:
+            _, why, _ = kube("get", "pod", pod, "-n", DRILL_NS, "-o",
+                             "jsonpath={.status.containerStatuses[0].state.waiting.reason}", out=True, timeout=60)
+            return None, None, f"the throwaway Postgres wasn't ready in {POD_SECONDS} s" + (f" ({why})" if why else "")
+        exec_ = ["exec", "-n", DRILL_NS, pod, "-c", "pg", "--"]
+        psql = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", DB_USER]
+        if roles:
+            rc, _, err = kube(exec_[0], "-i", *exec_[1:], *psql, "-d", DB_USER, "-f", "-", stdin=roles, timeout=LOAD_SECONDS)
+            if rc:
+                return None, None, f"its roles didn't load: {err or f'exit {rc}'}"
+        rc, there, err = kube(*exec_, *psql, "-At", "-d", DB_USER, "-c",
+                              f"SELECT 1 FROM pg_database WHERE datname = '{db}'", out=True)
+        if rc == 0 and not there.strip():
+            rc, _, err = kube(*exec_, *psql, "-d", DB_USER, "-c", f'CREATE DATABASE "{db}"')
+        if rc:
+            return None, None, f"database {db} couldn't be made: {err or f'exit {rc}'}"
+        rc, _, err = kube(exec_[0], "-i", *exec_[1:], *psql, "-d", db, "-f", "-", stdin=dump, timeout=LOAD_SECONDS)
+        if rc:
+            return None, None, f"the dump didn't load: {err or f'exit {rc}'}"
+        rc, out, err = kube(*exec_, *psql, "-AtF", " ", "-d", db, "-c", COUNT_SQL, out=True, timeout=LOAD_SECONDS)
+        try:
+            tables, rows = (int(x) for x in out.split())
+        except ValueError:
+            return None, None, f"its tables couldn't be counted: {err or out.strip()[-200:] or f'exit {rc}'}"
+        if not tables:
+            return None, None, "it loaded, but no table came back"
+        return tables, rows, None
+    finally:
+        kube("delete", "pod", pod, "-n", DRILL_NS, "--wait=false", "--ignore-not-found")
+
+
+def restore_dumps(keys, root):
+    """Each dump in keys, from the restored tree under root, loaded into a throwaway Postgres from
+    the image hb dump recorded for it, its container's roles first: one dict each."""
+    folder = root + dumps_folder()
+    record = util.read_json(os.path.join(folder, "hb-dump.json"), None)
+    if not isinstance(record, dict):
+        return [{"dump": k, "ok": False, "error": "the snapshot has no dump record (hb-dump.json)"} for k in keys]
+    entries = record.get("dumps") or {}
+    why = setup_namespace()
+    if why:
+        return [{"dump": k, "ok": False, "error": why} for k in keys]
+    results = []
+    try:
+        for i, key in enumerate(keys):
+            t0, r = time.time(), {"dump": key, "ok": False}
+            path, e = os.path.join(folder, key), entries.get(key) or {}
+            db = e.get("name") or "restored"
+            if not os.path.isfile(path):
+                r["error"] = "not in the snapshot" + (f" (that night's dump: {e['error']})" if e.get("error") else "")
+            elif not e.get("image"):
+                r["error"] = "the dump record doesn't name its image"
+            elif not DB_NAME.fullmatch(db):
+                r["error"] = "a database name hb won't use"
+            else:
+                roles = os.path.join(folder, roles_key(key))
+                roles = roles if os.path.isfile(roles) else None
+                r.update(image=e["image"], database=db, roles=roles is not None)
+                tables, rows, why = throwaway_restore(i, e["image"], db, path, roles)
+                if why:
+                    r["error"] = why
+                else:
+                    r.update(ok=True, tables=tables, rows=rows)
+            r["seconds"] = round(time.time() - t0, 1)
+            results.append(r)
+    finally:
+        why = teardown_namespace()
+        if why:
+            for r in results:
+                r.setdefault("cleanup", why)
+    return results
+
+
 def drill(cfg, host=None, rng=None):
     """One drill; the result is saved and returned."""
     rcfg, start = cfg["restore"], time.time()
     result = {"ts": int(start), "ok": False, "errors": []}
     tmp = None
+    dumps = rcfg.get("dumps", [])
     try:
+        problem = dumps_problem(dumps)
+        if problem:
+            raise ValueError(problem)
         snap = restic.snapshot("latest", host)
         result.update(snapshot=snap["short_id"], snapshot_time=snap["time"])
         picked, seen, missing = pick(snap["id"], rcfg, rng or random.Random())
         result.update(files_in_snapshot=seen, sampled=len(picked), missing=missing)
+        # the dumps to load, their containers' roles and the run's record come back with the sample
+        folder = dumps_folder()
+        extra = ([os.path.join(folder, "hb-dump.json")] + [os.path.join(folder, k) for k in dumps]
+                 + [os.path.join(folder, roles_key(k)) for k in dumps]) if dumps else []
         tmp = tempfile.mkdtemp(prefix="hb-drill-", dir=DRILL_DIR)
         inc = os.path.join(tmp, "include")
         with open(inc, "w") as f:
-            f.write("".join(p + "\n" for p in picked))
+            f.write("".join(p + "\n" for p in dict.fromkeys([*picked, *extra])))
         target = os.path.join(tmp, "r")
         rc, out, err = restic.run("restore", snap["id"], "--target", target, "--include-file", inc, "--verify")
         if rc:
             result["errors"].append(f"restic restore exit {rc}: {(err or out).strip()[-300:]}")
         result.update(compare(picked, target))
+        if dumps:
+            result["dumps"] = restore_dumps(dumps, target)
     except (RuntimeError, ValueError, OSError) as e:
         result["errors"].append(str(e))
     finally:
@@ -161,8 +392,13 @@ def drill(cfg, host=None, rng=None):
     result["seconds"] = int(time.time() - start)
     result["compared"] = result.get("matched", 0) + len(result.get("mismatched", []))
     result["ok"] = not (result["errors"] or result.get("missing") or result.get("mismatched")
-                        or result.get("not_restored"))
+                        or result.get("not_restored")
+                        or any(not d["ok"] or d.get("cleanup") for d in result.get("dumps", [])))
     util.write_json(os.path.join(util.state_dir("restore"), "drill.json"), result)
+    # every drill, kept: what an audit asks for is the history, not only the last one
+    fd = os.open(os.path.join(util.state_dir("restore"), "drills.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a") as f:
+        f.write(json.dumps(result, sort_keys=True) + "\n")
     return result
 
 
@@ -178,13 +414,30 @@ def problems(r, paths=True):
     if r.get("not_restored"):
         out.append(f"{len(r['not_restored'])} files didn't come back"
                    + (f": {', '.join(r['not_restored'][:5])}" if paths else ""))
+    bad = [d for d in r.get("dumps", []) if not d["ok"]]
+    if bad:
+        out += ([f"dump {d['dump']} didn't restore: {d['error']}" for d in bad] if paths else
+                [f"{len(bad)} of {len(r['dumps'])} dumps didn't restore into a throwaway Postgres"])
+    cleanup = {d["cleanup"] for d in r.get("dumps", []) if d.get("cleanup")}
+    out += sorted(cleanup)                  # the drill's own namespace: no file names in it
     return out
 
 
+def dumps_summary(r):
+    """"2 of 2 dumps restored (14 tables, 3,511 rows)", or ""."""
+    dumps = r.get("dumps") or []
+    if not dumps:
+        return ""
+    good = [d for d in dumps if d["ok"]]
+    return (f"{len(good)} of {len(dumps)} dumps restored ({sum(d['tables'] for d in good)} tables, "
+            f"{sum(d['rows'] for d in good):,} rows)")
+
+
 def summary(r):
+    dumps = dumps_summary(r)
     return (f"{r.get('matched', 0)} of {r.get('compared', 0)} files compared matched, "
-            f"{r.get('changed', 0)} changed since the backup (snapshot {r.get('snapshot', '?')}, "
-            f"{r.get('sampled', 0)} picked of {r.get('files_in_snapshot', 0)})")
+            f"{r.get('changed', 0)} changed since the backup" + (f", {dumps}" if dumps else "")
+            + f" (snapshot {r.get('snapshot', '?')}, {r.get('sampled', 0)} picked of {r.get('files_in_snapshot', 0)})")
 
 
 def do_drill(cfg, host):
@@ -203,6 +456,9 @@ def do_drill(cfg, host):
 
 def verdict(cfg, now=None):
     now = now or time.time()
+    problem = dumps_problem(cfg["restore"].get("dumps", []))
+    if problem:
+        return 2, f"fail: {problem}"
     r = util.read_json(os.path.join(util.STATE, "restore", "drill.json"), None)
     if not r:
         return 1, "warn: no restore drill yet (sudo hb restore drill)"
@@ -212,7 +468,14 @@ def verdict(cfg, now=None):
     days = (now - r["ts"]) / 86400
     if days > cfg["restore"]["drill_days"] + GRACE_DAYS:
         return 1, f"warn: last restore drill {days:.0f} days ago (sudo hb restore drill)"
-    return 0, f"ok: drill {when}: {r.get('matched', 0)} files matched, {r.get('changed', 0)} changed since the backup"
+    wanted = set(cfg["restore"].get("dumps", []))
+    done = {d["dump"] for d in r.get("dumps", [])}
+    if wanted - done:
+        return 1, (f"warn: restore.dumps has {len(wanted - done)} dumps the last drill didn't restore "
+                   "(sudo hb restore drill)")
+    dumps = dumps_summary(r)
+    return 0, (f"ok: drill {when}: {r.get('matched', 0)} files matched, {r.get('changed', 0)} changed since the backup"
+               + (f", {dumps}" if dumps else ""))
 
 
 def do_status(cfg):
@@ -223,6 +486,10 @@ def do_status(cfg):
     print(f"last drill: {time.strftime('%Y-%m-%d %H:%M', time.localtime(r['ts']))}, "
           f"{r.get('seconds', 0)} s, {'ok' if r.get('ok') else 'FAILED'}")
     print(f"  {summary(r)}")
+    for d in r.get("dumps", []):
+        if d["ok"]:
+            print(f"  restored {d['dump']}: {d['tables']} tables, {d['rows']:,} rows, into a throwaway {d['image']}"
+                  f"{' with its roles' if d.get('roles') else ''}, {d['seconds']} s")
     for p in problems(r):
         print(f"  {p}")
     print(verdict(cfg)[1])
