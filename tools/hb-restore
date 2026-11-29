@@ -27,7 +27,10 @@ Each Postgres dump restore.dumps names (as hb dump status does) is restored as w
 into a throwaway Postgres: a pod from the image hb dump recorded for it (so the versions match),
 in a namespace of its own (hb-restore-drill) that Pod Security holds to restricted and a
 NetworkPolicy closes both ways. The container's roles (<container>.globals.sql) load first, then
-the dump into its database, both with ON_ERROR_STOP, and its tables and rows are counted. A dump
+the dump into its database, both with ON_ERROR_STOP, and its tables and rows are counted. The
+roles load without the GRANTED BY of their memberships (pg_dumpall 16 and later writes it, and only
+the original superuser may grant that way): the throwaway's own superuser grants them, and the
+record says how many. A dump
 that is missing, doesn't load or brings back no table fails the drill; so does a namespace that
 isn't deleted afterwards. Each drill's result is kept in /var/lib/hb/restore/drills.jsonl too.
 
@@ -73,6 +76,10 @@ ROLES_SUFFIX = ".globals.sql"               # a container's roles, beside its da
 DUMP_KEY = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-a-z0-9.]*[a-z0-9])?/"
                       r"(?:[a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[A-Za-z0-9_][A-Za-z0-9_.-]{0,200}")
 DB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")      # as hb dump uses one
+# pg_dumpall (Postgres 16 and later) writes who granted each role membership. Only the bootstrap
+# superuser (initdb's) grants without the ADMIN option, and the throwaway's is DB_USER, so those
+# grants are loaded with it as the grantor: the roles and memberships come back the same.
+GRANTOR = re.compile(r' GRANTED BY (?:"(?:[^"]|"")+"|[^\s";]+);$')
 COUNT_SQL = ("SELECT count(*), coalesce(sum((xpath('/row/c/text()', query_to_xml(format("
              "'select count(*) as c from %I.%I', table_schema, table_name), false, true, '')))[1]"
              "::text::bigint), 0) FROM information_schema.tables WHERE table_type = 'BASE TABLE' "
@@ -272,9 +279,26 @@ def teardown_namespace():
     return f"the drill's namespace {DRILL_NS} wasn't deleted: {err or f'exit {rc}'}" if rc else None
 
 
-def throwaway_restore(i, image, db, dump, roles):
+def without_grantors(roles):
+    """A copy of the roles file beside it, its GRANT lines without GRANTED BY: (its path, how many
+    were dropped)."""
+    with open(roles, encoding="utf-8", errors="surrogateescape") as f:
+        lines = f.read().split("\n")
+    dropped = 0
+    for n, line in enumerate(lines):
+        if line.startswith("GRANT ") and GRANTOR.search(line):
+            lines[n] = GRANTOR.sub(";", line)
+            dropped += 1
+    copy = roles + ".drill"
+    fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write("\n".join(lines))
+    return copy, dropped
+
+
+def throwaway_restore(i, image, db, dump, roles, info=None):
     """Load roles (a file, or None) and then dump into database db of a new Postgres from image:
-    (tables, rows, None) or (None, None, why not)."""
+    (tables, rows, None) or (None, None, why not). info gets grantors_dropped."""
     pod = f"restore-{i}"
     rc, err = kube_doc("apply", doc=pod_doc(pod, image, secrets.token_hex(16)))
     if rc:
@@ -289,6 +313,9 @@ def throwaway_restore(i, image, db, dump, roles):
         exec_ = ["exec", "-n", DRILL_NS, pod, "-c", "pg", "--"]
         psql = ["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", DB_USER]
         if roles:
+            roles, dropped = without_grantors(roles)
+            if info is not None:
+                info["grantors_dropped"] = dropped
             rc, _, err = kube(exec_[0], "-i", *exec_[1:], *psql, "-d", DB_USER, "-f", "-", stdin=roles, timeout=LOAD_SECONDS)
             if rc:
                 return None, None, f"its roles didn't load: {err or f'exit {rc}'}"
@@ -340,7 +367,7 @@ def restore_dumps(keys, root):
                 roles = os.path.join(folder, roles_key(key))
                 roles = roles if os.path.isfile(roles) else None
                 r.update(image=e["image"], database=db, roles=roles is not None)
-                tables, rows, why = throwaway_restore(i, e["image"], db, path, roles)
+                tables, rows, why = throwaway_restore(i, e["image"], db, path, roles, r)
                 if why:
                     r["error"] = why
                 else:

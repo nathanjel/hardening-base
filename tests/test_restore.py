@@ -108,7 +108,7 @@ class ThrowawayTest(unittest.TestCase):
     def test_a_dump_and_its_roles_load_into_a_throwaway_postgres_of_its_own_image(self):
         r = restore.restore_dumps([APP], self.root)
         self.assertEqual(r, [{"dump": APP, "ok": True, "image": "postgres:17-bookworm", "database": "app", "roles": True,
-                              "tables": 3, "rows": 42, "seconds": r[0]["seconds"]}])
+                              "grantors_dropped": 0, "tables": 3, "rows": 42, "seconds": r[0]["seconds"]}])
         ns, pod = json.loads(self.kept("apply-0.json")), json.loads(self.kept("apply-1.json"))
         kinds = {o["kind"]: o for o in ns["items"]}
         self.assertEqual(kinds["Namespace"]["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "restricted")
@@ -129,6 +129,18 @@ class ThrowawayTest(unittest.TestCase):
                                  "delete", "delete"])
         self.assertTrue(self.log()[-1].startswith("delete namespace hb-restore-drill"))
         self.assertIn("ON_ERROR_STOP=1", self.log()[4])
+
+    def test_roles_load_without_who_granted_them(self):
+        roles = (b'CREATE ROLE lm_app;\nGRANT lm_app TO lm_migrator WITH INHERIT TRUE GRANTED BY postgres;\n'
+                 b'GRANT "a b" TO "c""d" WITH ADMIN OPTION GRANTED BY "post""gres x";\n'
+                 b"COMMENT ON ROLE x IS 'GRANTED BY postgres;';\n-- not a grant, GRANTED BY postgres;\nGRANT x TO y;\n")
+        write(self.root + restore.dumps_folder() + "/shop/postgres-0/postgres.globals.sql", roles)
+        r = restore.restore_dumps([APP], self.root)
+        self.assertEqual((r[0]["ok"], r[0]["grantors_dropped"]), (True, 2))
+        self.assertEqual(self.kept("in-0"), b'CREATE ROLE lm_app;\nGRANT lm_app TO lm_migrator WITH INHERIT TRUE;\n'
+                                            b'GRANT "a b" TO "c""d" WITH ADMIN OPTION;\n'
+                                            b"COMMENT ON ROLE x IS 'GRANTED BY postgres;';\n-- not a grant, GRANTED BY postgres;\n"
+                                            b"GRANT x TO y;\n")
 
     def test_one_that_doesnt_load_fails_alone_and_the_namespace_still_goes(self):
         self.touch("loadfail-app")
