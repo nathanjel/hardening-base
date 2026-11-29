@@ -90,6 +90,7 @@ DEFAULTS = {
         "restic_version": "",   # "": the restic on PATH; a version: restic's own release, by hb install
         "restic_sha256": "",
         "dumps": [],            # hb dump: databases dumped before each backup
+        "dumps_ignore": [],     # hb dump: database images that need no dump (a cache, say)
         "dumps_max_mb": 10240,  # all of one run's dumps together
     },
     "restore": {

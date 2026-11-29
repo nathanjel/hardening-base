@@ -103,15 +103,34 @@ restic_version = ""           # "": the restic on PATH (dnf install restic). A v
                               # hb backup runs only that
 restic_sha256 = ""            # SHA-256 of restic_<version>_linux_<amd64|arm64>.bz2, from the
                               # release's SHA256SUMS (check its signature: restic's install docs)
-dumps = []                    # hb dump: databases dumped before each backup, by their own tools,
-                              # into /var/lib/hb/dumps/<namespace>/<pod>/<container>.sql (list
-                              # /var/lib/hb in paths). One rule per set of images; every running
-                              # container from them is dumped:
-# dumps = [
-#   { images = ["postgres"], command = ["sh", "-c", 'exec pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"'] },
-# ]
+dumps = []                    # hb dump: databases dumped before each backup, by their own tools
+                              # (rules: see the end of [backup]; list /var/lib/hb in paths)
+dumps_ignore = []             # hb dump: database images that need no dump (a cache: ["redis"]).
+                              # A container from a database's image (postgres, mysql, mariadb, mongo,
+                              # redis, ...) that no rule dumps and this doesn't name makes the check warn
 dumps_max_mb = 10240          # all of one run's dumps together; a dump also stops before the disk
                               # has under 10% free (a stopped dump has failed)
+# hb dump's rules, instead of dumps = [] above: one [[backup.dumps]] table each, here, after every
+# other [backup] key. Every running container, on any node, from a rule's images is dumped into
+# /var/lib/hb/dumps/<namespace>/<pod>/<container>.sql; with each, every database the container
+# lists, into .../<container>/<database>.sql. sudo hb dump list shows what is found.
+#
+# # Postgres (the official image): every database, then the roles
+# [[backup.dumps]]
+# images = ["postgres"]
+# each = ["sh", "-c", 'PGPASSWORD="$POSTGRES_PASSWORD" exec psql -w -AtX -U "$POSTGRES_USER" -d "${POSTGRES_DB:-postgres}" -c "select replace(replace(datname, chr(92), chr(92) || chr(92)), chr(10), chr(92) || chr(110)) from pg_database where datallowconn and not datistemplate order by 1"']
+# command = ["sh", "-c", 'PGPASSWORD="$POSTGRES_PASSWORD" exec pg_dump -w -U "$POSTGRES_USER" -d "$1"', "sh"]
+#
+# [[backup.dumps]]
+# images = ["postgres"]
+# suffix = ".globals.sql"
+# command = ["sh", "-c", 'PGPASSWORD="$POSTGRES_PASSWORD" exec pg_dumpall -w -U "$POSTGRES_USER" -l "${POSTGRES_DB:-postgres}" --globals-only']
+#
+# # MariaDB (the official image): every database; mysql holds the users and grants
+# [[backup.dumps]]
+# images = ["mariadb"]
+# each = ["sh", "-c", 'MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}" exec mariadb -uroot -N -B -e "select schema_name from information_schema.schemata where schema_name not in (\"information_schema\", \"performance_schema\", \"sys\") order by 1"']
+# command = ["sh", "-c", 'MYSQL_PWD="${MARIADB_ROOT_PASSWORD:-$MYSQL_ROOT_PASSWORD}" exec mariadb-dump -uroot --single-transaction --routines --events --databases "$1"', "sh"]
 
 [restore]
 # hb restore drill (quarterly, hb-restore.timer): random files from the newest snapshot,

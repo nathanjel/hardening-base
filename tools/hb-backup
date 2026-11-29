@@ -38,7 +38,7 @@
 # Config ([backup] in hb.toml): repo, password_file, require_mount, paths,
 # exclude, exclude_if_present, keep_daily, keep_weekly, keep_monthly,
 # warn_hours, fail_hours, read_data_percent, restic_version, restic_sha256, dumps,
-# dumps_max_mb (the last two are hb dump's).
+# dumps_ignore, dumps_max_mb (the last three are hb dump's).
 # Nothing happens while repo is "".
 #
 # The password file is the only key to the repository. Keep a copy away from

@@ -3,7 +3,8 @@
 
   hb dump run       dump every database backup.dumps finds into /var/lib/hb/dumps (hb backup
                     run does this first, so each snapshot carries that night's dumps)
-  hb dump list      the containers each rule finds and where their dumps go; dumps nothing
+  hb dump list      the containers each rule finds, the databases in each, and where their
+                    dumps go; database containers no rule dumps; it dumps nothing
   hb dump status    the last run: each dump with its size, or why it failed
   hb dump check     one-line verdict (exit 0 ok, 1 attention, 2 broken)
 
@@ -12,34 +13,71 @@ backup.dumps names container images and a command that writes a dump to its stan
 output. Every pod that should be running, in any namespace and on any node, with a
 container from one of those images gets the command run in that container (kubectl exec),
 and the output is saved as /var/lib/hb/dumps/<namespace>/<pod>/<container><suffix> (root's
-only). The folder holds exactly the last run's good dumps, plus hb-dump.json, the run's
-record, so a snapshot says itself which dumps it has. A dump that fails leaves no file (older
-ones are in older snapshots) and shows here. A pod that isn't Running counts as failed. A dump
-whose kubectl a signal ended that hb didn't send runs once more: snap runs it in a systemd scope
-under root's user manager while one runs, and a sudo or cron session of root's ending stops it.
+only). A rule with `each` dumps every database in the container instead: `each` runs first
+and prints their names, one a line (taken exactly: nothing is trimmed, only an empty line is
+skipped), then the command runs once for each, the name as its last argument, into
+<namespace>/<pod>/<container>/<name><suffix>. So a database added later, or a
+new deployment's, is found on the next run. Containers are a pod's containers and its native
+sidecars (init containers with restartPolicy Always). The folder holds exactly the last run's good
+dumps, plus hb-dump.json, the run's record, so a snapshot says itself which dumps it has. A
+dump that fails leaves no file (older ones are in older snapshots) and shows here. A pod that
+isn't Running counts as failed, and so do the databases it had when its list can't be read. A
+dump whose kubectl a signal ended that hb didn't send runs once more: snap runs it in a systemd
+scope under root's user manager while one runs, and a sudo or cron session of root's ending
+stops it.
 
 What a container sends is never trusted to stay small. A run's dumps take at most
 backup.dumps_max_mb together (while it runs, the run before is still there as well), and a dump
 stops before the disk under /var/lib/hb gets under 10% free; a stopped dump has failed. Of a
-dump's error output only the end is kept.
+dump's error output only the end is kept. A dump has an hour, a list of databases 5 minutes,
+and a whole run 4 hours: what is left when they're up isn't run (and has failed), so a database
+that hangs never holds the backup back for long. A list takes at most 64 KB and 200 names; a
+name is used only when it is letters, digits, _ . and - (not first), at most 128 of them, so it
+can't be read as a path or an option.
 
   [backup]
-  paths = [..., "/var/lib/hb"]       # the dumps are backed up with hb's state
-  dumps = [
-    { images = ["postgres"], command = ["sh", "-c", 'exec pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"'] },
-  ]
+  paths = ["/etc", "/var/lib/hb"]    # with /var/lib/hb: the dumps are backed up with hb's state
+  dumps_ignore = []                  # database images that need no dump (a cache, say)
   dumps_max_mb = 10240               # all of one run's dumps together
+
+  # the rules, after every other [backup] key: every database in a Postgres container (the
+  # official image), then its roles
+  [[backup.dumps]]
+  images = ["postgres"]
+  each = ["sh", "-c", 'exec psql -AtX -U "$POSTGRES_USER" -d "${POSTGRES_DB:-postgres}" -c "select replace(replace(datname, chr(92), chr(92) || chr(92)), chr(10), chr(92) || chr(110)) from pg_database where datallowconn and not datistemplate order by 1"']
+  command = ["sh", "-c", 'exec pg_dump -U "$POSTGRES_USER" -d "$1"', "sh"]
+
+  [[backup.dumps]]
+  images = ["postgres"]
+  suffix = ".globals.sql"
+  command = ["sh", "-c", 'exec pg_dumpall -U "$POSTGRES_USER" -l "${POSTGRES_DB:-postgres}" --globals-only']
 
 images  the image's own name, without registry, path, tag or digest: "postgres" matches
         postgres:17, docker.io/library/postgres:16-alpine, localhost:32000/postgres@sha256:...
-        but not postgres-exporter. An image belongs to one rule only.
+        but not postgres-exporter. An image may be in several rules, each with its own suffix;
+        of two with each, neither suffix may end with the other (".sql" and ".audit.sql" could
+        both name app.audit.sql)
 command what runs in the container; its standard output is the dump, exit 0 means good
+each    (optional) what lists the databases to dump, one name a line, exit 0 means good; the
+        command then gets each name as its last argument ("$1" after "sh" above). A name with a
+        line break in it would read as two: the query above writes a backslash as two and a
+        line break as backslash-n, so such a name shows, as itself, among those hb won't use
+        (and has failed)
 suffix  the file's ending, ".sql" unless set
 
+Each run notes the containers that hold a database: those from a database's image (postgres,
+mysql, mariadb, mongo, redis, ...; see DATABASE_IMAGES) and those a rule names. The check warns
+about any of them that no rule dumps and backup.dumps_ignore doesn't name, judged by the config
+as it is now: a rule or an ignore entry taken out counts at once, as does one put in. An image
+a rule or dumps_ignore once named stays known to later runs, so its containers are still noted
+after the rule is gone. With backup.dumps empty hb dump does nothing at all, and the last run's
+dumps stay in /var/lib/hb/dumps (in each backup) until you remove them.
+
 The check warns when the last run is older than backup.warn_hours, when a dump failed, the
-pods couldn't be listed or no container matched, and when /var/lib/hb/dumps isn't in
-backup.paths. It fails when a database still there has had no good dump for
-backup.fail_hours (the backup's own check covers a backup that stopped running).
+pods couldn't be listed, no container matched or a database container has no rule, and when
+/var/lib/hb/dumps isn't in backup.paths. It fails when a dump still owed (its database is still
+there) has had no good run for backup.fail_hours (the backup's own check covers a backup that
+stopped running).
 """
 import json
 import os
@@ -48,6 +86,7 @@ import selectors
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
@@ -56,13 +95,28 @@ from hbkit import config, util  # noqa: E402
 
 KUBECTL = ["/snap/bin/microk8s", "kubectl"]
 TIMEOUT = 3600                                  # seconds for one dump
+LIST_TIMEOUT = 300                              # seconds for one container's list of databases
+RUN_SECONDS = 4 * 3600                          # for a whole run: what's left after it isn't run
 RECORD = "hb-dump.json"
-RULE_KEYS = {"images", "command", "suffix"}
+RULE_KEYS = {"images", "command", "suffix", "each"}
 # What Kubernetes allows: namespaces and container names are DNS labels (no dots), pod names
-# DNS subdomains. So <namespace>/<pod>/<container><suffix> is one file per container.
+# DNS subdomains. So <namespace>/<pod>/<container><suffix> is one file per container, and
+# <namespace>/<pod>/<container>/ a folder of its own (a suffix starts with a dot).
 LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
 POD = re.compile(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?")
 SUFFIX = re.compile(r"\.[A-Za-z0-9][A-Za-z0-9.]*")
+# A database's name, from what the container lists: never a path, never an option or a
+# connection string (no = : / or space), never hidden.
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+LIST_MAX = 64 << 10                             # bytes of one container's list of databases
+NAMES_MAX = 200                                 # names in it
+# Images whose containers hold a database, by their own name: one that no rule dumps is noted.
+DATABASE_IMAGES = {"postgres", "postgresql", "postgis", "timescaledb", "timescaledb-ha", "pgvector",
+                   "mysql", "mariadb", "percona-server", "percona-server-mongodb",
+                   "mongo", "mongodb", "mongodb-community-server",
+                   "redis", "redis-stack-server", "valkey", "keydb",
+                   "clickhouse-server", "cassandra", "scylla", "couchdb", "neo4j", "influxdb",
+                   "elasticsearch", "opensearch", "cockroach", "surrealdb", "arangodb", "rethinkdb"}
 MB = 10**6
 CHUNK = 1 << 16                                 # bytes read from kubectl at a time
 ERR_KEEP = 4096                                 # bytes of a dump's error output kept (its end)
@@ -74,11 +128,25 @@ def folder():
     return os.path.join(util.STATE, "dumps")
 
 
+def is_command(x):
+    return isinstance(x, list) and bool(x) and all(isinstance(a, str) for a in x) and bool(x[0])
+
+
+def image_names_problem(names, where):
+    """What is wrong with a list of images' own names, or None."""
+    if not (isinstance(names, list) and all(isinstance(x, str) and x for x in names)):
+        return f"{where} must be a list of image names"
+    for x in names:
+        if "/" in x or ":" in x or "@" in x:
+            return f"{where}: {x!r}: the image's own name only, without registry, path or tag"
+    return None
+
+
 def rules_problem(rules):
     """What is wrong with backup.dumps, or None."""
     if not isinstance(rules, list):
         return "backup.dumps must be a list of tables"
-    seen = {}
+    seen, each_seen = {}, {}
     for i, r in enumerate(rules, 1):
         where = f"backup.dumps rule {i}"
         if not isinstance(r, dict):
@@ -87,26 +155,34 @@ def rules_problem(rules):
         if extra:
             return f"{where}: unknown keys {', '.join(extra)}"
         images = r.get("images")
-        if not (isinstance(images, list) and images and all(isinstance(x, str) and x for x in images)):
-            return f"{where}: images must be a list of image names"
-        for x in images:
-            if "/" in x or ":" in x or "@" in x:
-                return f"{where}: {x!r}: the image's own name only, without registry, path or tag"
-            if x in seen:
-                return f"{where}: image {x!r} is already in rule {seen[x]}"
-            seen[x] = i
-        command = r.get("command")
-        if not (isinstance(command, list) and command and all(isinstance(x, str) for x in command) and command[0]):
+        problem = image_names_problem(images, f"{where}: images") if images else None
+        if not images or problem:
+            return problem or f"{where}: images must be a list of image names"
+        if not is_command(r.get("command")):
             return f"{where}: command must be a list of strings"
+        if "each" in r and not is_command(r["each"]):
+            return f"{where}: each must be a list of strings"
         suffix = r.get("suffix", ".sql")
         if not (isinstance(suffix, str) and SUFFIX.fullmatch(suffix)):
             return f"{where}: suffix must look like \".sql\""
+        for x in images:                # one file name per container and suffix
+            if (x, suffix) in seen:
+                return f"{where}: image {x!r} with suffix {suffix!r} is already in rule {seen[x, suffix]}"
+            seen[x, suffix] = i
+            if "each" not in r:
+                continue
+            # <name><suffix> with names that hold dots: .sql and .audit.sql both make app.audit.sql
+            for other, j in each_seen.get(x, []):
+                if suffix.endswith(other) or other.endswith(suffix):
+                    return (f"{where}: image {x!r}: suffix {suffix!r} and rule {j}'s {other!r} could name the"
+                            " same file (one ends with the other)")
+            each_seen.setdefault(x, []).append((suffix, i))
     return None
 
 
 def settings_problem(b):
     """What is wrong with the [backup] settings hb dump uses, or None."""
-    problem = rules_problem(b["dumps"])
+    problem = rules_problem(b["dumps"]) or image_names_problem(b["dumps_ignore"], "backup.dumps_ignore")
     if problem:
         return problem
     m = b["dumps_max_mb"]
@@ -120,22 +196,31 @@ def image_name(image):
     return image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0]
 
 
-def targets(pods, rules):
-    """Every container a rule names, in pods that should be running, as dicts: key (the file's
-    path below the folder), ns, pod, container, image, command, why (None, or why it can't be
-    dumped), sorted by key."""
-    by_image = {x: r for r in rules for x in r["images"]}
-    found, keys = [], set()
+def containers(pods):
+    """(namespace, pod, phase, container, image) of every container in pods that should be
+    running, native sidecars (init containers that keep running) included."""
     for p in pods.get("items", []):
         meta, spec, status = p.get("metadata", {}), p.get("spec", {}), p.get("status", {})
         phase = status.get("phase", "Unknown")
         if meta.get("deletionTimestamp") or phase in ("Succeeded", "Failed"):
             continue                    # going away, or a finished job: no database to dump
-        ns, pod = meta.get("namespace", ""), meta.get("name", "")
-        matched = [(c.get("name", ""), c.get("image", ""), by_image[image_name(c.get("image", ""))])
-                   for c in spec.get("containers", []) if image_name(c.get("image", "")) in by_image]
-        for name, image, rule in matched:
-            key = f"{ns}/{pod}/{name}{rule.get('suffix', '.sql')}"
+        sidecars = [c for c in spec.get("initContainers", []) if c.get("restartPolicy") == "Always"]
+        for c in spec.get("containers", []) + sidecars:
+            yield meta.get("namespace", ""), meta.get("name", ""), phase, c.get("name", ""), c.get("image", "")
+
+
+def targets(pods, rules):
+    """What each rule finds in the containers of pods that should be running, as dicts: key (the
+    file's path below the folder; for a rule with each, <namespace>/<pod>/<container>/*<suffix>,
+    its list), ns, pod, container, image, command, each (None, or the command that lists the
+    databases), suffix, why (None, or why it can't be dumped), sorted by key."""
+    found, keys = [], set()
+    for ns, pod, phase, name, image in containers(pods):
+        for rule in rules:
+            if image_name(image) not in rule["images"]:
+                continue
+            suffix, each = rule.get("suffix", ".sql"), rule.get("each")
+            key = f"{ns}/{pod}/{name}/*{suffix}" if each else f"{ns}/{pod}/{name}{suffix}"
             if key in keys:                     # the same container listed twice: one dump, one record
                 continue
             why = None
@@ -145,8 +230,46 @@ def targets(pods, rules):
                 why = f"pod {phase}"
             keys.add(key)
             found.append({"key": key, "ns": ns, "pod": pod, "container": name, "image": image,
-                          "command": rule["command"], "why": why})
+                          "command": rule["command"], "each": each, "suffix": suffix, "why": why})
     return sorted(found, key=lambda t: t["key"])
+
+
+def inventory(pods, rules, known=()):
+    """The containers that hold a database, from a database's image, one a rule names or one in
+    known: [<namespace>/<pod>/<container>, image], sorted."""
+    named = {x for r in rules for x in r["images"]} | set(known)
+    return sorted([list(x) for x in {(f"{ns}/{pod}/{name}", image) for ns, pod, _, name, image in containers(pods)
+                                     if image_name(image) in DATABASE_IMAGES | named}])
+
+
+def recorded_inventory(rec):
+    """A record's inventory. One from before there was one has what it found uncovered
+    (unruled) and the containers it dumped."""
+    if not rec:
+        return []
+    if "inventory" in rec:
+        return rec["inventory"]
+    found = {tuple(x) for x in rec.get("unruled", [])}
+    found |= {(f"{d['ns']}/{d['pod']}/{d['container']}", d["image"]) for d in rec.get("dumps", {}).values()
+              if all(isinstance(d.get(k), str) for k in ("ns", "pod", "container", "image"))}
+    return sorted([list(x) for x in found])
+
+
+def known_images(rec, rules, ignore):
+    """The images, other than a database's, a run counts as holding one: those a rule or the
+    ignore list names now, and those the last run knew (its known, or its inventory's). What a run
+    keeps is less: see dump_all."""
+    if rec and "known" in rec:
+        before = set(rec["known"])
+    else:
+        before = {image_name(image) for _, image in recorded_inventory(rec)}
+    return sorted((before | {x for r in rules for x in r["images"]} | set(ignore)) - DATABASE_IMAGES)
+
+
+def uncovered(found, rules, ignore):
+    """Of an inventory, what no rule dumps and ignore doesn't name."""
+    known = {x for r in rules for x in r["images"]} | set(ignore)
+    return [[where, image] for where, image in found if image_name(image) not in known]
 
 
 def list_pods():
@@ -173,17 +296,18 @@ def write_all(fd, data):
         view = view[os.write(fd, view):]
 
 
-def stream(cmd, fd, limit):
+def stream(cmd, fd, limit, over=None, timeout=TIMEOUT):
     """Run cmd with its standard output into fd: (exit code, the end of its error output, why it
-    was stopped or None, bytes written). It writes at most limit bytes, and never more than the
-    disk has above its MIN_FREE_PERCENT reserve (measured first, counted down with each write,
-    measured again every SPACE_EVERY bytes for other writers); it keeps only the last ERR_KEEP
-    bytes of the error output."""
+    was stopped or None, bytes written). It writes at most limit bytes (more is stopped, as over
+    says, or as all that was left of backup.dumps_max_mb), and never more than the disk has above
+    its MIN_FREE_PERCENT reserve (measured first, counted down with each write, measured again
+    every SPACE_EVERY bytes for other writers); it keeps only the last ERR_KEEP bytes of the error
+    output, and stops it after timeout seconds."""
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
     except OSError as e:
         return 127, str(e), None, 0
-    deadline = time.monotonic() + TIMEOUT
+    deadline = time.monotonic() + timeout
     err, size, unchecked, stop = b"", 0, 0, None
     disk = disk_room(fd)
     with selectors.DefaultSelector() as sel:
@@ -192,7 +316,7 @@ def stream(cmd, fd, limit):
         while sel.get_map() and not stop:
             left = deadline - time.monotonic()
             if left <= 0:
-                stop = f"timed out after {TIMEOUT} s"
+                stop = f"timed out after {timeout:.0f} s"
                 break
             for key, _ in sel.select(timeout=left):
                 chunk = os.read(key.fd, CHUNK)
@@ -201,7 +325,7 @@ def stream(cmd, fd, limit):
                 elif key.fileobj is p.stderr:
                     err = (err + chunk)[-ERR_KEEP:]
                 elif size + len(chunk) > limit:
-                    stop = f"stopped at {mb(limit)}, all that was left of backup.dumps_max_mb"
+                    stop = over or f"stopped at {mb(limit)}, all that was left of backup.dumps_max_mb"
                     break
                 elif len(chunk) > disk:
                     stop = f"stopped: the disk would have under {MIN_FREE_PERCENT}% free"
@@ -220,9 +344,9 @@ def stream(cmd, fd, limit):
                         disk = disk_room(fd)
     if not stop:
         try:
-            p.wait(timeout=max(deadline - time.monotonic(), 1))
+            p.wait(timeout=max(deadline - time.monotonic(), 0))
         except subprocess.TimeoutExpired:
-            stop = f"timed out after {TIMEOUT} s"
+            stop = f"timed out after {timeout:.0f} s"
     if stop:
         p.kill()
     p.wait()
@@ -231,7 +355,7 @@ def stream(cmd, fd, limit):
     return p.returncode, err.decode(errors="replace"), stop, size
 
 
-def into(part, cmd, limit):
+def into(part, cmd, limit, over=None, timeout=TIMEOUT):
     """stream(), into a new (emptied) part file: (exit code, error output, stop, bytes)."""
     try:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -239,33 +363,32 @@ def into(part, cmd, limit):
         return None, "", f"can't write {part}: {e.strerror}", 0
     try:
         os.fchmod(fd, 0o600)                        # whatever the umask: a dump is root's only
-        return stream(cmd, fd, limit)
+        return stream(cmd, fd, limit, over, timeout)
     finally:
         os.close(fd)
 
 
-def dump_one(t, dest, limit):
-    """Run the dump into dest, writing at most limit bytes: (why not or None, bytes, why it was
-    run twice or None). No file when it failed."""
-    for d in (os.path.dirname(os.path.dirname(dest)), os.path.dirname(dest)):     # <ns>, <ns>/<pod>
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    part = dest + ".partial"
-    cmd = [*KUBECTL, "exec", "-n", t["ns"], t["pod"], "-c", t["container"], "--", *t["command"]]
-    rc, err, stop, size = into(part, cmd, limit)
+def exec_cmd(t, command):
+    return [*KUBECTL, "exec", "-n", t["ns"], t["pod"], "-c", t["container"], "--", *command]
+
+
+def into_twice(part, cmd, limit, over=None, timeout=TIMEOUT):
+    """into(), once more when a signal hb didn't send ended it: (exit code, error output, stop,
+    bytes, why it ran twice or None)."""
+    end = time.monotonic() + timeout                # both tries together
+    rc, err, stop, size = into(part, cmd, limit, over, timeout)
     retried = None
     # A signal hb didn't send: snap runs each kubectl in a systemd scope, under root's user
     # manager while one runs (a sudo or a cron job of root's started it), and that manager
-    # stopping ends the scope. A second try gets a scope of its own.
-    if stop is None and rc is not None and rc < 0:
+    # stopping ends the scope. A second try gets a scope of its own, and what's left of the time.
+    if stop is None and rc is not None and rc < 0 and end - time.monotonic() > 0:
         retried = f"killed by {util.signal_name(rc)}"
-        rc, err, stop, size = into(part, cmd, limit)
-    if stop is None and rc == 0 and size > 0:
-        os.rename(part, dest)
-        return None, size, retried
-    try:
-        os.unlink(part)
-    except OSError:
-        pass
+        rc, err, stop, size = into(part, cmd, limit, over, end - time.monotonic())
+    return rc, err, stop, size, retried
+
+
+def failure(rc, err, stop, retried):
+    """Why a run that didn't end well failed, for the record."""
     last = (err.strip().splitlines() or [""])[-1][:200]
     if stop:
         why = stop
@@ -277,7 +400,80 @@ def dump_one(t, dest, limit):
         why = "it wrote nothing"
     if rc and last and not stop:
         why += f": {last}"
-    return why, 0, retried
+    return why
+
+
+def make_folders(path):
+    """The folders down to path, root's only; those there already are left as they are."""
+    missing = []
+    while not os.path.isdir(path):
+        missing.append(path)
+        path = os.path.dirname(path)
+    for d in reversed(missing):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+
+
+def dump_one(t, dest, limit, timeout=TIMEOUT):
+    """Run the dump into dest, writing at most limit bytes: (why not or None, bytes, why it was
+    run twice or None). No file when it failed."""
+    make_folders(os.path.dirname(dest))             # <ns>/<pod>, and /<container> for a rule with each
+    # Never another dump's file: no published name starts with a dot (names, labels, pod names)
+    part = os.path.join(os.path.dirname(dest), "." + os.path.basename(dest) + ".partial")
+    rc, err, stop, size, retried = into_twice(part, exec_cmd(t, t["command"]), limit, timeout=timeout)
+    if stop is None and rc == 0 and size > 0:
+        os.rename(part, dest)
+        return None, size, retried
+    try:
+        os.unlink(part)
+    except OSError:
+        pass
+    return failure(rc, err, stop, retried), 0, retried
+
+
+def list_databases(t, scratch, timeout=LIST_TIMEOUT):
+    """Run the target's each in its container, its output into the scratch file (then removed):
+    (the names it listed, as bytes, in order and once each, None) or (None, why not)."""
+    rc, err, stop, _, retried = into_twice(scratch, exec_cmd(t, t["each"]), LIST_MAX,
+                                           f"its list is over {LIST_MAX >> 10} KB", timeout)
+    try:
+        with open(scratch, "rb") as f:
+            data = f.read(LIST_MAX + 1)
+    except OSError:
+        data = b""
+    finally:
+        try:
+            os.unlink(scratch)
+        except OSError:
+            pass
+    if stop or rc != 0:
+        return None, failure(rc, err, stop, retried)
+    # Exactly as listed: " app" isn't app. Lines end at \n only (splitlines() also splits at
+    # characters a name may hold); only an empty line is skipped.
+    names = list(dict.fromkeys(line for line in data.split(b"\n") if line))
+    if not names:
+        return None, "it listed no databases"
+    if len(names) > NAMES_MAX:
+        return None, f"it listed {len(names)} databases, over {NAMES_MAX}"
+    return names, None
+
+
+def listed(raw):
+    """(the name, the part of its key) for a listed name, raw bytes: (name, name), or for one hb
+    won't use (None, what no file name can be: ? and the bytes, each one that isn't printable
+    ASCII, and the backslash, written as backslash-x and two hex digits, so two names never
+    share it)."""
+    try:
+        name = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        name = None
+    if name is not None and NAME.fullmatch(name):
+        return name, name
+    return None, "?" + "".join(chr(c) if 0x20 <= c < 0x7f and c != 0x5c else f"\\x{c:02x}" for c in raw)
+
+
+def name_key(t, part):
+    """<namespace>/<pod>/<container>/<part><suffix>, from the target's key (its list's)."""
+    return t["key"][:-len("*" + t["suffix"])] + part + t["suffix"]
 
 
 def read_record():
@@ -310,9 +506,11 @@ def dump_all(b):
     final = folder()
     new, old = final + ".new", final + ".old"
     recover()
-    before = util.read_json(os.path.join(final, RECORD), {}).get("dumps", {})
+    last = util.read_json(os.path.join(final, RECORD), {})
+    before = last.get("dumps", {})
     start = int(time.time())
-    rec = {"ts": start, "error": None, "dumps": {}}
+    deadline = time.monotonic() + RUN_SECONDS       # what's left after it isn't run
+    rec = {"ts": start, "error": None, "dumps": {}, "inventory": []}
     # Left by a run that was interrupted. With the folder in place, both are out of date: the
     # disk holds two generations at most, the folder's and the one this run writes.
     shutil.rmtree(new, ignore_errors=True)
@@ -320,31 +518,114 @@ def dump_all(b):
     os.makedirs(new, mode=0o700)
     pods, rec["error"] = list_pods()
     room = b["dumps_max_mb"] * MB                   # what this run's dumps may still take
+
+    def left():
+        return deadline - time.monotonic()
+
+    def out_of_time():
+        return f"not run: this run had used up its {RUN_SECONDS / 3600:g} h"
+
+    def dump_into(t, key, why=None, name=None, base=None):
+        """Dump one target (one of its databases, with name) into key, unless why says it can't
+        be: its record, in rec, carries on the one before. Without one, base (what an earlier
+        entry owed) gives it the time it is owed from, but no good dump it never had."""
+        nonlocal room
+        own = before.get(key)
+        if own is not None and (own.get("name") != name or (name is not None and own.get("list") != t["key"])):
+            own = None                              # another database's (a suffix changed), or another kind's
+        if own is not None:
+            prev = own
+        elif base:
+            prev = {"first_seen": base.get("last_ok") or base.get("first_seen", start), "last_ok": None}
+        else:
+            prev = {}
+        d = {"ns": t["ns"], "pod": t["pod"], "container": t["container"], "image": t["image"],
+             "first_seen": prev.get("first_seen", start), "last_ok": prev.get("last_ok")}
+        if name is not None:
+            d.update(name=name, list=t["key"])
+        t0 = time.time()
+        size, retried = 0, None
+        if why:
+            pass
+        elif room <= 0:
+            why = f"not run: this run's dumps took all of backup.dumps_max_mb ({b['dumps_max_mb']} MB)"
+        elif disk_room(new) <= 0:
+            why = f"not run: the disk has under {MIN_FREE_PERCENT}% free"
+        elif left() <= 0:
+            why = out_of_time()
+        else:
+            one = t if name is None else {**t, "command": [*t["command"], name]}
+            why, size, retried = dump_one(one, os.path.join(new, key), room, min(TIMEOUT, left()))
+        room -= size
+        d.update(ok=why is None, error=why, bytes=size, seconds=round(time.time() - t0, 1))
+        if retried:
+            d["retried"] = retried
+        if why is None:
+            d["last_ok"] = start
+        rec["dumps"][key] = d
+
     if pods is None:                                # nothing dumped: what was there is still owed
         for key, d in before.items():
             rec["dumps"][key] = {**d, "ok": False, "error": "the pods couldn't be listed", "bytes": 0}
+        # Every list goes unread too: those the record knows, and those a rule with each has now
+        # for a container the last inventory had. Each from now (or when it first went unread,
+        # or what an old rule's dump for the container owed), which a database it names later
+        # owes from, as after a list that failed.
+        unread = {d["list"]: (d["ns"], d["pod"], d["container"], d["image"]) for d in before.values() if d.get("list")}
+        for where, image in recorded_inventory(last):
+            parts = where.split("/")
+            for rule in b["dumps"]:
+                if rule.get("each") and image_name(image) in rule["images"] and len(parts) == 3:
+                    unread.setdefault(f"{where}/*{rule.get('suffix', '.sql')}", (*parts, image))
+        for key, (ns, pod, container, image) in unread.items():
+            if key in rec["dumps"]:
+                continue
+            legacy = before.get(key.replace("/*", "", 1))
+            since = (legacy.get("last_ok") or legacy.get("first_seen", start)
+                     if legacy and "name" not in legacy and "list" not in legacy else start)
+            rec["dumps"][key] = {"ns": ns, "pod": pod, "container": container, "image": image,
+                                 "first_seen": since, "last_ok": None, "ok": False,
+                                 "error": "the pods couldn't be listed", "bytes": 0}
+        rec["inventory"] = recorded_inventory(last)
+        # What runs is unknown: the last run's known stays as it was (config come and gone since
+        # isn't added; what the config names counts in the next run anyway).
+        rec["known"] = last["known"] if "known" in last else known_images(last, [], [])
     else:
+        rec["inventory"] = inventory(pods, b["dumps"], known_images(last, b["dumps"], b["dumps_ignore"]))
+        # Kept: what the config names, and what still runs. An image whose rule went stays known
+        # while its containers run, and goes with them.
+        rec["known"] = sorted(({x for r in b["dumps"] for x in r["images"]} | set(b["dumps_ignore"])
+                               | {image_name(image) for _, image in rec["inventory"]}) - DATABASE_IMAGES)
         for t in targets(pods, b["dumps"]):
-            prev = before.get(t["key"], {})
-            d = {"ns": t["ns"], "pod": t["pod"], "container": t["container"], "image": t["image"],
-                 "first_seen": prev.get("first_seen", start), "last_ok": prev.get("last_ok")}
-            t0 = time.time()
-            retried = None
+            if not t["each"]:
+                dump_into(t, t["key"], t["why"])
+                continue
+            # What its databases owe until they have their own record: what its list owed when it
+            # failed last time; or, for a rule that had no each until now, what the container's
+            # dump (<container><suffix>) owed.
+            owing = before.get(t["key"])
+            legacy = before.get(t["key"].replace("/*", "", 1))
+            base = (owing if owing and "name" not in owing else
+                    legacy if legacy and "name" not in legacy and "list" not in legacy else None)
             if t["why"]:
-                why, size = t["why"], 0
-            elif room <= 0:
-                why, size = f"not run: this run's dumps took all of backup.dumps_max_mb ({b['dumps_max_mb']} MB)", 0
-            elif disk_room(new) <= 0:
-                why, size = f"not run: the disk has under {MIN_FREE_PERCENT}% free", 0
+                names, why = None, t["why"]
+            elif left() <= 0:
+                names, why = None, out_of_time()
             else:
-                why, size, retried = dump_one(t, os.path.join(new, t["key"]), room)
-            room -= size
-            d.update(ok=why is None, error=why, bytes=size, seconds=round(time.time() - t0, 1))
-            if retried:
-                d["retried"] = retried
-            if why is None:
-                d["last_ok"] = start
-            rec["dumps"][t["key"]] = d
+                names, why = list_databases(t, os.path.join(new, ".list.partial"), min(LIST_TIMEOUT, left()))
+            if names is None:
+                # The databases it had are still owed, and so is its list: from when it first
+                # failed, which a database it lists later owes from too (it may have been there).
+                why = why if t["why"] or why.startswith("not run") else f"its databases couldn't be listed: {why}"
+                had = {k: d["name"] for k, d in before.items() if d.get("list") == t["key"] and "name" in d}
+                for key, name in sorted(had.items()):
+                    dump_into(t, key, why, name)
+                dump_into(t, t["key"], why, base=base)
+                continue
+            for raw in names:
+                name, part = listed(raw)
+                dump_into(t, name_key(t, part), None if name else "a database name hb won't use in a file name",
+                          part, base)
     rec["seconds"] = int(time.time()) - start
     util.write_json(os.path.join(new, RECORD), rec)
     shutil.rmtree(old, ignore_errors=True)
@@ -388,20 +669,25 @@ def verdict(cfg, now=None):
     owed = [d for d in failed
             if (upto - (d.get("last_ok") or d.get("first_seen", rec["ts"]))) / 3600 >= b["fail_hours"]]
     if owed:
-        return 2, (f"fail: {plural(len(owed), 'database')} without a good dump for {b['fail_hours']} h or more"
+        return 2, (f"fail: {plural(len(owed), 'dump')} without a good run for {b['fail_hours']} h or more"
                    " (sudo hb dump status)")
     if hours >= b["warn_hours"]:
         notes.insert(0, f"last dump run {hours:.0f} h ago")
     if rec.get("error"):
         notes.append("the pods couldn't be listed (sudo hb dump status)")
     elif failed:
-        notes.append(f"{len(failed)} of {plural(len(dumps), 'database dump')} failed (sudo hb dump status)")
+        notes.append(f"{len(failed)} of {plural(len(dumps), 'dump')} failed (sudo hb dump status)")
     elif not dumps:
         notes.append("backup.dumps matched no container (sudo hb dump list)")
+    # By the config as it is now; a record from before the inventory has what was uncovered then
+    nobody = uncovered(recorded_inventory(rec), b["dumps"], b["dumps_ignore"])
+    if nobody:
+        notes.append(f"{plural(len(nobody), 'database container')} no rule dumps, "
+                     f"{nobody[0][0]} ({nobody[0][1]}){' and more' if len(nobody) > 1 else ''} (sudo hb dump list)")
     if notes:
         return 1, "warn: " + "; ".join(notes)
     size = sum(d.get("bytes", 0) for d in dumps.values())
-    return 0, f"ok: {plural(len(dumps), 'database')} dumped {hours:.0f} h ago, {mb(size)}"
+    return 0, f"ok: {plural(len(dumps), 'dump')} made {hours:.0f} h ago, {mb(size)}"
 
 
 def do_run(cfg):
@@ -418,10 +704,13 @@ def do_run(cfg):
     if rec["error"]:
         print(f"no dumps: {rec['error']}")
     else:
-        print(f"{len(dumps) - len(bad)} of {plural(len(dumps), 'database')} dumped into {folder()}, "
+        print(f"{len(dumps) - len(bad)} of {plural(len(dumps), 'dump')} made into {folder()}, "
               f"{mb(sum(d['bytes'] for d in dumps.values()))}, {rec['seconds']} s")
     for k, d in sorted(bad.items()):
         print(f"  FAILED {k}: {d['error']}")
+    for where, image in uncovered(rec["inventory"], rules, cfg["backup"]["dumps_ignore"]):
+        print(f"  NO RULE {where} ({image}): a database's image no rule in backup.dumps dumps"
+              " (or name it in backup.dumps_ignore)")
     return 1 if rec["error"] or bad or not dumps else 0
 
 
@@ -430,10 +719,35 @@ def do_list(cfg):
     if pods is None:
         print(f"error: {err}", file=sys.stderr)
         return 2
-    found = targets(pods, cfg["backup"]["dumps"])
+    b = cfg["backup"]
+    found, n = targets(pods, b["dumps"]), 0
+    if any(t["each"] and not t["why"] for t in found):
+        os.makedirs(util.STATE, mode=0o700, exist_ok=True)
     for t in found:
-        print(f"{t['key']:50} {t['container']} ({t['image']})" + (f"  NOT DUMPED: {t['why']}" if t["why"] else ""))
-    print(f"{plural(len(found), 'container')} to dump into {folder()}")
+        head = f"{t['key']:50} {t['container']} ({t['image']})"
+        if t["why"]:
+            print(f"{head}  NOT DUMPED: {t['why']}")
+            continue
+        if not t["each"]:
+            print(head)
+            n += 1
+            continue
+        fd, scratch = tempfile.mkstemp(prefix=".hb-dump-list.", dir=util.STATE)
+        os.close(fd)
+        names, why = list_databases(t, scratch)
+        if names is None:
+            print(f"{head}  NOT DUMPED: its databases couldn't be listed: {why}")
+            continue
+        print(f"{head}: {plural(len(names), 'database')}")
+        for raw in names:
+            name, part = listed(raw)
+            print(f"  {name_key(t, part)}" + ("" if name else "  NOT DUMPED: a database name hb won't use in a file name"))
+            n += name is not None
+    known = known_images(read_record(), b["dumps"], b["dumps_ignore"])
+    for where, image in uncovered(inventory(pods, b["dumps"], known), b["dumps"], b["dumps_ignore"]):
+        print(f"{where + ' (' + image + ')':50}  NO RULE: a database's image no rule in backup.dumps dumps"
+              " (or name it in backup.dumps_ignore)")
+    print(f"{plural(n, 'dump')} to make into {folder()}")
     return 0
 
 
