@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 from tools import load_tool, temp_state  # noqa: E402
@@ -55,6 +56,29 @@ class InventoryTest(unittest.TestCase):
         rc, line = inventory.verdict()
         self.assertEqual(rc, 1)
         self.assertIn("couldn't read firewalld.txt", line)
+
+    def test_the_cluster_dump_takes_every_cluster_wide_kind_but_what_the_cluster_remakes(self):
+        asked = []
+
+        def sh(*cmd, timeout=300):
+            if "api-resources" in cmd:
+                self.assertIn("--namespaced=false", cmd)
+                return "\n".join(["namespaces", "nodes", "persistentvolumes", "apiservices.apiregistration.k8s.io",
+                                  "customresourcedefinitions.apiextensions.k8s.io", "clusterroles.rbac.authorization.k8s.io",
+                                  "ipamhandles.crd.projectcalico.org", "globalnetworkpolicies.crd.projectcalico.org",
+                                  "gatewayclasses.gateway.networking.k8s.io",
+                                  "validatingadmissionpolicies.admissionregistration.k8s.io"]) + "\n"
+            asked.append(cmd[cmd.index("get") + 1])
+            return json.dumps({"items": [{"kind": "Namespace", "metadata": {"name": "shop"}}]})
+        with mock.patch.object(inventory, "sh", sh):
+            out = json.loads(inventory.k8s_cluster_json())
+        self.assertEqual(asked, ["namespaces,persistentvolumes,customresourcedefinitions.apiextensions.k8s.io,"
+                                 "clusterroles.rbac.authorization.k8s.io,globalnetworkpolicies.crd.projectcalico.org,"
+                                 "gatewayclasses.gateway.networking.k8s.io,"
+                                 "validatingadmissionpolicies.admissionregistration.k8s.io"])
+        self.assertEqual(out["items"][0]["metadata"]["name"], "shop")
+        with mock.patch.object(inventory, "sh", lambda *cmd, timeout=300: "nodes\n" if "api-resources" in cmd else 1 / 0):
+            self.assertEqual(json.loads(inventory.k8s_cluster_json()), {"items": []})   # nothing to ask for
 
     def test_verdict(self):
         self.assertEqual(inventory.verdict()[0], 0)

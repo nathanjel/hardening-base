@@ -29,7 +29,11 @@ The dump (root-only; the backup is encrypted):
   docker.txt          containers
   snaps.txt           snaps, their channels and notes
   k8s/addons.txt      microk8s add-ons, enabled and not
-  k8s/cluster.json    namespaces, volumes, cluster issuers, storage and ingress classes
+  k8s/cluster.json    every cluster-wide object: namespaces, volumes, classes, ClusterRoles
+                      and their bindings, CRDs (whole), admission policies and webhooks,
+                      GatewayClasses, cluster issuers, cluster-wide network policies, ...,
+                      except what the cluster makes and remakes by itself: nodes, API
+                      services, IP addresses, CSRs, Calico's IP blocks and the like
   k8s/objects.json    every object in every namespace (secrets included), except what
                       the cluster makes and remakes by itself: pods, replica sets,
                       events, endpoints, leases, ACME orders and the like
@@ -68,8 +72,16 @@ SKIP_TYPES = {"events", "events.events.k8s.io", "pods", "replicasets.apps", "con
               "endpoints", "leases.coordination.k8s.io", "csistoragecapacities.storage.k8s.io",
               "challenges.acme.cert-manager.io", "orders.acme.cert-manager.io",
               "certificaterequests.cert-manager.io"}
-CLUSTER_TYPES = ["namespaces", "persistentvolumes", "clusterissuers.cert-manager.io",
-                 "storageclasses.storage.k8s.io", "ingressclasses.networking.k8s.io"]
+# Cluster-wide, the same: every kind but what the cluster makes and remakes (the node agents,
+# the API server, Calico's IP address management). What hb rebuild creates from the dump is its
+# own choice (namespaces, volumes, cluster issuers); the rest is kept to restore by hand.
+CLUSTER_SKIP = {"nodes", "componentstatuses", "apiservices.apiregistration.k8s.io",
+                "certificatesigningrequests.certificates.k8s.io", "csinodes.storage.k8s.io",
+                "volumeattachments.storage.k8s.io", "resourceslices.resource.k8s.io",
+                "ipaddresses.networking.k8s.io", "servicecidrs.networking.k8s.io",
+                "blockaffinities.crd.projectcalico.org", "ipamblocks.crd.projectcalico.org",
+                "ipamhandles.crd.projectcalico.org", "caliconodestatuses.crd.projectcalico.org",
+                "clusterinformations.crd.projectcalico.org"}
 WARN_HOURS = 50
 DRIFT_KEEP_DAYS = 90
 EPHEMERAL = range(32768, 61000)
@@ -246,9 +258,8 @@ def k8s_types(namespaced):
 
 
 def k8s_cluster_json():
-    there = set(k8s_types(False))
-    types = [t for t in CLUSTER_TYPES if t in there]
-    return json.dumps(kubectl_json(",".join(types)), indent=1) + "\n"
+    types = [t for t in k8s_types(False) if t not in CLUSTER_SKIP]
+    return json.dumps(kubectl_json(",".join(types)) if types else {"items": []}, indent=1) + "\n"
 
 
 def k8s_objects_json():
