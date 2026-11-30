@@ -317,6 +317,12 @@ reboot = "never"              # "window": a reboot due happens in the window, un
                               # time, only when settled (every pod Ready, nothing busy), and over by the
                               # window's end (the last starts 30 minutes before it). "never": hb machines
                               # reboot MACHINE, by hand; a reboot waiting 7 days warns either way
-busy_pods = []                # label selectors (key=value, or key): a running pod one picks means someone
-                              # works on that machine, so hb machines reboot waits (after its cordon) and
-                              # never drains it then; e.g. what your machine launcher labels its own pods
+busy_pods = []                # label selectors (key=value, or key): a pod one picks (any phase but Succeeded
+                              # or Failed) means someone works on that machine, so hb machines reboot waits
+                              # (after its cordon) and never drains it then; e.g. your launcher's own pods
+busy_pod_names = []           # namespace/name patterns of such pods, e.g. ["kube-system/hostpath-provisioner-*"]
+                              # (microk8s' volume helpers make and remove volume folders)
+busy_annotations = []         # Node annotation key prefixes, e.g. ["busy.example.com/"]: a launcher that
+                              # flags each piece of its work on the Node before it starts, and then looks
+                              # for a cordon. hb reads them fresh after its cordon (and before it, in the
+                              # window), so one of the two always sees the other

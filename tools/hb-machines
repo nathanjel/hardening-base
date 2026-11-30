@@ -56,10 +56,13 @@ and no snap refresh here: microk8s stays held, and kernels wait for a reboot by 
 
 A reboot: hb cordons the Node, with a note in its annotation hardening-base/cordoned (why and
 when), unless it is cordoned already. A cordon that was there before is never lifted by hb. Then
-hb waits for work that started just before the cordon to end (BUSY_WAIT at most): a running pod
-that machines.busy_pods selects (whatever launches the machines marks its own pods), or a Job not
-done; whoever starts work on a machine marks it first and then looks for a cordon, so one of the
-two always sees the other. The drain deletes every pod there but the DaemonSets' and hb's own
+hb waits for work that started just before the cordon to end (BUSY_WAIT at most). Busy means: an
+annotation on the Node whose key starts with one of machines.busy_annotations (whatever launches
+the machines flags each piece of its work there), a pod not done that machines.busy_pods selects
+or machines.busy_pod_names names (any phase but Succeeded or Failed), or a Job not done. Whoever
+starts work on a machine flags it first and then looks for a cordon; hb writes its cordon first
+and then reads the flags fresh (a GET of the Node, never a cache), and a read that fails counts
+as busy. The API server orders the two writes on the Node, so one side always sees the other. The drain deletes every pod there but the DaemonSets' and hb's own
 (deleted, not evicted, so no PodDisruptionBudget holds it; DRAIN_SECONDS at most); pods pinned to
 the machine wait, Pending, for it to come back. The machine reboots through hb's pod (systemd-run
 --on-active, so the command returns first); hb waits for a new boot ID and Ready (REBOOT_WAIT
@@ -70,7 +73,7 @@ start, or a drain that didn't finish, lifts hb's own cordon again and changes no
 In the window (machines.reboot "window"), after the night's upgrades: each Ready machine whose
 last look says a reboot is due, one at a time, without asking, and only while REBOOT_BUDGET is
 left of the window, so it is over by its end. Only a settled machine: every pod Ready, nothing
-busy (machines.busy_pods, a Job), no cordon but hb's own. Otherwise the next run (15 minutes on)
+busy (checked before the cordon too, so a rollout isn't left unschedulable), no cordon but hb's own. Otherwise the next run (15 minutes on)
 tries again, and the next night after that. Each reboot is noted for the digest; one that doesn't
 come back texts the owner. A reboot waiting REBOOT_WARN_DAYS shows in the check, as on the host.
 
@@ -86,11 +89,13 @@ for its first hour, after that it never joined. The last status is kept in
 and warns about a machine that isn't Ready, never joined, the last status couldn't look at, or
 that still has an account to remove or a snap not held.
 
-Config ([machines] in hb.toml): label, image, remove_accounts, upgrade, window, reboot, busy_pods. The upgrade's own settings
+Config ([machines] in hb.toml): label, image, remove_accounts, upgrade, window, reboot, busy_pods,
+busy_pod_names, busy_annotations. The upgrade's own settings
 are [upgrade]'s (release, security_only, repos, window_end).
 """
 import contextlib
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -124,6 +129,7 @@ JOIN_GRACE = 3600                   # a Node no kubelet has reported for this lo
 WINDOW = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])-([01][0-9]|2[0-3]):([0-5][0-9])")
 REBOOT_WARN_DAYS = 7                # a reboot waiting this long shows in the check, as on the host
 MANAGED = {"app.kubernetes.io/managed-by": "hb"}
+BUSY_PREFIX = re.compile(r"[a-z0-9](?:[-a-z0-9.]*[a-z0-9])?/[-A-Za-z0-9_.]*")   # a DNS-subdomain prefix, then /
 
 
 def settings_problem(cfg):
@@ -140,6 +146,12 @@ def settings_problem(cfg):
     busy = m["busy_pods"]
     if not isinstance(busy, list) or not all(isinstance(b, str) and LABEL.fullmatch(b.partition("=")[0]) for b in busy):
         return f"machines.busy_pods {busy!r} must be a list of label selectors (key=value, or key)"
+    flags = m["busy_annotations"]
+    if not isinstance(flags, list) or not all(isinstance(f, str) and BUSY_PREFIX.fullmatch(f) for f in flags):
+        return f"machines.busy_annotations {flags!r} must be a list of annotation key prefixes, e.g. \"busy.example.com/\""
+    names = m["busy_pod_names"]
+    if not isinstance(names, list) or not all(isinstance(n, str) and n.count("/") == 1 and n.strip("/") == n for n in names):
+        return f"machines.busy_pod_names {names!r} must be a list of namespace/name patterns, e.g. \"kube-system/helper-*\""
     if not isinstance(m["window"], str) or not WINDOW.fullmatch(m["window"]) or \
             m["window"].split("-")[0] == m["window"].split("-")[1]:
         return f"machines.window {m['window']!r} must be HH:MM-HH:MM, e.g. \"01:45-03:45\""
@@ -978,14 +990,46 @@ def selects(selector, labels):
 
 
 def busy_with(cfg, pods):
-    """Why a machine is busy, from its pods: running ones machines.busy_pods selects (someone works
+    """Why a machine is busy, from its pods: ones not done (any phase but Succeeded or Failed, so
+    Pending too) that machines.busy_pods selects or machines.busy_pod_names names (someone works
     there), and Jobs not done. [] when none, None when the pods can't be listed."""
     if pods is None:
         return None
     why = [f"{p['name']} runs ({sel})" for p in pods if not p["done"]
            for sel in cfg["machines"]["busy_pods"] if selects(sel, p["labels"])]
+    why += [f"{p['name']} runs" for p in pods if not p["done"]
+            and any(fnmatch.fnmatchcase(p["name"], pat) for pat in cfg["machines"]["busy_pod_names"])]
     why += [f"{p['name']} (a Job) runs" for p in pods if p["owner"] == "Job" and not p["done"]]
     return why
+
+
+def busy_flags(cfg, annotations):
+    """The Node's annotations whose key starts with one of machines.busy_annotations: each is a
+    piece of someone's work on the machine (its value, JSON for people, may say what)."""
+    found = []
+    for key, value in sorted(annotations.items()):
+        if any(key.startswith(prefix) for prefix in cfg["machines"]["busy_annotations"]):
+            try:
+                what = json.loads(value).get("what", "")
+            except (ValueError, AttributeError):
+                what = ""
+            found.append(key + (f" ({what})" if what else ""))
+    return found
+
+
+def busy_now(cfg, name):
+    """Why someone works on name's machine now, read fresh: a GET of its Node (no cache, no
+    resourceVersion, so after hb's cordon it sees every flag written before), then its pods. []
+    when nobody does; None when either read fails, which is never "nobody"."""
+    rc, out, _ = kube("get", "node", name, "-o", "json", timeout=60, read=True)
+    try:
+        item = json.loads(out) if rc == 0 else None
+    except ValueError:
+        item = None
+    if not isinstance(item, dict):
+        return None
+    pods = busy_with(cfg, pods_on(name))
+    return None if pods is None else busy_flags(cfg, (item.get("metadata") or {}).get("annotations") or {}) + pods
 
 
 def cordon(name, note):
@@ -1068,7 +1112,7 @@ def do_reboot(cfg, name, yes=False, unattended=False):
                 return 2
             _, reason, unknown = reboot_reason(pod, node)
             pods = pods_on(name)
-            busy = busy_with(cfg, pods)
+            busy = busy_now(cfg, name)
             if pods is None:
                 print(f"{name}: can't list its pods: not rebooted")
                 return 2
@@ -1078,6 +1122,7 @@ def do_reboot(cfg, name, yes=False, unattended=False):
                 why = ("no reboot needed" if reason == "" else
                        "can't tell whether a reboot is needed" if reason is None else
                        "cordoned, not by hb: left alone" if not ours else
+                       "can't tell whether someone works there" if busy is None else
                        f"busy: {'; '.join(busy)}" if busy else
                        f"not settled, {len(waiting)} pods not Ready: {', '.join(waiting[:5])}" if waiting else "")
                 if why:
@@ -1089,8 +1134,8 @@ def do_reboot(cfg, name, yes=False, unattended=False):
                   "and come back after"
                   + ("" if ours else "; it is cordoned already, not by hb: it stays cordoned afterwards, and they "
                                      "wait for you to uncordon it"))
-            if busy:
-                print(f"  busy now: {'; '.join(busy)}")
+            if busy or busy is None:
+                print(f"  busy now: {'; '.join(busy) if busy else 'can not tell (a read failed)'}")
             if not (yes or unattended) and not util.ask(f"reboot {name} now?"):
                 return 1
             now = int(time.time())
@@ -1102,18 +1147,19 @@ def do_reboot(cfg, name, yes=False, unattended=False):
                     uncordon(name)
                     print(f"{name}: {why}: not rebooted")
                     return 2
-            # work started just before the cordon: whoever starts work on a machine checks for a
-            # cordon after marking it (its pod), so one of the two always sees the other
+            # work started just before the cordon: whoever starts work on a machine marks it first
+            # (its flag on the Node, its pod) and then looks for a cordon, and hb reads the marks
+            # fresh after writing its cordon, so one of the two always sees the other
             deadline = time.time() + BUSY_WAIT
             while True:
-                busy = busy_with(cfg, pods_on(name))
+                busy = busy_now(cfg, name)
                 if busy == []:
                     break
                 if busy is None or time.time() > deadline:
                     if ours:
                         uncordon(name)
                     print(f"{name}: still busy after {BUSY_WAIT // 60} minutes: "
-                          f"{'; '.join(busy) if busy else 'its pods can not be listed'}; not rebooted")
+                          f"{'; '.join(busy) if busy else 'can not tell (a read failed)'}; not rebooted")
                     return 1
                 time.sleep(POLL)
             rc, why = drain(name)

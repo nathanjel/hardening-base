@@ -63,7 +63,15 @@ DEFAULTS = {
 RCS = {"getent": "2"}
 KERNEL_AFTER = "6.1.190-237.446.amzn2023.x86_64"
 if a[0] == "get" and a[1] == "node":              # one Node by name: after the reboot, another boot
+    if has("node-get-fail"):
+        sys.stderr.write("Error from server: etcdserver: request timed out\n"); sys.exit(1)
     item = next(i for i in json.loads(cat("nodes.json"))["items"] if i["metadata"]["name"] == a[2])
+    flags = int(cat("flag-count", "0") or 0)       # the launcher's flag, there for this many reads
+    if flags > 0:
+        item["metadata"].setdefault("annotations", {})["busy.example.com/3f9a1c0b"] = json.dumps(
+            {"what": "deploy, slot apps", "since": "2026-11-30T19:02:11Z", "pid": 1234})
+        with open(os.path.join(d, "flag-count"), "w") as f:
+            f.write(str(flags - 1))
     if has("rebooted"):
         if has("never-back"):
             item["status"]["conditions"] = [{"type": "Ready", "status": "Unknown"}]
@@ -95,6 +103,9 @@ if a[0] == "get" and a[1] == "pods" and "--field-selector" in a:
              "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}},
             {"metadata": {"namespace": "hb-machines", "name": "reboot-m1", "labels": {"app.kubernetes.io/managed-by": "hb"}},
              "status": {"phase": "Running"}}]
+    if has("helper-pod"):
+        pods.append({"metadata": {"namespace": "kube-system", "name": "hostpath-provisioner-pvc-1a2b", "labels": {}},
+                     "status": {"phase": "Pending"}})
     if has("unready-pod"):
         pods.append({"metadata": {"namespace": "slot-b", "name": "api-1", "labels": {},
                                   "ownerReferences": [{"kind": "ReplicaSet"}]},
@@ -1159,6 +1170,94 @@ class WindowTest(Base):
         rc, line = machines.verdict(settings())
         self.assertEqual(rc, 1)
         self.assertIn("didn't happen: the drain didn't finish: x", line)
+
+
+class HandshakeTest(Base):
+    """The launcher's side (30 Nov): a flag per piece of work, an annotation on the Node whose key
+    starts with a prefix; hb reads the flags fresh after its cordon, and before it in the window."""
+
+    def setUp(self):
+        super().setUp()
+        self.notes = []
+        for name, value in (("ask", lambda q: True), ("notify", lambda *a: self.notes.append(a))):
+            self.addCleanup(setattr, machines.util, name, getattr(machines.util, name))
+            setattr(machines.util, name, value)
+        self.addCleanup(setattr, machines, "may_start_reboot", machines.may_start_reboot)
+        machines.may_start_reboot = lambda cfg, now=None: True
+        self.nodes(node())
+        self.put("out-grubby", "/boot/vmlinuz-6.1.190-237.446.amzn2023.x86_64\n")
+        self.cfg = settings(reboot="window", busy_annotations=["busy.example.com/"],
+                            busy_pods=["app.kubernetes.io/managed-by=launcher"],
+                            busy_pod_names=["kube-system/hostpath-provisioner-*"])
+
+    def run_it(self, unattended):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = machines.do_reboot(self.cfg, "m1", yes=True, unattended=unattended)
+        return rc, buf.getvalue()
+
+    def due(self):
+        util.write_json(machines.state_path(), {"machines": {"m1": {"reboot": "kernel x is set to boot", "at": 1}}})
+
+    def test_by_hand_hb_waits_for_the_flag_after_its_cordon(self):
+        self.put("flag-count", "3")
+        rc, out = self.run_it(unattended=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("busy now: busy.example.com/3f9a1c0b (deploy, slot apps)", out)
+        kinds = [c[:2] for c in self.calls()]
+        cordon = kinds.index(["cordon", "m1"])
+        self.assertIn(["get", "node"], kinds[cordon:kinds.index(["drain", "m1"])])   # read again after the cordon
+        self.assertTrue(os.path.exists(os.path.join(self.d, "rebooted")))
+
+    def test_a_flag_left_up_gives_up(self):
+        machines.BUSY_WAIT, old = 0, machines.BUSY_WAIT
+        self.addCleanup(setattr, machines, "BUSY_WAIT", old)
+        self.put("flag-count", "99")
+        rc, out = self.run_it(unattended=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("still busy after 0 minutes: busy.example.com/3f9a1c0b (deploy, slot apps)", out)
+        self.assertIn(["uncordon", "m1"], [c[:2] for c in self.calls()])
+        self.assertNotIn("drain", [c[0] for c in self.calls()])
+
+    def test_the_window_never_cordons_over_a_flag(self):
+        self.put("flag-count", "99")
+        rc, out = self.run_it(unattended=True)
+        self.assertEqual(rc, 0)
+        self.assertIn("m1: busy: busy.example.com/3f9a1c0b (deploy, slot apps); tried again later", out)
+        self.assertNotIn("cordon", [c[0] for c in self.calls()])
+
+    def test_a_failed_read_is_never_nobody(self):
+        self.put("node-get-fail", "")
+        rc, out = self.run_it(unattended=True)
+        self.assertIn("m1: can't tell whether someone works there; tried again later", out)
+        self.assertNotIn("cordon", [c[0] for c in self.calls()])
+
+    def test_the_volume_helper_pods(self):
+        self.put("helper-pod", "")
+        rc, out = self.run_it(unattended=True)
+        self.assertIn("m1: busy: kube-system/hostpath-provisioner-pvc-1a2b runs", out)
+        self.assertNotIn("cordon", [c[0] for c in self.calls()])
+
+    def test_flags_by_prefix_only(self):
+        found = machines.busy_flags(self.cfg, {
+            "busy.example.com/1": json.dumps({"what": "prune images"}),
+            "busy.example.com/2": "not json",
+            "example.com/busy": "x", "hardening-base/cordoned": "hb: reboot",
+            "other.busy.example.com/3": "{}"})
+        self.assertEqual(found, ["busy.example.com/1 (prune images)", "busy.example.com/2"])
+
+    def test_a_pending_pod_of_the_launcher_counts(self):
+        pods = [{"name": "a/pull", "owner": "", "done": False, "ready": False,
+                 "labels": {"app.kubernetes.io/managed-by": "launcher"}}]
+        self.assertEqual(machines.busy_with(self.cfg, pods), ["a/pull runs (app.kubernetes.io/managed-by=launcher)"])
+
+    def test_settings(self):
+        for keys, word in (({"busy_annotations": ["busy"]}, "busy_annotations"),
+                           ({"busy_annotations": "busy.example.com/"}, "busy_annotations"),
+                           ({"busy_pod_names": ["helper-*"]}, "busy_pod_names"),
+                           ({"busy_pod_names": ["/x/"]}, "busy_pod_names")):
+            self.assertIn(word, machines.settings_problem(settings(**keys)) or "", keys)
+        self.assertIsNone(machines.settings_problem(self.cfg))
 
 
 class ScriptTest(unittest.TestCase):
