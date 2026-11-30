@@ -59,6 +59,8 @@ disk_fail_pct = 90
 reboot_fail_days = 7          # a newer kernel waiting this long counts as a failure
 cert_warn_days = 14           # warn when a site's certificate expires sooner
 nvme_wear_warn_pct = 80       # warn when an NVMe drive reports this much wear
+pod_grace_minutes = 15        # a pod or node not Ready counts as down only after this long (a deploy, a
+                              # move, a machine's reboot); a Job's pods are judged by the Job
 
 [snapshot]
 dir = "/.hb-snapshots"

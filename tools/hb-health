@@ -5,10 +5,15 @@
   hb health check    one-line verdict (exit 0 ok, 1 warn, 2 fail)
 
 Run with sudo: btrfs device errors and NVMe health are root-only (skipped otherwise).
+A pod or a node that isn't Ready fails the k8s check only after health.pod_grace_minutes (a
+deploy, a move or a worker machine's reboot leaves them starting for a while); a pod a Job runs is
+judged by its Job; a cordoned node is Ready.
+
 Config ([health] in hb.toml): containers, urls, mounts, registry,
 asterisk_container, disk_warn_pct, disk_fail_pct, reboot_fail_days,
-cert_warn_days, nvme_wear_warn_pct.
+cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes.
 """
+import datetime
 import json
 import os
 import re
@@ -165,11 +170,17 @@ def check_containers(cfg):
 def check_k8s(cfg):
     if not os.path.exists(KUBECTL[0]):
         return SKIP, "microk8s not installed"
-    rc, out = run(*KUBECTL, "get", "nodes", "--no-headers")
+    now, grace = time.time(), (cfg.get("health") or {}).get("pod_grace_minutes", 15) * 60
+    rc, out = run(*KUBECTL, "get", "nodes", "-o", "json")
     if rc != 0:
         return FAIL, "API not answering"
-    if any(ln.split()[1] != "Ready" for ln in out.splitlines()):
-        return FAIL, "node not Ready"
+    try:
+        nodes = json.loads(out)["items"]
+    except (ValueError, KeyError):
+        return FAIL, "cannot list nodes"
+    down, notes = node_states(nodes, now, grace)
+    if down:
+        return FAIL, "; ".join(down)
     rc, out = run(*KUBECTL, "get", "pods", "-A", "-o", "json")
     try:
         pods = json.loads(out)["items"] if rc == 0 else None
@@ -178,14 +189,58 @@ def check_k8s(cfg):
     if pods is None:
         return FAIL, "cannot list pods"
     ctl = None
-    if any(p.get("status", {}).get("reason") == "Evicted" for p in pods):
+    if any(p.get("status", {}).get("reason") == "Evicted" or ((controller_ref(p) or {}).get("kind") == "Job"
+           and not pod_fine(p)) for p in pods):
         ctl = controllers()
-    bad, evicted, fine = pod_states(pods, ctl)
+    bad, evicted, fine, starting = pod_states(pods, ctl, now, grace)
     left = (f"; {evicted} evicted pods left over (kubectl delete pod -A --field-selector=status.phase=Failed)"
             if evicted else "")
     if bad:
         return FAIL, "; ".join(bad) + left
-    return (WARN if evicted else OK), f"node Ready, {fine} pods fine" + left
+    text = (f"{len(nodes)} nodes Ready" if len(nodes) > 1 else "node Ready") + f", {fine} pods fine"
+    text += f", {len(starting)} not ready yet ({', '.join(starting[:3])}{', ...' if len(starting) > 3 else ''})" \
+        if starting else ""
+    return (WARN if evicted else OK), text + "".join(f"; {n}" for n in notes) + left
+
+
+def stamp(text):
+    """Epoch seconds from a Kubernetes timestamp (2026-11-30T18:53:12Z), or None."""
+    try:
+        return datetime.datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def not_ready_since(obj):
+    """Since when a pod or Node hasn't been Ready: its Ready condition's last change when that is
+    False or Unknown, its creation when it has none yet; None when neither says."""
+    st, meta = obj.get("status", {}), obj.get("metadata", {})
+    cond = next((c for c in st.get("conditions") or [] if c.get("type") == "Ready"), None)
+    return stamp(cond.get("lastTransitionTime")) if cond else stamp(meta.get("creationTimestamp"))
+
+
+def node_states(nodes, now, grace):
+    """([Nodes down past the grace], [notes]). A Node no kubelet has ever reported for (one made
+    ahead of a machine's launch) is hb machines' to judge; a cordon is only a note; a Node not
+    Ready for less than the grace (a reboot, a join) is a note too."""
+    down, notes = [], []
+    for n in nodes:
+        name, st = n.get("metadata", {}).get("name", "?"), n.get("status", {})
+        ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in st.get("conditions") or [])
+        if not (st.get("nodeInfo") or {}).get("machineID"):
+            notes.append(f"node {name} never joined (hb machines check)")
+            continue
+        if ready:
+            if n.get("spec", {}).get("unschedulable"):
+                notes.append(f"node {name} cordoned")
+            continue
+        since = not_ready_since(n)
+        at = f" since {datetime.datetime.fromtimestamp(since):%H:%M}" if since else ""
+        if since and now - since < grace:
+            notes.append(f"node {name} not Ready{at}")
+        else:
+            down.append(f"node {name} not Ready{at}")
+    return down, notes
 
 
 CONTROLLERS = "deployments,replicasets,statefulsets,daemonsets,jobs"
@@ -236,15 +291,46 @@ def recovered(p, ctl):
     return False, f"{kind} {name} has {have} of {want} available"
 
 
-def pod_states(pods, ctl=None):
-    """([pods that are down, as "ns/name why have/want"], evicted pods left over, pods fine).
+def pod_fine(p):
+    st = p.get("status", {})
+    cs = st.get("containerStatuses") or []
+    return st.get("phase") == "Succeeded" or (st.get("phase") == "Running" and cs and all(c.get("ready") for c in cs))
+
+
+CRASH_RESTARTS = 5                  # a crash loop this deep counts at once: it keeps resetting Ready's clock
+
+
+def job_verdict(p, ctl):
+    """For a pod a Job runs: "ok" (the Job succeeded, or still runs and may retry it), "failed: why"
+    (the Job gave up), or None when the Job can't be read (the pod is judged as any other)."""
+    ref = controller_ref(p)
+    job = (ctl or {}).get((ref or {}).get("uid"))
+    if not job:
+        return None
+    st, spec = job.get("status", {}), job.get("spec", {})
+    failed = next((c for c in st.get("conditions") or [] if c.get("type") == "Failed" and c.get("status") == "True"), None)
+    if failed:
+        return f"failed: Job {job['metadata'].get('name')} {failed.get('reason') or 'failed'}"
+    return "ok"
+
+
+def pod_states(pods, ctl=None, now=None, grace=0):
+    """([pods that are down, as "ns/name why have/want"], evicted pods left over, pods fine,
+    [pods not ready yet]).
+
+    A pod that isn't ready counts as down only once it has been so for longer than grace seconds
+    (since its Ready condition last changed, or since it was made): a deploy, a move or a machine's
+    reboot leaves pods starting for a while. A pod with no time to tell by, a failed one, and a
+    crash loop CRASH_RESTARTS deep count at once. A pod a Job runs is judged by the Job: one it
+    retries, or one it replaced and then succeeded, is no failure; a Job that gave up is.
 
     A pod the kubelet evicted (disk or memory pressure) stays as a Failed record. Once
     its controller has all the pods it wants available again (the Deployment above a
     ReplicaSet, so rollouts count; a StatefulSet's replicas; a DaemonSet's nodes; a
     Job's completions), the record is only worth a warning. Otherwise the evicted pod
     is a pod that is down."""
-    bad, evicted, fine = [], [], 0
+    now = now or time.time()
+    bad, evicted, fine, starting, jobs = [], [], 0, [], set()
     for p in pods:
         st, meta = p.get("status", {}), p.get("metadata", {})
         phase = st.get("phase")
@@ -259,8 +345,23 @@ def pod_states(pods, ctl=None):
         if phase == "Running" and cs and ready == want:
             fine += 1
             continue
+        name = f"{meta.get('namespace')}/{meta.get('name')}"
+        if (controller_ref(p) or {}).get("kind") == "Job":
+            verdict = job_verdict(p, ctl)
+            if verdict == "ok" and phase in ("Failed", "Running"):
+                continue                                   # a try the Job retries, or one still running
+            if verdict and verdict.startswith("failed"):
+                if verdict not in jobs:
+                    jobs.add(verdict)
+                    bad.append(f"{meta.get('namespace')}/{verdict[len('failed: '):]}")
+                continue
         why = next((c["state"]["waiting"].get("reason") for c in cs if "waiting" in c.get("state", {})), None)
-        bad.append(f"{meta.get('namespace')}/{meta.get('name')} {why or st.get('reason') or phase} {ready}/{want}")
+        looping = why == "CrashLoopBackOff" and max((c.get("restartCount", 0) for c in cs), default=0) >= CRASH_RESTARTS
+        since = not_ready_since(p)
+        if phase != "Failed" and not looping and since and now - since < grace:
+            starting.append(name)
+            continue
+        bad.append(f"{name} {why or st.get('reason') or phase} {ready}/{want}")
     left = 0
     for p in evicted:
         ok, why = recovered(p, ctl)
@@ -269,7 +370,7 @@ def pod_states(pods, ctl=None):
         else:
             meta = p.get("metadata", {})
             bad.append(f"{meta.get('namespace')}/{meta.get('name')} Evicted, {why}")
-    return bad, left, fine
+    return bad, left, fine, starting
 
 
 def http_status(url):

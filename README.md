@@ -50,7 +50,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-breakglass` | a rescue account and a printable kit for one trusted person: passphrase-protected key, recovery codes, console password, its own restic key; logging in to it sends an SMS |
 | `hb-fail2ban` | fail2ban's sshd jail from `hb.toml`, kept from banning you: failed codes don't count, an address that logged in within a day is never banned, an SMS when one that logged in within a month is; `hb fail2ban unban ADDRESS` |
 | `hb-snapshot` | read-only btrfs snapshots of `/` before risky changes |
-| `hb-health` | reboot pending, RAID, NVMe wear, btrfs, disk, mounts, containers, k8s, sites and certificates, registry, SIP trunk |
+| `hb-health` | reboot pending, RAID, NVMe wear, btrfs, disk, mounts, containers, k8s (a pod or node not Ready counts after a grace, a Job's pods by the Job), sites and certificates, registry, SIP trunk |
 | `hb-status` | runs every check every 15 minutes, writes the login banner, passes changes to hb-notify |
 | `hb-notify` | events for the banner; failures also as SMS through any command you name (rate-limited), with a second route for when the first is down (`hooks/sms-supervoip`) |
 | `hb-alerts` | mdadm and smartd report through hb-notify, no mail server needed |

@@ -1,8 +1,10 @@
 """hb-health's k8s check on pod and controller lists shaped like kubectl's JSON."""
+import datetime
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -47,14 +49,35 @@ MOWAPSA = [ctl("Deployment", "dep-mowapsa", {"replicas": 2}, {"availableReplicas
 RUNNING = [pod("default", f"mowapsa-new{i}", "Running", 1, owner=("ReplicaSet", "rs-mowapsa")) for i in range(2)]
 
 
-class K8sCheckTest(unittest.TestCase):
-    def check(self, pods, controllers=(), readable=True):
+def iso(ago):
+    """A Kubernetes timestamp ago seconds back."""
+    return datetime.datetime.fromtimestamp(time.time() - ago, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def node(name="node1", ready=True, since=None, cordoned=False, joined=True):
+    cond = {"type": "Ready", "status": "True" if ready else "Unknown"}
+    if since is not None:
+        cond["lastTransitionTime"] = iso(since)
+    return {"metadata": {"name": name}, "spec": {"unschedulable": True} if cordoned else {},
+            "status": {"conditions": [cond], "nodeInfo": {"machineID": "m-" + name} if joined else {}}}
+
+
+def not_ready_for(p, ago, restarts=0):
+    """p, its Ready condition False since ago seconds (and its containers restarted that often)."""
+    p["status"]["conditions"] = [{"type": "Ready", "status": "False", "lastTransitionTime": iso(ago)}]
+    for c in p["status"].get("containerStatuses") or []:
+        c["restartCount"] = restarts
+    return p
+
+
+class K8sBase(unittest.TestCase):
+    def check(self, pods, controllers=(), readable=True, nodes=None, cfg=None):
         old = health.run
         self.addCleanup(setattr, health, "run", old)
 
         def run(*cmd, timeout=30):
             if "nodes" in cmd:
-                return 0, "node1 Ready <none> 154d v1.35.6\n"
+                return 0, json.dumps({"items": nodes or [node()]})
             if health.CONTROLLERS in cmd:
                 return (0, json.dumps({"items": list(controllers)})) if readable else (1, "")
             return 0, json.dumps({"items": pods})
@@ -62,8 +85,10 @@ class K8sCheckTest(unittest.TestCase):
         old_exists = health.os.path.exists
         self.addCleanup(setattr, health.os.path, "exists", old_exists)
         health.os.path.exists = lambda p: True if p == health.KUBECTL[0] else old_exists(p)
-        return health.check_k8s({})
+        return health.check_k8s(cfg or {})
 
+
+class K8sCheckTest(K8sBase):
     def test_all_fine(self):
         self.assertEqual(self.check(RUNNING + [pod("scriba", "backup-1", "Succeeded", 0)]),
                          (health.OK, "node Ready, 2 pods fine"))
@@ -139,12 +164,79 @@ class K8sCheckTest(unittest.TestCase):
     def test_unreadable_list_fails(self):
         old = health.run
         self.addCleanup(setattr, health, "run", old)
-        health.run = lambda *cmd, timeout=30: (0, "node1 Ready x y z\n") if "nodes" in cmd else (0, "not json")
+        health.run = lambda *cmd, timeout=30: (0, json.dumps({"items": [node()]})) if "nodes" in cmd else (0, "not json")
         old_exists = health.os.path.exists                  # as if microk8s were installed, wherever this runs
         self.addCleanup(setattr, health.os.path, "exists", old_exists)
         health.os.path.exists = lambda p: True if p == health.KUBECTL[0] else old_exists(p)
         self.assertEqual(health.check_k8s({})[0], health.FAIL)
 
+
+
+class GraceTest(K8sBase):
+    """C4 (30 Nov): a pod or node not Ready yet is no failure for pod_grace_minutes."""
+
+    def test_a_pod_starting_is_not_down_yet(self):
+        level, text = self.check(RUNNING + [not_ready_for(pod("slot-a", "web-2", "Pending"), 120)])
+        self.assertEqual(level, health.OK, text)
+        self.assertEqual(text, "node Ready, 2 pods fine, 1 not ready yet (slot-a/web-2)")
+
+    def test_past_the_grace_it_is(self):
+        level, text = self.check(RUNNING + [not_ready_for(pod("slot-a", "web-2", "Running", 0, waiting="ContainerCreating"), 16 * 60)])
+        self.assertEqual(level, health.FAIL)
+        self.assertIn("slot-a/web-2 ContainerCreating 0/1", text)
+
+    def test_the_grace_is_a_setting(self):
+        p = not_ready_for(pod("slot-a", "web-2", "Pending"), 120)
+        self.assertEqual(self.check([p], cfg={"health": {"pod_grace_minutes": 1}})[0], health.FAIL)
+        self.assertEqual(self.check([p], cfg={"health": {"pod_grace_minutes": 5}})[0], health.OK)
+
+    def test_a_pod_never_ready_counts_from_its_creation(self):
+        p = pod("slot-a", "web-3", "Pending")
+        p["metadata"]["creationTimestamp"] = iso(60)
+        self.assertEqual(self.check([p])[0], health.OK)
+        p["metadata"]["creationTimestamp"] = iso(3600)
+        self.assertEqual(self.check([p])[0], health.FAIL)
+
+    def test_a_deep_crash_loop_counts_at_once(self):
+        p = not_ready_for(pod("scriba", "web-1", "Running", 0, waiting="CrashLoopBackOff"), 60, restarts=6)
+        level, text = self.check([p])
+        self.assertEqual(level, health.FAIL)
+        self.assertIn("scriba/web-1 CrashLoopBackOff 0/1", text)
+        p = not_ready_for(pod("scriba", "web-1", "Running", 0, waiting="CrashLoopBackOff"), 60, restarts=2)
+        self.assertEqual(self.check([p])[0], health.OK)
+
+    def test_a_jobs_pods_by_the_job(self):
+        failed_try = pod("moves", "dump-x1", "Failed", reason="Error", owner=("Job", "job-dump"))
+        running = [ctl("Job", "job-dump", {"completions": 1, "backoffLimit": 3}, {"active": 1, "failed": 1})]
+        self.assertEqual(self.check(RUNNING + [failed_try], running)[0], health.OK)
+        done = [ctl("Job", "job-dump", {"completions": 1}, {"succeeded": 1, "failed": 1,
+                    "conditions": [{"type": "Complete", "status": "True"}]})]
+        self.assertEqual(self.check(RUNNING + [failed_try], done)[0], health.OK)
+        gave_up = [ctl("Job", "job-dump", {"completions": 1}, {"failed": 4, "conditions": [
+            {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]})]
+        two = [failed_try, pod("moves", "dump-x2", "Failed", reason="Error", owner=("Job", "job-dump"))]
+        level, text = self.check(RUNNING + two, gave_up)
+        self.assertEqual(level, health.FAIL)
+        self.assertEqual(text, "moves/Job job-dump BackoffLimitExceeded")
+        self.assertEqual(self.check(RUNNING + [failed_try], readable=False)[0], health.FAIL)   # no Job to read
+
+    def test_a_cordoned_node_is_ready(self):
+        level, text = self.check(RUNNING, nodes=[node("host"), node("m1", cordoned=True)])
+        self.assertEqual(level, health.OK, text)
+        self.assertEqual(text, "2 nodes Ready, 2 pods fine; node m1 cordoned")
+
+    def test_a_node_rebooting_has_the_grace(self):
+        level, text = self.check(RUNNING, nodes=[node("host"), node("m1", ready=False, since=90)])
+        self.assertEqual(level, health.OK, text)
+        self.assertIn("node m1 not Ready since", text)
+        level, text = self.check(RUNNING, nodes=[node("host"), node("m1", ready=False, since=3600)])
+        self.assertEqual(level, health.FAIL)
+        self.assertRegex(text, r"^node m1 not Ready since \d\d:\d\d$")
+
+    def test_a_node_that_never_joined_is_hb_machines_business(self):
+        level, text = self.check(RUNNING, nodes=[node("host"), node("t3", ready=False, joined=False)])
+        self.assertEqual(level, health.OK, text)
+        self.assertIn("node t3 never joined (hb machines check)", text)
 
 
 class RebootCheckTest(unittest.TestCase):

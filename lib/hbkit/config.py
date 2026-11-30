@@ -54,6 +54,7 @@ DEFAULTS = {
         "reboot_fail_days": 7,
         "cert_warn_days": 14,
         "nvme_wear_warn_pct": 80,
+        "pod_grace_minutes": 15,   # a pod or node not Ready this long counts as down (deploys, reboots: less)
     },
     "snapshot": {
         "dir": "/.hb-snapshots",
