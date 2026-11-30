@@ -19,7 +19,8 @@ What it manages:
                                    ssh.codes, a key and then a code (hb totp),
                                    except from the networks in ssh.key_only_from
   /etc/pam.d/sshd                  with ssh.codes, the code check takes the place
-                                   of Fedora's password step
+                                   of Fedora's password step, and nothing in the
+                                   auth stack may come before it (the check fails)
 
 The drop-in also switches off every other way sshd can accept a key: a key
 command, principals, certificate authorities, host-based login. sshd keeps the
@@ -58,7 +59,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, guard, sudocheck, util  # noqa: E402
+from hbkit import config, guard, sudocheck, sudopam, util  # noqa: E402
 
 KEYDIR = "/etc/ssh/authorized_keys"
 SSHD_CONFIG = "/etc/ssh/sshd_config"
@@ -209,8 +210,20 @@ def render_dropin(codes, key_only_from):
 
 
 def pam_want(text, codes):
-    """(the PAM file as it should be, None) or (None, why it can't be done)."""
+    """(the PAM file as it should be, None) or (None, why it can't be done).
+
+    With codes, hb's code check has to be the first thing the auth stack does, as sudo's gate is
+    (hb harden, sudopam.py): no other auth line may come before it, in any case or spelling PAM
+    reads as one (AUTH, [auth], -auth, @include), since one could decide first (a "sufficient"
+    password step, a jump over the check, an include that brings either in). Lines after it can't
+    weaken it: a wrong code ends the stack there (requisite), and PAM never jumps back. A line PAM
+    joins to the next (it ends in a backslash) and a line that looks like hb's but isn't its own
+    are refused too. Without codes sshd asks no PAM question (keys only), so the file is only
+    put back."""
     lines = text.splitlines()
+    if codes and sudopam.continued(lines):
+        return None, (f"{PAM} has a line that goes on in the next one (it ends in a backslash), which hb "
+                      f"doesn't read: {sudopam.continued(lines)!r}; edit it by hand")
     stock = [i for i, l in enumerate(lines) if PAM_STOCK_RE.match(l)]
     ours = [i for i, l in enumerate(lines) if PAM_HB_RE.match(l)]
     if len(stock) + len(ours) != 1:
@@ -223,6 +236,16 @@ def pam_want(text, codes):
         if end + 1 < len(lines) and PAM_PERMIT_RE.match(lines[end + 1]):
             end += 1
     lines[start:end + 1] = pam_hb_lines() if codes else [PAM_STOCK]
+    if codes:
+        before = [l.strip() for l in lines[:start] if sudopam.AUTH_RE.match(l.strip())]
+        if before:
+            return None, (f"an auth line comes before hb's code check in {PAM} and could decide first: "
+                          f"{before[0]!r}; edit it by hand")
+        mine = set(pam_hb_lines())
+        lookalike = [l.strip() for l in lines if "hb-totp" in l and l not in mine]
+        if lookalike:
+            return None, (f"a line in {PAM} looks like hb's but isn't its own: {lookalike[0]!r} "
+                          "(edited by hand?)")
     return "\n".join(lines) + "\n", None
 
 

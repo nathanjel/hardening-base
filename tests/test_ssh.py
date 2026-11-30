@@ -112,6 +112,44 @@ class PamTest(unittest.TestCase):
         self.assertIsNone(ssh.pam_want(FEDORA_PAM.replace("substack", "include"), True)[0])
         self.assertIsNone(ssh.pam_want(FEDORA_PAM + "auth substack password-auth\n", True)[0])
 
+    def test_nothing_may_decide_before_the_code(self):
+        # C3 (30 Nov): every auth line is judged, as sudo's are; PAM reads all of these as auth lines
+        on = ssh.pam_want(FEDORA_PAM, True)[0]
+        for line in ("auth       sufficient   pam_unix.so nullok", "AUTH sufficient pam_permit.so",
+                     "[auth] sufficient pam_permit.so", "-auth     optional     pam_gnome_keyring.so",
+                     "auth [success=2 default=ignore] pam_succeed_if.so user = root", "@include common-auth",
+                     "auth       include      password-auth", "  auth sufficient pam_rootok.so"):
+            for text in (FEDORA_PAM, on):                      # before the stock line, or before hb's block
+                bad = text.replace("#%PAM-1.0\n", f"#%PAM-1.0\n{line}\n")
+                new, why = ssh.pam_want(bad, True)
+                self.assertIsNone(new, line)
+                self.assertIn("could decide first", why)
+                self.assertIn(line.strip(), why)
+                self.assertIsNotNone(ssh.pam_want(bad, False)[0], line)     # keys only: no PAM question
+
+    def test_after_the_code_is_harmless(self):
+        on = ssh.pam_want(FEDORA_PAM, True)[0]
+        later = on.replace("auth       include      postlogin", "auth       include      postlogin\nauth sufficient pam_permit.so")
+        self.assertEqual(ssh.pam_want(later, True)[0], later)
+
+    def test_a_comment_or_another_stack_before_is_fine(self):
+        text = FEDORA_PAM.replace("#%PAM-1.0\n", "#%PAM-1.0\n# auth sufficient pam_permit.so (a comment)\n"
+                                                    "account required pam_nologin.so\n")
+        self.assertIsNotNone(ssh.pam_want(text, True)[0])
+
+    def test_a_line_that_goes_on_is_refused(self):
+        bad = FEDORA_PAM.replace("#%PAM-1.0\n", "#%PAM-1.0\nauth \\\n")
+        new, why = ssh.pam_want(bad, True)
+        self.assertIsNone(new)
+        self.assertIn("goes on in the next one", why)
+
+    def test_a_lookalike_of_hbs_line_is_refused(self):
+        on = ssh.pam_want(FEDORA_PAM, True)[0]
+        bad = on + "auth optional pam_exec.so quiet expose_authtok /opt/hb/tools/hb-totp verify\n"
+        new, why = ssh.pam_want(bad, True)
+        self.assertIsNone(new)
+        self.assertIn("looks like hb's but isn't its own", why)
+
 
 LIBPAM = ctypes.util.find_library("pam")
 
