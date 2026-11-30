@@ -1,0 +1,446 @@
+#!/usr/bin/python3 -IB
+"""hb-machines — the cluster's other machines (its worker Nodes), looked after through the cluster.
+
+  hb machines status      each machine: its Node, release, kernels, whether a reboot is due, the
+                          advisories waiting, its snaps' hold and the accounts that should be gone.
+                          Looks through a pod on each (below) and changes nothing on the machines
+  hb machines check       one-line verdict (exit 0 ok, 1 attention, 2 broken), from the Nodes and
+                          the last status; runs no pod
+
+A machine is a Node that carries the label machines.label (with any value), which whatever
+launches the machines sets. A Node that is this host (its machine ID or its name is this host's)
+is never one.
+hb has no login on the machines and needs none: root here can already run any pod on any Node.
+For each Ready machine in turn, hb makes a pod in namespace hb-machines, which exists only while hb
+works (an earlier run's is deleted first). The pod is pinned to the machine's Node by nodeName,
+tolerates every taint, runs privileged in the machine's process namespace (hostPID) and has no
+service account token. Its image (machines.image, pinned by digest) only brings nsenter: every
+command runs on the machine itself, in its own namespaces (nsenter -t 1), with its own rpm, dnf,
+grubby and snap. The first command reads the machine's /etc/machine-id, which must be the one its
+Node reports, so hb knows it reached the machine's own files. The pod ends by itself after
+POD_DEADLINE seconds, should hb stop before deleting it.
+
+The advisories counted are the ones hb upgrade's settings would take on this host: its release
+(upgrade.release "latest": the release this host has installed, so host and machines stay on one;
+a pinned one: that one), upgrade.repos and upgrade.security_only. The snaps are upgrade.snaps,
+which should be held on the machines as here.
+
+The last status is kept in /var/lib/hb/machines/state.json; the check reads it, along with the
+Nodes, and warns about a machine that isn't Ready or that the last status couldn't look at.
+
+Config ([machines] in hb.toml): label, image, remove_accounts.
+"""
+import datetime
+import json
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import config, util  # noqa: E402
+
+KUBECTL = ["/snap/bin/microk8s", "kubectl"]
+NS = "hb-machines"
+CONTAINER = "nsenter"
+POD_SECONDS = 180                   # for a pod to be ready (its image is pulled on a machine's first run)
+POD_DEADLINE = 1800                 # a pod ends by itself after this, should hb stop before deleting it
+DNF_SECONDS = 300
+ENTER = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "env", "LC_ALL=C"]
+# a Kubernetes label key: an optional DNS subdomain prefix and /, then a name of at most 63
+LABEL = re.compile(r"(?:[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*/)?"
+                   r"[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
+IMAGE = re.compile(r"[a-z0-9][-a-z0-9._/:]*@sha256:[0-9a-f]{64}")
+ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+RELEASE = re.compile(r"[0-9]{4}\.[0-9]+\.[0-9]{8}")      # Amazon Linux 2023: 2023.12.20261102
+MANAGED = {"app.kubernetes.io/managed-by": "hb"}
+
+
+def settings_problem(cfg):
+    m = cfg["machines"]
+    if not isinstance(m["label"], str) or (m["label"] and not LABEL.fullmatch(m["label"])):
+        return f"machines.label {m['label']!r} isn't a Kubernetes label key"
+    if not isinstance(m["image"], str) or not IMAGE.fullmatch(m["image"]):
+        return f"machines.image {m['image']!r} must be pinned by digest (name@sha256:...)"
+    accounts = m["remove_accounts"]
+    if not isinstance(accounts, list) or not all(isinstance(a, str) and ACCOUNT.fullmatch(a) for a in accounts):
+        return f"machines.remove_accounts {accounts!r} must be a list of account names"
+    if "root" in accounts:
+        return "machines.remove_accounts can't name root"
+    return None
+
+
+# --- state ------------------------------------------------------------------------------------
+
+def state_path():
+    return os.path.join(util.state_dir("machines"), "state.json")
+
+
+def load_state():
+    st = util.read_json(state_path(), {})
+    return st if isinstance(st, dict) else {}
+
+
+def when(ts):
+    return f"{datetime.datetime.fromtimestamp(ts):%d %b %H:%M}"
+
+
+# --- the cluster ------------------------------------------------------------------------------
+
+def kube(*args, timeout=120, input=None, read=False):
+    """kubectl: (exit code, its output, the end of its error output). read: a command that only
+    reads, tried once more when a signal ended it (util.run_read)."""
+    rc, out, err = (util.run_read if read else util.run)(*KUBECTL, *args, timeout=timeout, input=input)
+    return rc, out, (err or "").strip()[-300:]
+
+
+def why_not(rc, err):
+    return err.splitlines()[-1] if err else f"exit {rc}"
+
+
+def local_machine_id():
+    try:
+        with open("/etc/machine-id") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def local_names():
+    """This host's names as a Node could carry them: its host name, whole and short."""
+    name = os.uname().nodename.lower()
+    return {name, name.split(".")[0]}
+
+
+def node_facts(item):
+    """What hb uses of a Node object."""
+    md, st = item.get("metadata") or {}, item.get("status") or {}
+    info = st.get("nodeInfo") or {}
+    ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in st.get("conditions") or [])
+    address = next((a.get("address", "") for a in st.get("addresses") or [] if a.get("type") == "InternalIP"), "")
+    return {"name": md.get("name", ""), "ready": ready, "cordoned": bool((item.get("spec") or {}).get("unschedulable")),
+            "address": address, "arch": info.get("architecture", ""), "kernel": info.get("kernelVersion", ""),
+            "machine_id": info.get("machineID", ""), "boot_id": info.get("bootID", "")}
+
+
+def list_machines(cfg):
+    """(the machines' Node facts, sorted by name; whether this host's own Node carries the label;
+    None) or ([], False, why they can't be listed)."""
+    rc, out, err = kube("get", "nodes", "-l", cfg["machines"]["label"], "-o", "json", timeout=60, read=True)
+    if rc:
+        return [], False, why_not(rc, err)
+    try:
+        items = json.loads(out).get("items") or []
+    except (ValueError, AttributeError):
+        return [], False, "kubectl get nodes: not JSON"
+    here, names = local_machine_id(), local_names()
+    nodes = [node_facts(i) for i in items]
+    machines = sorted((n for n in nodes if not ((here and n["machine_id"] == here) or n["name"].lower() in names)),
+                      key=lambda n: n["name"])
+    return machines, len(machines) < len(nodes), None
+
+
+def namespace_doc():
+    labels = {**MANAGED, "pod-security.kubernetes.io/enforce": "privileged"}
+    return {"apiVersion": "v1", "kind": "List", "items": [
+        {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": NS, "labels": labels}},
+        # the pod's own network; what runs on the machine uses the machine's
+        {"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+         "metadata": {"name": "nothing-in-or-out", "namespace": NS},
+         "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}]}
+
+
+def pod_doc(name, node, image):
+    """A pod on node that only waits, privileged and in the machine's process namespace, for
+    commands run through it (kubectl exec, then nsenter). It ends by itself after POD_DEADLINE.
+    No memory limit: what runs on the machine through it (dnf) counts against the pod."""
+    return {
+        "apiVersion": "v1", "kind": "Pod",
+        "metadata": {"name": name, "namespace": NS, "labels": dict(MANAGED)},
+        "spec": {
+            "nodeName": node, "hostPID": True, "restartPolicy": "Never",
+            "automountServiceAccountToken": False, "enableServiceLinks": False,
+            "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": POD_DEADLINE,
+            "tolerations": [{"operator": "Exists"}],
+            "containers": [{
+                "name": CONTAINER, "image": image, "imagePullPolicy": "IfNotPresent",
+                "command": ["sleep", str(POD_DEADLINE)],
+                "securityContext": {"privileged": True},
+                "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}}}]}}
+
+
+def setup_namespace():
+    """hb-machines, fresh: one an earlier run left is deleted first. None, or why not."""
+    rc, out, err = kube("get", "namespace", NS, "-o", "json", timeout=60, read=True)
+    if rc == 0:
+        try:
+            labels = json.loads(out).get("metadata", {}).get("labels") or {}
+        except (ValueError, AttributeError):
+            labels = {}
+        if labels.get("app.kubernetes.io/managed-by") != "hb":
+            return f"namespace {NS} is there and isn't hb's: no pod was made"
+        rc, _, err = kube("delete", "namespace", NS, "--wait=true", f"--timeout={POD_SECONDS}s", timeout=POD_SECONDS + 30)
+        if rc:
+            return f"an earlier run's namespace {NS} couldn't be deleted: {why_not(rc, err)}"
+    elif "NotFound" not in err and "not found" not in err:
+        return f"kubectl get namespace: {why_not(rc, err)}"
+    rc, _, err = kube("apply", "-f", "-", input=json.dumps(namespace_doc()))
+    return f"namespace {NS} couldn't be made: {why_not(rc, err)}" if rc else None
+
+
+def teardown_namespace():
+    rc, _, err = kube("delete", "namespace", NS, "--ignore-not-found", "--wait=true",
+                      f"--timeout={POD_SECONDS}s", timeout=POD_SECONDS + 30)
+    return f"namespace {NS} wasn't deleted: {why_not(rc, err)}" if rc else None
+
+
+def on_machine(pod, *cmd, timeout=60):
+    """A command that only reads, run on the machine through pod: (exit code, output, error end)."""
+    return kube("exec", "-n", NS, pod, "-c", CONTAINER, "--", *ENTER, *cmd, timeout=timeout, read=True)
+
+
+# --- what a machine runs ----------------------------------------------------------------------
+
+def repo_args(cfg):
+    """As hb upgrade narrows dnf; a repository out of reach is an error, never zero advisories."""
+    repos = cfg["upgrade"]["repos"]
+    if not repos:
+        return []
+    return ["--disablerepo=*", *(f"--enablerepo={r}" for r in repos),
+            *(f"--setopt={r}.skip_if_unavailable=False" for r in repos)]
+
+
+def host_release():
+    """The release this host has installed (Amazon Linux's system-release), or ""."""
+    rc, out, _ = util.run("rpm", "-q", "--qf", "%{VERSION}\n", "system-release")
+    return out.strip() if rc == 0 and RELEASE.fullmatch(out.strip()) else ""
+
+
+def target_release(cfg):
+    """The --releasever the advisories are counted for: "" for the machine's own."""
+    want = cfg["upgrade"]["release"]
+    if want == "latest":
+        return host_release()
+    return want
+
+
+def updateinfo_command(cfg, release):
+    return ["dnf", "-q", "--refresh", *repo_args(cfg), *([f"--releasever={release}"] if release else []),
+            "updateinfo", "list", *(["--security"] if cfg["upgrade"]["security_only"] else [])]
+
+
+def parse_updateinfo(out):
+    """{advisory: (its type, {package})} from dnf updateinfo list (ID, type, package per line)."""
+    found = {}
+    for line in out.splitlines():
+        f = line.split()
+        if len(f) == 3 and "-" in f[0] and not f[0].startswith("-"):
+            found.setdefault(f[0], (f[1], set()))[1].add(f[2])
+    return found
+
+
+def look_at(cfg, node, release, pod):
+    """What node's machine runs, through pod (made and ready): a record for the state file."""
+    rec = {"at": int(time.time()), "address": node["address"], "arch": node["arch"], "ready": node["ready"],
+           "cordoned": node["cordoned"], "kernel": node["kernel"], "unknown": []}
+    unknown = rec["unknown"]
+    rc, out, err = on_machine(pod, "cat", "/etc/machine-id")
+    if rc or not node["machine_id"] or out.strip() != node["machine_id"]:
+        rec["error"] = ("the pod didn't reach the machine's own files: /etc/machine-id "
+                        + (why_not(rc, err) if rc else f"is {out.strip()[:40]!r}, its Node says {node['machine_id']!r}"))
+        return rec
+    rc, out, err = on_machine(pod, "rpm", "-q", "--qf", "%{VERSION}\n", "system-release")
+    rec["release"] = out.strip() if rc == 0 and RELEASE.fullmatch(out.strip()) else ""
+    if not rec["release"]:
+        unknown.append(f"release: {why_not(rc, err) if rc else 'not an Amazon Linux 2023 release'}")
+    rc, out, err = on_machine(pod, "grubby", "--default-kernel")
+    rec["boot_kernel"] = (util.boot_kernel_version(out) if rc == 0 else None) or ""
+    if not rec["boot_kernel"]:
+        unknown.append(f"grubby --default-kernel: {why_not(rc, err) if rc else 'no kernel in its answer'}")
+    rc, out, err = on_machine(pod, "dnf", "needs-restarting", "-r", timeout=DNF_SECONDS)
+    rec["reboot"] = ""
+    # exit 1 is its answer only with its words: dnf without the plugin exits 1 too ("No such command")
+    if rc == 1 and ("Reboot is required" in out or "Core libraries or services have been updated" in out):
+        lines = [l.strip() for l in out.splitlines() if l.strip()]
+        rec["reboot"] = "dnf needs-restarting: " + next(l for l in lines if "Reboot" in l or "updated" in l)
+    elif rec["boot_kernel"] and node["kernel"] and rec["boot_kernel"] != node["kernel"]:
+        rec["reboot"] = f"kernel {rec['boot_kernel']} is set to boot, {node['kernel']} runs"
+    if rc and not rec["reboot"].startswith("dnf"):
+        unknown.append(f"dnf needs-restarting -r: {why_not(rc, err)}")
+        rec["reboot"] = rec["reboot"] or None             # None: can't tell
+    rec["advisories_for"] = release
+    rc, out, err = on_machine(pod, *updateinfo_command(cfg, release), timeout=DNF_SECONDS)
+    if rc:
+        unknown.append(f"dnf updateinfo: {why_not(rc, err)}")
+        rec["advisories"] = None
+    else:
+        found = parse_updateinfo(out)
+        rec["advisories"] = len(found)
+        rec["security"] = sum(1 for kind, _ in found.values() if "Sec." in kind or kind == "security")
+        rec["packages"] = len(set().union(*(p for _, p in found.values())))
+    if cfg["upgrade"]["snaps"]:
+        rc, out, err = on_machine(pod, "snap", "list")
+        have = util.snap_list(out) if rc == 0 else {}
+        if rc:
+            unknown.append(f"snap list: {why_not(rc, err)}")
+        else:
+            rec["snaps"] = {s: ("held" if have[s]["held"] else "not held") if s in have else "not installed"
+                            for s in cfg["upgrade"]["snaps"]}
+    rec["accounts"] = []
+    for name in cfg["machines"]["remove_accounts"]:
+        rc, _, err = on_machine(pod, "getent", "passwd", name)
+        if rc == 0:
+            rec["accounts"].append(name)
+        elif rc != 2:                                  # 2: no such account
+            unknown.append(f"getent passwd {name}: {why_not(rc, err)}")
+    return rec
+
+
+def look(cfg, node, release):
+    """A pod on node's machine, what it runs read through it, the pod deleted: the record."""
+    pod = f"look-{node['name']}"
+    rc, _, err = kube("apply", "-f", "-", input=json.dumps(pod_doc(pod, node["name"], cfg["machines"]["image"])))
+    if rc:
+        return {"at": int(time.time()), "error": f"the pod couldn't be made: {why_not(rc, err)}"}
+    try:
+        rc, _, err = kube("wait", "-n", NS, "--for=condition=Ready", f"pod/{pod}", f"--timeout={POD_SECONDS}s",
+                          timeout=POD_SECONDS + 30)
+        if rc:
+            _, reason, _ = kube("get", "pod", pod, "-n", NS, "-o",
+                                "jsonpath={.status.containerStatuses[0].state.waiting.reason}", timeout=60, read=True)
+            reason = reason.strip()
+            return {"at": int(time.time()), "error": f"the pod wasn't ready in {POD_SECONDS} s"
+                                                     + (f" ({reason})" if reason else "")}
+        return look_at(cfg, node, release, pod)
+    finally:
+        kube("delete", "pod", pod, "-n", NS, "--wait=false", "--ignore-not-found")
+
+
+def describe(cfg, name, rec, release):
+    """status lines for one machine's record."""
+    lines = []
+    where = ", ".join(x for x in (rec.get("address"), rec.get("arch")) if x)
+    state = "Ready" if rec.get("ready") else "not Ready"
+    lines.append(f"{name}  {where + ', ' if where else ''}{state}{', cordoned' if rec.get('cordoned') else ''}")
+    if rec.get("skipped"):
+        lines.append(f"  {rec['skipped']}")
+        return lines
+    if rec.get("error"):
+        lines.append(f"  couldn't look: {rec['error']}")
+        return lines
+    host = host_release()
+    rel = rec.get("release") or "?"
+    lines.append(f"  release   {rel}" + (f" (this host: {host})" if host and host != rel else ""))
+    running, boot = rec.get("kernel") or "?", rec.get("boot_kernel") or "?"
+    lines.append(f"  kernel    {running} runs; " + ("the same is set to boot" if boot == running else f"{boot} is set to boot"))
+    lines.append(f"  reboot    {rec['reboot'] or ('not needed' if rec['reboot'] == '' else 'not known (below)')}")
+    if rec.get("advisories") is not None:
+        n, sec, pk = rec["advisories"], rec.get("security", 0), rec.get("packages", 0)
+        what = (f"{n} security advisor{'y' if n == 1 else 'ies'}" if cfg["upgrade"]["security_only"]
+                else f"{n} advisor{'y' if n == 1 else 'ies'} ({sec} security)")
+        lines.append(f"  waiting   {what}, {pk} package{'' if pk == 1 else 's'}"
+                     + (f", for release {release}" if release else ", for its own release")
+                     + (f", from {', '.join(cfg['upgrade']['repos'])}" if cfg["upgrade"]["repos"] else ""))
+    if rec.get("snaps"):
+        lines.append("  snaps     " + ", ".join(f"{s} {v}" for s, v in rec["snaps"].items()))
+    if cfg["machines"]["remove_accounts"]:
+        there = rec.get("accounts") or []
+        lines.append("  accounts  " + (", ".join(there) + " still there" if there
+                                       else f"none of {', '.join(cfg['machines']['remove_accounts'])}"))
+    lines += [f"  can't tell {u}" for u in rec.get("unknown", [])]
+    return lines
+
+
+def do_status(cfg):
+    label = cfg["machines"]["label"]
+    machines, host_labelled, err = list_machines(cfg)
+    if err:
+        print(f"error: can't list the machines: {err}", file=sys.stderr)
+        return 2
+    print(f"machines: the Nodes labelled {label}" + ("; this host's own Node carries it too, and is left out"
+                                                     if host_labelled else ""))
+    if not machines:
+        print("none")
+        return 0
+    release = target_release(cfg)
+    records, worst = {}, 0
+    why = setup_namespace()
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return 2
+    try:
+        for node in machines:
+            if not node["ready"]:
+                rec = {"at": int(time.time()), "skipped": "not Ready: not looked at"}
+            else:
+                rec = look(cfg, node, release)
+            rec.update({k: node[k] for k in ("address", "arch", "ready", "cordoned")})
+            records[node["name"]] = rec
+            if rec.get("error") or rec.get("skipped"):
+                worst = 1
+            print("\n".join(describe(cfg, node["name"], rec, release)), flush=True)
+    finally:
+        why = teardown_namespace()
+        if why:
+            print(f"error: {why}", file=sys.stderr)
+            worst = 2
+        util.write_json(state_path(), {"looked": int(time.time()), "machines": records})
+    return worst
+
+
+def verdict(cfg):
+    problem = settings_problem(cfg)
+    if problem:
+        return 2, f"fail: {problem}"
+    label = cfg["machines"]["label"]
+    if not label:
+        return 0, "ok: not configured"
+    machines, host_labelled, err = list_machines(cfg)
+    if err:
+        return 1, f"warn: can't list the machines: {err}"
+    st = load_state()
+    looked = st.get("machines") or {}
+    names = [m["name"] for m in machines]
+    text = (f"{len(names)} machine{'' if len(names) == 1 else 's'}: {', '.join(names)}" if names
+            else f"no machines (no Node labelled {label})")
+    if names:
+        text += f"; looked {when(st['looked'])}" if st.get("looked") else "; never looked (sudo hb machines status)"
+    problems = [f"{m['name']} not Ready" for m in machines if not m["ready"]]
+    problems += [f"{n} couldn't be looked at: {looked[n]['error']}" for n in names if (looked.get(n) or {}).get("error")]
+    if host_labelled:
+        problems.append(f"this host's own Node carries {label} (left out)")
+    if problems:
+        return 1, f"warn: {'; '.join(problems)}; {text}"
+    return 0, f"ok: {text}"
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else "status"
+    if verb in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() != 0:
+        print("error: run with sudo", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    if verb == "check":
+        rc, line = verdict(cfg)
+        print(line)
+        return rc
+    if verb != "status":
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    problem = settings_problem(cfg)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    if not cfg["machines"]["label"]:
+        print("not configured (machines.label is empty)")
+        return 0
+    with util.Lock(os.path.join(util.state_dir("machines"), "lock")):
+        return do_status(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

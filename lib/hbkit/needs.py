@@ -288,7 +288,8 @@ TABLE = [
     Need(["microk8s"], None, find=lambda _n: hb_file("/snap/bin/microk8s"), uses=[
         Use("k8s", K8S, why="the cluster's settings"),
         Use("dump", setting("backup.dumps"), why="database dumps from pods"),
-        Use("webshell", setting("webshell.host"), why="the web shell's ingress")],
+        Use("webshell", setting("webshell.host"), why="the web shell's ingress"),
+        Use("machines", setting("machines.label"), why="the worker machines, through a pod on each")],
          instead="snap install microk8s --classic"),
     Need(["testparm", "pdbedit", "smbpasswd"], "samba", [Use("share", setting("share.user"), why="the shares")],
          installs="hb share apply"),

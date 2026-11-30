@@ -93,12 +93,7 @@ def log(text):
 def held_snaps():
     """{snap name: held?} for the installed snaps."""
     rc, out, _ = util.run("snap", "list")
-    snaps = {}
-    for line in out.splitlines()[1:]:
-        f = line.split()
-        if f:
-            snaps[f[0]] = "held" in (f[-1].split(",") if len(f) >= 6 else [])
-    return snaps
+    return {name: s["held"] for name, s in util.snap_list(out).items()}
 
 
 def chk_snaps(cfg):

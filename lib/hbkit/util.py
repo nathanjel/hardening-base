@@ -104,6 +104,18 @@ def boot_kernel_version(out):
     return m.group(1) if m else None
 
 
+def snap_list(out):
+    """{name: {"version", "held"}} from `snap list`'s output: its Notes column (the last of six)
+    says held."""
+    snaps = {}
+    for line in out.splitlines()[1:]:
+        f = line.split()
+        if f:
+            snaps[f[0]] = {"version": f[1] if len(f) > 1 else "",
+                           "held": "held" in (f[-1].split(",") if len(f) >= 6 else [])}
+    return snaps
+
+
 def state_dir(name):
     """/var/lib/hb/<name>, created root-only."""
     d = os.path.join(STATE, name)
