@@ -6,9 +6,10 @@
   hb digest check     one-line verdict
 
 It reads what is already there: the status cache (every tool's check, from
-hb-status), last night's upgrade (hb upgrade), the event log (hb notify), what
-changed on the box (hb inventory drift), the weekly disk scan (hb disk) and
-digest.reminders. It writes /var/lib/hb/digest/<date>.txt (30 kept) and a short
+hb-status), last night's upgrade (hb upgrade), the worker machines' night (hb
+machines: each one's upgrade and reboot, its kernel, the advisories and a reboot
+still waiting), the event log (hb notify), what changed on the box (hb inventory
+drift), the weekly disk scan (hb disk) and digest.reminders. It writes /var/lib/hb/digest/<date>.txt (30 kept) and a short
 line the login banner shows under "last night". Reminders are "YYYY-MM-DD text"
 lines in hb.toml, shown from that day on until you remove them.
 
@@ -88,6 +89,53 @@ def upgrade_line(now):
     return ", ".join(parts), notes
 
 
+def machines_lines(now):
+    """(a line per worker machine, the banner's part, notes) from hb machines' state: what the
+    last 24 hours did to each (its upgrade, its reboot) and where it stands (its kernel, the
+    advisories waiting, a reboot due). A failed upgrade or reboot, a machine that didn't come back
+    and a reboot waiting a week are notes, like this box's."""
+    st = util.read_json(os.path.join(util.STATE, "machines", "state.json"), {})
+    if not isinstance(st, dict) or not st.get("machines"):
+        return [], "", []
+    ups, rbs = st.get("upgrades") or {}, st.get("reboots") or {}
+    hm = lambda t: f"{datetime.datetime.fromtimestamp(t):%H:%M}"
+    lines, notes, upgraded, rebooted = [], [], 0, 0
+    for name, rec in sorted(st["machines"].items()):
+        up, rb, did = ups.get(name) or {}, rbs.get(name) or {}, []
+        at = up.get("finished") or up.get("started") or 0
+        if now - at < 86400:
+            if up.get("state") == "done":
+                upgraded += 1
+                n = up.get("changed")
+                did.append(f"upgraded {hm(at)}" + (f" ({n} package{'' if n == 1 else 's'})" if n is not None else ""))
+            elif up.get("state") in ("failed", "unfinished"):
+                did.append(f"upgrade {up['state'].upper()}")
+                notes.append(f"{name}: the upgrade {up['state']}: {up.get('why', '')}")
+            elif up.get("state") == "running":
+                did.append(f"upgrade running since {hm(up.get('started', at))}")
+        if now - rb.get("at", 0) < 86400:
+            if rb.get("state") == "back":
+                rebooted += 1
+                did.append(f"rebooted {hm(rb['at'])} ({rb.get('from_kernel', '?')} → {rb.get('to_kernel', '?')})")
+            elif rb.get("state") == "not back":
+                did.append("NOT BACK from its reboot")
+                notes.append(f"{name} DIDN'T COME BACK from its reboot at {hm(rb['at'])}: it stays cordoned")
+            elif rb.get("state") == "failed":
+                did.append("reboot didn't happen")
+                notes.append(f"{name}: the reboot at {hm(rb['at'])} didn't happen: {rb.get('why', '')}")
+        where = [f"kernel {rec.get('kernel') or '?'}"]
+        if rec.get("advisories") is not None:
+            where.append(f"{rec['advisories']} advisor{'y' if rec['advisories'] == 1 else 'ies'} waiting")
+        if rec.get("reboot"):
+            days = (now - (rec.get("reboot_since") or rec.get("at") or now)) / 86400
+            where.append(f"reboot waiting{f' {days:.0f} days' if days >= 1 else ''}")
+            if days >= 7:
+                notes.append(f"A REBOOT HAS WAITED {days:.0f} DAYS ON {name}: {rec['reboot']}")
+        lines.append(f"  {name}: {', '.join(did) or 'nothing overnight'}; {', '.join(where)}")
+    did = [p for p in (f"{upgraded} upgraded" if upgraded else "", f"{rebooted} rebooted" if rebooted else "") if p]
+    return lines, f"machines: {', '.join(did)}" if did else "", notes
+
+
 def drift_changes(now):
     """Changes hb inventory noted in the last 24 hours."""
     out = []
@@ -114,8 +162,10 @@ def compose(cfg, now=None):
     bad = sorted(((k, v) for k, v in checks.items() if v.get("level") in ("warn", "fail")),
                  key=lambda kv: (kv[1]["level"] != "fail", kv[0]))
     up, notes = upgrade_line(now)
+    machines, machines_short, machine_notes = machines_lines(now)
+    notes += machine_notes
     drift = drift_changes(now)
-    short = [p for p in (up, f"backup {detail(cache, 'backup')}" if detail(cache, "backup") else "",
+    short = [p for p in (up, machines_short, f"backup {detail(cache, 'backup')}" if detail(cache, "backup") else "",
                          f"cleanup {detail(cache, 'clean')}" if detail(cache, "clean") else "",
                          f"{len(drift)} change{'s' if len(drift) != 1 else ''} to the system" if drift else "")
              if p]
@@ -130,6 +180,9 @@ def compose(cfg, now=None):
     if detail(cache, "disk"):
         lines.append(f"disk scan: {detail(cache, 'disk')} (hb disk)")
     lines.append(f"kernel:    {os.uname().release}, up {uptime_text()}")
+    if machines:
+        lines.append(f"machines:  {len(machines)} (hb machines)")
+        lines += machines
     lines.append(f"checks:    {len(checks) - len(bad)} ok, " + ", ".join(
         f"{sum(1 for _, v in bad if v['level'] == lvl)} {lvl}" for lvl in ("warn", "fail")))
     lines += [f"  {v['level'].upper():4}  {k}: {v.get('detail', '')}" for k, v in bad]

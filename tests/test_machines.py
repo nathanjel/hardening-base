@@ -17,6 +17,7 @@ from tools import load_tool, temp_state  # noqa: E402
 from hbkit import config, util  # noqa: E402
 
 machines = load_tool("machines")
+REAL = {name: getattr(machines, name) for name in ("in_window", "may_start_reboot")}   # before any test patches them
 
 # kubectl: logs each call (one JSON list per line); `get nodes` prints {d}/nodes.json (fails with
 # nodes-fail); `get namespace` prints {d}/ns (NotFound without it); `apply` keeps its input as
@@ -94,6 +95,10 @@ if a[0] == "get" and a[1] == "pods" and "--field-selector" in a:
              "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}},
             {"metadata": {"namespace": "hb-machines", "name": "reboot-m1", "labels": {"app.kubernetes.io/managed-by": "hb"}},
              "status": {"phase": "Running"}}]
+    if has("unready-pod"):
+        pods.append({"metadata": {"namespace": "slot-b", "name": "api-1", "labels": {},
+                                  "ownerReferences": [{"kind": "ReplicaSet"}]},
+                     "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "False"}]}})
     n = int(cat("busy-count", "0") or 0)
     if n > 0:
         pods.append({"metadata": {"namespace": "launcher-images", "name": "prune-m1",
@@ -843,7 +848,7 @@ class UpgradeTest(Base):
     def test_nothing_starts_past_the_window(self):
         self.window = False
         rc, out = self.upgrade(cfg=settings(upgrade=True), nightly=True)
-        self.assertIn("m1: left for tomorrow (past upgrade.window_end)", out)
+        self.assertIn("m1: left for the next night (past the window, machines.window)", out)
         self.assertIsNone(self.started_with())
 
     def test_the_check_wants_an_upgrade_every_two_days(self):
@@ -1011,6 +1016,149 @@ class RebootTest(Base):
                                                          "a/z runs (example.com/busy)", "b/j (a Job) runs"])
         self.assertIsNone(machines.busy_with(cfg, None))
         self.assertIn("busy_pods", machines.settings_problem(settings(busy_pods=["Not A Label=x"])))
+
+
+class WindowTest(Base):
+    AFTER = "6.1.190-237.446.amzn2023.x86_64"
+
+    def setUp(self):
+        super().setUp()
+        self.notes = []
+        for name, value in (("ask", lambda q: False), ("notify", lambda *a: self.notes.append(a))):
+            self.addCleanup(setattr, machines.util, name, getattr(machines.util, name))
+            setattr(machines.util, name, value)
+        self.room = True
+        self.addCleanup(setattr, machines, "may_start_reboot", machines.may_start_reboot)
+        machines.may_start_reboot = lambda cfg, now=None: self.room
+        self.nodes(node())
+        self.put("out-grubby", f"/boot/vmlinuz-{self.AFTER}\n")    # the upgrade brings a new kernel
+        self.cfg = settings(upgrade=True, reboot="window", busy_pods=["app.kubernetes.io/managed-by=launcher"])
+
+    def nightly(self, cfg=None):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = machines.do_nightly(cfg or self.cfg)
+        return rc, buf.getvalue()
+
+    def due(self):
+        util.write_json(machines.state_path(), {"machines": {"m1": {"reboot": "kernel x is set to boot", "at": 1}}})
+
+    def test_the_window(self):
+        cfg = settings(window="01:45-03:45")
+        at = lambda h, m: machines.datetime.datetime(2026, 12, 1, h, m)
+        in_window, may_start = REAL["in_window"], REAL["may_start_reboot"]
+        self.assertFalse(in_window(cfg, at(1, 44)))
+        self.assertTrue(in_window(cfg, at(1, 45)))
+        self.assertTrue(in_window(cfg, at(3, 44)))
+        self.assertFalse(in_window(cfg, at(3, 45)))
+        self.assertTrue(may_start(cfg, at(3, 15)))
+        self.assertFalse(may_start(cfg, at(3, 16)))
+        self.assertFalse(may_start(cfg, at(1, 30)))
+        over = settings(window="23:30-00:30")
+        self.assertTrue(in_window(over, at(23, 45)))
+        self.assertTrue(in_window(over, at(0, 15)))
+        self.assertFalse(in_window(over, at(0, 30)))
+        self.assertEqual(machines.night_of(over, at(0, 15)), "2026-11-30")
+        self.assertEqual(machines.night_of(over, at(23, 45)), "2026-12-01")
+        self.assertEqual(machines.night_of(cfg, at(2, 0)), "2026-12-01")
+
+    def test_settings(self):
+        for keys, word in (({"window": "1:45-3:45"}, "window"), ({"window": "01:45-01:45"}, "window"),
+                           ({"window": "01:45"}, "window"), ({"reboot": "sometimes"}, "reboot")):
+            self.assertIn(word, machines.settings_problem(settings(**keys)) or "", keys)
+
+    def test_nothing_outside_the_window(self):
+        self.window = False
+        rc, out = self.nightly()
+        self.assertEqual((rc, out), (0, ""))
+        self.assertEqual(self.calls(), [])
+
+    def test_the_night_upgrade_then_reboot(self):
+        rc, out = self.nightly()
+        self.assertEqual(rc, 0, out)
+        k = [c[0] if c[0] != "exec" else ("reboot" if "--on-active=5" in c else
+                                          "upgrade" if "--unit=hb-machines-upgrade" in c else "exec") for c in self.calls()]
+        self.assertLess(k.index("upgrade"), k.index("cordon"))
+        self.assertLess(k.index("cordon"), k.index("reboot"))
+        self.assertIn("uncordon", k)
+        st = machines.load_state()
+        self.assertEqual(st["upgrades"]["m1"]["state"], "done")
+        self.assertEqual(st["reboots"]["m1"]["state"], "back")
+        self.assertEqual(st["machines"]["m1"]["reboot"], "")
+        self.assertEqual(self.notes, [("info", "machines.reboot", f"m1 rebooted (kernel {self.AFTER} is set to boot, "
+                                                                  f"{KERNEL} runs): {KERNEL} -> {self.AFTER}")])
+        os.remove(os.path.join(self.d, "rebooted"))
+        rc, out = self.nightly()                                 # 15 minutes on: nothing left to do
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "rebooted")))
+
+    def test_reboots_only_without_upgrades(self):
+        self.due()
+        rc, out = self.nightly(settings(reboot="window"))
+        self.assertEqual(rc, 0, out)
+        self.assertIsNone(machines.load_state().get("upgrades"))
+        self.assertTrue(os.path.exists(os.path.join(self.d, "rebooted")))
+
+    def test_not_settled_waits(self):
+        self.due()
+        self.put("unready-pod", "")
+        rc, out = self.nightly(settings(reboot="window"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("m1: not settled, 1 pods not Ready: slot-b/api-1; tried again later", out)
+        self.assertNotIn("cordon", [c[0] for c in self.calls()])
+
+    def test_busy_waits(self):
+        self.due()
+        self.put("busy-count", "99")
+        rc, out = self.nightly(settings(reboot="window", busy_pods=["app.kubernetes.io/managed-by=launcher"]))
+        self.assertIn("m1: busy: launcher-images/prune-m1 runs", out)
+        self.assertNotIn("cordon", [c[0] for c in self.calls()])
+
+    def test_someone_elses_cordon_is_left_alone(self):
+        self.due()
+        self.nodes(node(cordoned=True))
+        rc, out = self.nightly(settings(reboot="window"))
+        self.assertIn("m1: cordoned, not by hb: left alone", out)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "rebooted")))
+
+    def test_no_reboot_needed_after_all(self):
+        self.due()
+        self.put("out-grubby", f"/boot/vmlinuz-{KERNEL}\n")
+        rc, out = self.nightly(settings(reboot="window"))
+        self.assertIn("m1: no reboot needed", out)
+        self.assertNotIn("cordon", [c[0] for c in self.calls()])
+
+    def test_not_enough_of_the_window_left(self):
+        self.due()
+        self.room = False
+        rc, out = self.nightly(settings(reboot="window"))
+        self.assertIn("m1: its reboot waits for the next night (not enough of the window left)", out)
+        self.assertEqual(self.applied(), [])
+
+    def test_a_reboot_waiting_a_week_warns(self):
+        week = int(time.time()) - 8 * 86400
+        util.write_json(machines.state_path(), {"looked": week, "machines": {"m1": {
+            "reboot": "kernel x is set to boot", "reboot_since": week, "at": int(time.time())}}})
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 1)
+        self.assertIn("m1: reboot waiting 8 days (machines.reboot is never: sudo hb machines reboot m1)", line)
+        rc, line = machines.verdict(settings(reboot="window"))
+        self.assertIn("(the window found it busy or unsettled each night)", line)
+
+    def test_reboot_since_is_kept_across_looks(self):
+        st = {"machines": {"m1": {"reboot": "kernel x", "reboot_since": 100, "at": 100}}}
+        machines.keep_record(st, "m1", {"reboot": "kernel y", "at": 500})
+        self.assertEqual(st["machines"]["m1"]["reboot_since"], 100)
+        machines.keep_record(st, "m1", {"reboot": "", "at": 600})
+        self.assertNotIn("reboot_since", st["machines"]["m1"])
+        machines.keep_record(st, "m1", {"reboot": "kernel z", "at": 700})
+        self.assertEqual(st["machines"]["m1"]["reboot_since"], 700)
+
+    def test_a_failed_reboot_warns(self):
+        util.write_json(machines.state_path(), {"reboots": {"m1": {"state": "failed", "at": 1, "why": "the drain didn't finish: x"}}})
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 1)
+        self.assertIn("didn't happen: the drain didn't finish: x", line)
 
 
 class ScriptTest(unittest.TestCase):

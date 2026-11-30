@@ -1,10 +1,10 @@
 # Managed by hb install from units/; changes made here are overwritten.
 [Unit]
-Description=hb: the worker machines' nightly upgrade at 05:00, after this host's; retried every 30 minutes
+Description=hb: the worker machines' nightly run, every 15 minutes (it acts only in [machines] window)
 
 [Timer]
-OnCalendar=*-*-* 05,06:00,30:00
-# A missed night isn't caught up at boot: the window is the point.
+OnCalendar=*-*-* *:00,15,30,45:00
+# A missed run isn't caught up at boot: the window is the point.
 Persistent=false
 
 [Install]

@@ -775,6 +775,35 @@ class DigestTest(unittest.TestCase):
         digest.util.boot_time = lambda: time.time() - 60     # the boot time decides
         self.assertNotIn("reboot waiting", digest.compose({"digest": {"reminders": []}})[1])
 
+    def test_the_worker_machines(self):
+        now = time.time()
+        os.makedirs(os.path.join(self.state, "machines"))
+        with open(os.path.join(self.state, "machines", "state.json"), "w") as f:
+            json.dump({"machines": {
+                "m1": {"kernel": "6.1.190-237.446", "advisories": 0, "reboot": "", "at": now - 3600},
+                "m2": {"kernel": "6.1.189-236.400", "advisories": 3, "reboot": "kernel 6.1.190 is set to boot",
+                       "reboot_since": now - 9 * 86400, "at": now - 3600},
+                "m3": {"kernel": "6.1.190-237.446", "advisories": 1, "at": now - 3600}},
+                "upgrades": {"m1": {"state": "done", "changed": 12, "finished": now - 5 * 3600},
+                             "m2": {"state": "failed", "why": "Cannot download repomd.xml", "finished": now - 5 * 3600},
+                             "m3": {"state": "done", "changed": 4, "finished": now - 3 * 86400}},
+                "reboots": {"m1": {"state": "back", "at": now - 4 * 3600, "from_kernel": "6.1.189-236.400",
+                                   "to_kernel": "6.1.190-237.446"}}}, f)
+        text, short, _ = digest.compose({"digest": {"reminders": []}}, now=now)
+        self.assertIn("machines: 1 upgraded, 1 rebooted", short)
+        self.assertIn("machines:  3 (hb machines)", text)
+        self.assertRegex(text, r"  m1: upgraded \d\d:\d\d \(12 packages\), rebooted \d\d:\d\d "
+                               r"\(6\.1\.189-236\.400 → 6\.1\.190-237\.446\); kernel 6\.1\.190-237\.446, 0 advisories waiting")
+        self.assertIn("  m2: upgrade FAILED; kernel 6.1.189-236.400, 3 advisories waiting, reboot waiting 9 days", text)
+        self.assertIn("  m3: nothing overnight; kernel 6.1.190-237.446, 1 advisory waiting", text)
+        self.assertIn("!! m2: the upgrade failed: Cannot download repomd.xml", text)
+        self.assertIn("!! A REBOOT HAS WAITED 9 DAYS ON m2: kernel 6.1.190 is set to boot", text)
+
+    def test_no_machines_no_section(self):
+        text, short, _ = digest.compose({"digest": {"reminders": []}})
+        self.assertNotIn("machines", text)
+        self.assertNotIn("machines", short)
+
     def test_drift_and_disk_scan(self):
         now = time.time()
         os.makedirs(os.path.join(self.state, "inventory"))

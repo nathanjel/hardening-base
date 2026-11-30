@@ -10,9 +10,9 @@
   hb machines upgrade [MACHINE...] [--yes]
                           the upgrade (below) now, on each Ready machine or the ones named, asking
                           before each; it waits for each to finish
-  hb machines run         the nightly job (hb-machines.timer: 05:00, then every 30 minutes until
-                          upgrade.window_end): each machine's upgrade, once a night, when
-                          machines.upgrade is true
+  hb machines run         the nightly job (hb-machines.timer, every 15 minutes; it does nothing
+                          outside machines.window): each machine's upgrade once a night
+                          (machines.upgrade true), then the reboots due (machines.reboot "window")
   hb machines reboot MACHINE [--yes]
                           reboot one machine now, after you confirm (below)
   hb machines check       one-line verdict (exit 0 ok, 1 attention, 2 broken), from the Nodes and
@@ -67,6 +67,13 @@ at most: otherwise it stays cordoned and the owner gets a text), lifts its own c
 for the pods to be Ready again (SETTLE_WAIT), then looks at the machine. A reboot that couldn't
 start, or a drain that didn't finish, lifts hb's own cordon again and changes nothing else.
 
+In the window (machines.reboot "window"), after the night's upgrades: each Ready machine whose
+last look says a reboot is due, one at a time, without asking, and only while REBOOT_BUDGET is
+left of the window, so it is over by its end. Only a settled machine: every pod Ready, nothing
+busy (machines.busy_pods, a Job), no cordon but hb's own. Otherwise the next run (15 minutes on)
+tries again, and the next night after that. Each reboot is noted for the digest; one that doesn't
+come back texts the owner. A reboot waiting REBOOT_WARN_DAYS shows in the check, as on the host.
+
 The advisories counted are the ones hb upgrade's settings would take on this host: its release,
 resolved as hb upgrade resolves it (upgrade.release "latest": the newest, asked of the repositories
 each time, so host and machines stay on one; a pinned one: that one), upgrade.repos and
@@ -79,7 +86,7 @@ for its first hour, after that it never joined. The last status is kept in
 and warns about a machine that isn't Ready, never joined, the last status couldn't look at, or
 that still has an account to remove or a snap not held.
 
-Config ([machines] in hb.toml): label, image, remove_accounts, upgrade, busy_pods. The upgrade's own settings
+Config ([machines] in hb.toml): label, image, remove_accounts, upgrade, window, reboot, busy_pods. The upgrade's own settings
 are [upgrade]'s (release, security_only, repos, window_end).
 """
 import contextlib
@@ -114,6 +121,8 @@ IMAGE = re.compile(r"[a-z0-9][-a-z0-9._/:]*@sha256:[0-9a-f]{64}")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 RELEASE = dnfrelease.RELEASE
 JOIN_GRACE = 3600                   # a Node no kubelet has reported for this long never joined
+WINDOW = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])-([01][0-9]|2[0-3]):([0-5][0-9])")
+REBOOT_WARN_DAYS = 7                # a reboot waiting this long shows in the check, as on the host
 MANAGED = {"app.kubernetes.io/managed-by": "hb"}
 
 
@@ -131,6 +140,11 @@ def settings_problem(cfg):
     busy = m["busy_pods"]
     if not isinstance(busy, list) or not all(isinstance(b, str) and LABEL.fullmatch(b.partition("=")[0]) for b in busy):
         return f"machines.busy_pods {busy!r} must be a list of label selectors (key=value, or key)"
+    if not isinstance(m["window"], str) or not WINDOW.fullmatch(m["window"]) or \
+            m["window"].split("-")[0] == m["window"].split("-")[1]:
+        return f"machines.window {m['window']!r} must be HH:MM-HH:MM, e.g. \"01:45-03:45\""
+    if m["reboot"] not in ("never", "window"):
+        return f"machines.reboot {m['reboot']!r} must be \"never\" or \"window\""
     if not isinstance(m["upgrade"], bool):
         return f"machines.upgrade {m['upgrade']!r} must be true or false"
     return None
@@ -752,7 +766,7 @@ def upgrade_one(cfg, node, pod, up, save):
     now = int(time.time())
     run_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     up.clear()
-    up.update(id=run_id, night=time.strftime("%Y-%m-%d", time.localtime(now)), started=now, release=release)
+    up.update(id=run_id, night=night_of(cfg, datetime.datetime.fromtimestamp(now)), started=now, release=release)
     if note:
         up["note"] = note
     if release is None:
@@ -801,15 +815,42 @@ def upgrade_summary(up):
     return text + (f"; {up['note']}" if up.get("note") else "")
 
 
+def window(cfg, now=None):
+    """(start, end) of machines.window around now: the one now is in, else today's (a window may
+    cross midnight)."""
+    now = now or datetime.datetime.now()
+    sh, sm, eh, em = (int(x) for x in WINDOW.fullmatch(cfg["machines"]["window"]).groups())
+    start = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+    if end <= start:
+        if now < end:
+            start -= datetime.timedelta(days=1)
+        else:
+            end += datetime.timedelta(days=1)
+    return start, end
+
+
 def in_window(cfg, now=None):
     now = now or datetime.datetime.now()
-    h, m = (int(x) for x in cfg["upgrade"]["window_end"].split(":"))
-    return now.time() < datetime.time(h, m)
+    start, end = window(cfg, now)
+    return start <= now < end
+
+
+def may_start_reboot(cfg, now=None):
+    """In the window, with REBOOT_BUDGET left of it: a reboot started now is over by its end."""
+    now = now or datetime.datetime.now()
+    start, end = window(cfg, now)
+    return start <= now and now + datetime.timedelta(seconds=REBOOT_BUDGET) <= end
+
+
+def night_of(cfg, now=None):
+    """The night a moment belongs to: the date its window starts."""
+    return window(cfg, now)[0].strftime("%Y-%m-%d")
 
 
 def do_upgrade(cfg, names=(), nightly=False, yes=False):
     """Each Ready machine's upgrade (or the ones named), one at a time. Nightly: once a night per
-    machine, none started after upgrade.window_end; by hand: asks before each, unless yes."""
+    machine, none started outside machines.window; by hand: asks before each, unless yes."""
     machines, _, err = list_machines(cfg)
     if err:
         print(f"error: can't list the machines: {err}", file=sys.stderr)
@@ -826,7 +867,7 @@ def do_upgrade(cfg, names=(), nightly=False, yes=False):
             worst = max(worst, 0 if not node["joined"] else 1)
     st = load_state()
     ups = st.setdefault("upgrades", {})
-    tonight = time.strftime("%Y-%m-%d")
+    tonight = night_of(cfg)
     ready = []
     for node in (m for m in chosen if m["joined"] and m["ready"]):
         up = ups.get(node["name"]) or {}
@@ -853,7 +894,7 @@ def do_upgrade(cfg, names=(), nightly=False, yes=False):
     try:
         for node in ready:
             if nightly and not in_window(cfg):
-                print(f"{node['name']}: left for tomorrow (past upgrade.window_end)")
+                print(f"{node['name']}: left for the next night (past the window, machines.window)")
                 break
             print(f"{node['name']}: upgrading", flush=True)
             with machine_pod(cfg, node, "upgrade", deadline=UPGRADE_WAIT + 900) as (pod, why):
@@ -869,7 +910,7 @@ def do_upgrade(cfg, names=(), nightly=False, yes=False):
                     target = ((up["release"], None) if up.get("release") is not None
                               else (None, "the release wasn't resolved"))
                     rec = look_at(cfg, node, target, pod)
-                    (st.setdefault("machines", {}))[node["name"]] = {**rec, **{k: node[k] for k in ("address", "arch", "ready", "cordoned")}}
+                    keep_record(st, node["name"], {**rec, **{k: node[k] for k in ("address", "arch", "ready", "cordoned")}})
                     save()
                     reboot = f"; reboot needed: {rec['reboot']}" if rec.get("reboot") else ""
                 else:
@@ -889,6 +930,7 @@ def do_upgrade(cfg, names=(), nightly=False, yes=False):
 # --- reboots -----------------------------------------------------------------------------------
 
 CORDON_KEY = "hardening-base/cordoned"      # on a Node hb cordoned: why and when (a launcher may show it)
+REBOOT_BUDGET = 1800                        # the window's last reboot starts this long before its end
 DRAIN_SECONDS = 300                         # for the pods to go
 REBOOT_WAIT = 900                           # for the machine to come back: a new boot ID, Ready
 SETTLE_WAIT = 600                           # then for its pods to be Ready again
@@ -991,10 +1033,12 @@ def wait_settled(name):
         time.sleep(POLL)
 
 
-def do_reboot(cfg, name, yes=False):
+def do_reboot(cfg, name, yes=False, unattended=False):
     """name's machine rebooted, its pods deleted first and back after: cordon (unless one is there),
     wait for work started before the cordon to end, drain, reboot through the pod, wait for a new
-    boot ID and Ready, lift hb's own cordon (never one that was there before), wait for the pods."""
+    boot ID and Ready, lift hb's own cordon (never one that was there before), wait for the pods.
+    unattended (the window): only when a reboot is due and the machine is settled (every pod Ready,
+    nothing busy, no cordon but hb's); otherwise nothing happens, and a later run tries again."""
     machines, _, err = list_machines(cfg)
     if err:
         print(f"error: can't list the machines: {err}", file=sys.stderr)
@@ -1029,6 +1073,16 @@ def do_reboot(cfg, name, yes=False):
                 print(f"{name}: can't list its pods: not rebooted")
                 return 2
             ours = not node["cordoned"] or bool(node["cordon_note"])
+            if unattended:
+                waiting = [p["name"] for p in pods if not p["done"] and not p["ready"]]
+                why = ("no reboot needed" if reason == "" else
+                       "can't tell whether a reboot is needed" if reason is None else
+                       "cordoned, not by hb: left alone" if not ours else
+                       f"busy: {'; '.join(busy)}" if busy else
+                       f"not settled, {len(waiting)} pods not Ready: {', '.join(waiting[:5])}" if waiting else "")
+                if why:
+                    print(f"{name}: {why}" + ("" if reason in ("", None) or not ours else "; tried again later"))
+                    return 0
             print(f"{name}: " + (reason or ("no reboot needed" if reason == ""
                                             else "can't tell whether a reboot is needed: " + "; ".join(unknown))))
             print(f"  {len([p for p in pods if not p['done']])} pods there; all but the DaemonSets' are deleted first, "
@@ -1037,7 +1091,7 @@ def do_reboot(cfg, name, yes=False):
                                      "wait for you to uncordon it"))
             if busy:
                 print(f"  busy now: {'; '.join(busy)}")
-            if not yes and not util.ask(f"reboot {name} now?"):
+            if not (yes or unattended) and not util.ask(f"reboot {name} now?"):
                 return 1
             now = int(time.time())
             note = (f"hb: reboot ({reason or 'by hand'}), "
@@ -1068,6 +1122,7 @@ def do_reboot(cfg, name, yes=False):
                     uncordon(name)
                 print(f"{name}: the pods didn't all go in {DRAIN_SECONDS // 60} minutes ({why}): "
                       f"{'uncordoned' if ours else 'left cordoned'}, not rebooted")
+                reboots[name] = {"state": "failed", "at": now, "why": f"the drain didn't finish: {why}"}
                 return 2
             rc, _, err = on_machine(pod, "systemd-run", "--on-active=5", "--unit=hb-machines-reboot", "--collect",
                                     "--quiet", "--", "systemctl", "reboot", read=False)
@@ -1076,6 +1131,7 @@ def do_reboot(cfg, name, yes=False):
                     uncordon(name)
                 print(f"{name}: the reboot didn't start ({why_not(rc, err)}): "
                       f"{'uncordoned' if ours else 'left cordoned'}; its pods come back when it opens")
+                reboots[name] = {"state": "failed", "at": now, "why": f"the reboot didn't start: {why_not(rc, err)}"}
                 return 2
             reboots[name] = {"state": "rebooting", "at": now, "why": reason or "by hand",
                              "from_kernel": node["kernel"], "from_boot": node["boot_id"], "ours": ours}
@@ -1094,6 +1150,8 @@ def do_reboot(cfg, name, yes=False):
             print(f"{name}: {why}")
         print(f"{name}: back after {(r['back_at'] - r['at']) // 60} min, kernel {back['kernel']}"
               + ("" if ours else "; still cordoned (not by hb): its pods wait for you to uncordon it"), flush=True)
+        if unattended:
+            util.notify("info", "machines.reboot", f"{name} rebooted ({r['why']}): {r['from_kernel']} -> {back['kernel']}")
         if ours:
             waiting = wait_settled(name)
             r["not_ready"] = waiting
@@ -1102,7 +1160,7 @@ def do_reboot(cfg, name, yes=False):
         with machine_pod(cfg, back, "look") as (pod, why):
             if not why:
                 rec = look_at(cfg, back, dnfrelease.resolve(cfg, run=machine_runner(pod)), pod)
-                st.setdefault("machines", {})[name] = {**rec, **{k: back[k] for k in ("address", "arch", "ready", "cordoned")}}
+                keep_record(st, name, {**rec, **{k: back[k] for k in ("address", "arch", "ready", "cordoned")}})
                 print(f"{name}: reboot " + (rec["reboot"] and f"still needed: {rec['reboot']}" or "not needed now"))
         return 0
     finally:
@@ -1110,6 +1168,51 @@ def do_reboot(cfg, name, yes=False):
         if why:
             print(f"error: {why}", file=sys.stderr)
         save()
+
+
+def keep_record(st, name, rec, old=None):
+    """rec as name's record in st, with since when a reboot has been waiting (reboot_since)."""
+    old = old if old is not None else (st.get("machines") or {}).get(name) or {}
+    if rec.get("reboot"):
+        rec["reboot_since"] = old.get("reboot_since") if old.get("reboot") and old.get("reboot_since") \
+            else rec.get("at") or int(time.time())
+    st.setdefault("machines", {})[name] = rec
+
+
+def do_window_reboots(cfg):
+    """The window's reboots: each Ready machine whose last look says a reboot is due, one at a time,
+    each only while it can be over by the window's end; do_reboot decides on the spot whether it is
+    settled. A machine whose upgrade still runs waits."""
+    machines, _, err = list_machines(cfg)
+    if err:
+        print(f"error: can't list the machines: {err}", file=sys.stderr)
+        return 2
+    st = load_state()
+    worst = 0
+    for node in machines:
+        rec = (st.get("machines") or {}).get(node["name"]) or {}
+        up = (st.get("upgrades") or {}).get(node["name"]) or {}
+        if not (node["joined"] and node["ready"] and rec.get("reboot")) or up.get("state") == "running":
+            continue
+        if not may_start_reboot(cfg):
+            print(f"{node['name']}: its reboot waits for the next night (not enough of the window left)")
+            break
+        worst = max(worst, do_reboot(cfg, node["name"], unattended=True))
+        st = load_state()
+    return worst
+
+
+def do_nightly(cfg):
+    """hb-machines.timer's run, every 15 minutes: nothing outside machines.window; in it, the
+    night's upgrade of each machine (machines.upgrade), then the reboots due (machines.reboot)."""
+    if not in_window(cfg):
+        return 0
+    worst = 0
+    if cfg["machines"]["upgrade"]:
+        worst = do_upgrade(cfg, nightly=True)
+    if cfg["machines"]["reboot"] == "window":
+        worst = max(worst, do_window_reboots(cfg))
+    return worst
 
 
 def describe(cfg, name, rec, release, up=None, rb=None):
@@ -1196,7 +1299,10 @@ def do_status(cfg):
             print(f"error: {why}", file=sys.stderr)
             worst = 2
         st = load_state()
-        st.update({"looked": int(time.time()), "machines": records})
+        old, st["machines"] = st.get("machines") or {}, {}
+        for name, rec in records.items():
+            keep_record(st, name, rec, old.get(name))
+        st["looked"] = int(time.time())
         util.write_json(state_path(), st)
     return worst
 
@@ -1254,7 +1360,15 @@ def verdict(cfg):
             failed.append(f"{n} didn't come back from its reboot at {when(rb['at'])}")
         elif m["cordoned"] and m["cordon_note"] and not (rb.get("state") == "rebooting" and now - rb["at"] < 3600):
             problems.append(f"{n} is cordoned by hb ({m['cordon_note']}): sudo hb machines reboot {n} again, or uncordon it")
+        if rb.get("state") == "failed":
+            problems.append(f"{n}: the reboot at {when(rb['at'])} didn't happen: {rb.get('why', '')}")
     reboots = [n for n in names if (looked.get(n) or {}).get("reboot")]
+    for n in reboots:
+        since = looked[n].get("reboot_since") or looked[n].get("at") or now
+        if now - since > REBOOT_WARN_DAYS * 86400:
+            how = ("machines.reboot is never: sudo hb machines reboot " + n if cfg["machines"]["reboot"] == "never"
+                   else "the window found it busy or unsettled each night")
+            problems.append(f"{n}: reboot waiting {int((now - since) // 86400)} days ({how})")
     if reboots:
         text += f"; reboot waiting: {', '.join(reboots)}"
     if failed:
@@ -1288,9 +1402,8 @@ def main(argv):
     if not cfg["machines"]["label"]:
         print("not configured (machines.label is empty)")
         return 0
-    if verb == "run" and not cfg["machines"]["upgrade"]:
-        print("not managed (machines.upgrade is false)")
-        return 0
+    if verb == "run" and (not in_window(cfg) or (not cfg["machines"]["upgrade"] and cfg["machines"]["reboot"] == "never")):
+        return 0                    # every 15 minutes: nothing to do, nothing to say, not even the lock
     with util.Lock(os.path.join(util.state_dir("machines"), "lock")):
         if verb == "plan":
             return do_plan(cfg)
@@ -1299,7 +1412,7 @@ def main(argv):
         if verb == "upgrade":
             return do_upgrade(cfg, [a for a in argv[2:] if a != "--yes"], yes="--yes" in argv[2:])
         if verb == "run":
-            return do_upgrade(cfg, nightly=True)
+            return do_nightly(cfg)
         if verb == "reboot":
             return do_reboot(cfg, next(a for a in argv[2:] if a != "--yes"), yes="--yes" in argv[2:])
         return do_status(cfg)

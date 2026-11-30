@@ -224,6 +224,8 @@ DEFAULTS = {
         "remove_accounts": [],  # accounts that should be gone from the machines (a cloud image's default user)
         "upgrade": False,       # each machine's nightly upgrade (hb-machines.timer), with [upgrade]'s settings
         "busy_pods": [],        # label selectors: a running pod one picks means someone works on that machine
+        "window": "01:45-03:45",  # when the nightly run upgrades and reboots (this host's time)
+        "reboot": "never",      # "window": reboots due happen in the window, unattended
     },
 }
 

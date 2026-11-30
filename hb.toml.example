@@ -306,10 +306,15 @@ remove_accounts = []          # accounts that should be gone from the machines, 
                               # default user: status shows the ones still there, apply removes them
                               # (userdel -r, their sudoers.d file, cloud-init's default user off, the
                               # uid reserved). Containers may share the uid; any other process stops it
-upgrade = false               # true: each machine's nightly upgrade (hb-machines.timer, 05:00 and every
-                              # 30 minutes until upgrade.window_end), with [upgrade]'s release, repos and
-                              # security_only, as a systemd unit on the machine; no reboot, no snap refresh.
-                              # hb machines upgrade runs it by hand
+upgrade = false               # true: each machine's upgrade once a night, in the window, with [upgrade]'s
+                              # release, repos and security_only, as a systemd unit on the machine (no snap
+                              # refresh). hb machines upgrade runs it by hand
+window = "01:45-03:45"        # when hb-machines.timer's run (every 15 minutes) acts, this host's time; it
+                              # may cross midnight. Upgrades first, then the reboots due
+reboot = "never"              # "window": a reboot due happens in the window, unattended, one machine at a
+                              # time, only when settled (every pod Ready, nothing busy), and over by the
+                              # window's end (the last starts 30 minutes before it). "never": hb machines
+                              # reboot MACHINE, by hand; a reboot waiting 7 days warns either way
 busy_pods = []                # label selectors (key=value, or key): a running pod one picks means someone
                               # works on that machine, so hb machines reboot waits (after its cordon) and
                               # never drains it then; e.g. what your machine launcher labels its own pods
