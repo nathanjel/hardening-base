@@ -64,7 +64,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, util  # noqa: E402
+from hbkit import config, dnfrelease, util  # noqa: E402
 
 WAIT_WARN_DAYS = 7
 RUN_WARN = 3 * 3600                 # a dnf transaction this long (or never finished) shows in the check
@@ -123,7 +123,7 @@ ITEMS = (("snaps", chk_snaps, fix_snaps),)
 
 # --- settings ---------------------------------------------------------------------------------
 
-RELEASE = re.compile(r"[0-9]{4}\.[0-9]+\.[0-9]{8}")      # Amazon Linux 2023: 2023.12.20261102
+RELEASE = dnfrelease.RELEASE
 REPO = re.compile(r"[A-Za-z0-9_.:-]+")
 UNIT = re.compile(r"[A-Za-z0-9@_.:-]+")
 RULE_KEYS = {"packages", "test", "unit", "action"}
@@ -177,39 +177,8 @@ def settings_problem(cfg):
     return None
 
 
-def repo_args(cfg):
-    repos = cfg["upgrade"]["repos"]
-    if not repos:
-        return []
-    return ["--disablerepo=*"] + [f"--enablerepo={r}" for r in repos] + \
-           [f"--setopt={r}.skip_if_unavailable=False" for r in repos]
-
-
-def resolve_release(cfg):
-    """(the --releasever to pass, "" for none; or None, why it can't be used)."""
-    want = cfg["upgrade"]["release"]
-    if not want:
-        return "", None
-    rc, out, _ = util.run("rpm", "-q", "--qf", "%{VERSION}\n", "system-release")
-    have = out.strip() if rc == 0 and RELEASE.fullmatch(out.strip()) else ""
-    if want != "latest":                               # a pinned release: never another major version either
-        if not have:
-            return None, f"release {want} pinned, but the installed one is unknown: not moving"
-        if want.split(".")[0] != have.split(".")[0]:
-            return None, f"pinned release {want} is another major version than {have}: not moving"
-        return want, None
-    rc, out, err = util.run("dnf", "repoquery", "-q", "--refresh", "--releasever=latest", *repo_args(cfg),
-                            "--latest-limit=1", "--qf", "%{version}\n", "system-release", timeout=600)
-    found = {line.strip() for line in out.splitlines() if RELEASE.fullmatch(line.strip())}
-    if rc or len(found) != 1:
-        why = (err.strip().splitlines() or [f"exit {rc}"])[-1][:160] if rc else f"{len(found)} answers"
-        return None, f"can't tell the newest release ({why})"
-    newest = found.pop()
-    if not have:
-        return None, f"newest release {newest}, but the installed one is unknown: not moving"
-    if newest.split(".")[0] != have.split(".")[0]:
-        return None, f"newest release {newest} is another major version than {have}: not moving"
-    return newest, None
+repo_args = dnfrelease.repo_args
+resolve_release = dnfrelease.resolve
 
 
 def nightly_command(cfg, release=None):

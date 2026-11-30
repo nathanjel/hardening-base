@@ -20,13 +20,17 @@ grubby and snap. The first command reads the machine's /etc/machine-id, which mu
 Node reports, so hb knows it reached the machine's own files. The pod ends by itself after
 POD_DEADLINE seconds, should hb stop before deleting it.
 
-The advisories counted are the ones hb upgrade's settings would take on this host: its release
-(upgrade.release "latest": the release this host has installed, so host and machines stay on one;
-a pinned one: that one), upgrade.repos and upgrade.security_only. The snaps are upgrade.snaps,
+The advisories counted are the ones hb upgrade's settings would take on this host: its release,
+resolved as hb upgrade resolves it (upgrade.release "latest": the newest, asked of the repositories
+each time, so host and machines stay on one; a pinned one: that one), upgrade.repos and
+upgrade.security_only. Not the release installed here: with security advisories only, the
+system-release package rarely moves, so it stays behind the release the packages come from. The snaps are upgrade.snaps,
 which should be held on the machines as here.
 
-The last status is kept in /var/lib/hb/machines/state.json; the check reads it, along with the
-Nodes, and warns about a machine that isn't Ready or that the last status couldn't look at.
+A Node that no kubelet has reported for (one made ahead of a launch) isn't looked at: joining
+for its first hour, after that it never joined. The last status is kept in
+/var/lib/hb/machines/state.json; the check reads it, along with the Nodes, and warns about a
+machine that isn't Ready, never joined, or that the last status couldn't look at.
 
 Config ([machines] in hb.toml): label, image, remove_accounts.
 """
@@ -39,7 +43,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, util  # noqa: E402
+from hbkit import config, dnfrelease, util  # noqa: E402
 
 KUBECTL = ["/snap/bin/microk8s", "kubectl"]
 NS = "hb-machines"
@@ -53,7 +57,8 @@ LABEL = re.compile(r"(?:[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]
                    r"[A-Za-z0-9](?:[-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
 IMAGE = re.compile(r"[a-z0-9][-a-z0-9._/:]*@sha256:[0-9a-f]{64}")
 ACCOUNT = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
-RELEASE = re.compile(r"[0-9]{4}\.[0-9]+\.[0-9]{8}")      # Amazon Linux 2023: 2023.12.20261102
+RELEASE = dnfrelease.RELEASE
+JOIN_GRACE = 3600                   # a Node no kubelet has reported for this long never joined
 MANAGED = {"app.kubernetes.io/managed-by": "hb"}
 
 
@@ -119,7 +124,13 @@ def node_facts(item):
     info = st.get("nodeInfo") or {}
     ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in st.get("conditions") or [])
     address = next((a.get("address", "") for a in st.get("addresses") or [] if a.get("type") == "InternalIP"), "")
-    return {"name": md.get("name", ""), "ready": ready, "cordoned": bool((item.get("spec") or {}).get("unschedulable")),
+    try:
+        created = int(datetime.datetime.fromisoformat(md.get("creationTimestamp", "").replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        created = 0
+    return {"name": md.get("name", ""), "ready": ready, "created": created,
+            "joined": bool(info.get("machineID")),       # a kubelet has reported (a Node made ahead of a launch hasn't)
+            "cordoned": bool((item.get("spec") or {}).get("unschedulable")),
             "address": address, "arch": info.get("architecture", ""), "kernel": info.get("kernelVersion", ""),
             "machine_id": info.get("machineID", ""), "boot_id": info.get("bootID", "")}
 
@@ -202,31 +213,9 @@ def on_machine(pod, *cmd, timeout=60):
 
 # --- what a machine runs ----------------------------------------------------------------------
 
-def repo_args(cfg):
-    """As hb upgrade narrows dnf; a repository out of reach is an error, never zero advisories."""
-    repos = cfg["upgrade"]["repos"]
-    if not repos:
-        return []
-    return ["--disablerepo=*", *(f"--enablerepo={r}" for r in repos),
-            *(f"--setopt={r}.skip_if_unavailable=False" for r in repos)]
-
-
-def host_release():
-    """The release this host has installed (Amazon Linux's system-release), or ""."""
-    rc, out, _ = util.run("rpm", "-q", "--qf", "%{VERSION}\n", "system-release")
-    return out.strip() if rc == 0 and RELEASE.fullmatch(out.strip()) else ""
-
-
-def target_release(cfg):
-    """The --releasever the advisories are counted for: "" for the machine's own."""
-    want = cfg["upgrade"]["release"]
-    if want == "latest":
-        return host_release()
-    return want
-
-
 def updateinfo_command(cfg, release):
-    return ["dnf", "-q", "--refresh", *repo_args(cfg), *([f"--releasever={release}"] if release else []),
+    """hb upgrade's narrowing (a repository out of reach is an error, never zero advisories)."""
+    return ["dnf", "-q", "--refresh", *dnfrelease.repo_args(cfg), *([f"--releasever={release}"] if release else []),
             "updateinfo", "list", *(["--security"] if cfg["upgrade"]["security_only"] else [])]
 
 
@@ -240,8 +229,10 @@ def parse_updateinfo(out):
     return found
 
 
-def look_at(cfg, node, release, pod):
-    """What node's machine runs, through pod (made and ready): a record for the state file."""
+def look_at(cfg, node, target, pod):
+    """What node's machine runs, through pod (made and ready): a record for the state file.
+    target: (the release to count advisories for, "" for the machine's own; or None, why not)."""
+    release, release_why = target
     rec = {"at": int(time.time()), "address": node["address"], "arch": node["arch"], "ready": node["ready"],
            "cordoned": node["cordoned"], "kernel": node["kernel"], "unknown": []}
     unknown = rec["unknown"]
@@ -270,15 +261,18 @@ def look_at(cfg, node, release, pod):
         unknown.append(f"dnf needs-restarting -r: {why_not(rc, err)}")
         rec["reboot"] = rec["reboot"] or None             # None: can't tell
     rec["advisories_for"] = release
-    rc, out, err = on_machine(pod, *updateinfo_command(cfg, release), timeout=DNF_SECONDS)
-    if rc:
-        unknown.append(f"dnf updateinfo: {why_not(rc, err)}")
-        rec["advisories"] = None
+    rec["advisories"] = None
+    if release is None:
+        unknown.append(f"the advisories waiting: {release_why}")
     else:
-        found = parse_updateinfo(out)
-        rec["advisories"] = len(found)
-        rec["security"] = sum(1 for kind, _ in found.values() if "Sec." in kind or kind == "security")
-        rec["packages"] = len(set().union(*(p for _, p in found.values())))
+        rc, out, err = on_machine(pod, *updateinfo_command(cfg, release), timeout=DNF_SECONDS)
+        if rc:
+            unknown.append(f"dnf updateinfo: {why_not(rc, err)}")
+        else:
+            found = parse_updateinfo(out)
+            rec["advisories"] = len(found)
+            rec["security"] = sum(1 for kind, _ in found.values() if "Sec." in kind or kind == "security")
+            rec["packages"] = len(set().union(*(p for _, p in found.values())))
     if cfg["upgrade"]["snaps"]:
         rc, out, err = on_machine(pod, "snap", "list")
         have = util.snap_list(out) if rc == 0 else {}
@@ -297,7 +291,7 @@ def look_at(cfg, node, release, pod):
     return rec
 
 
-def look(cfg, node, release):
+def look(cfg, node, target):
     """A pod on node's machine, what it runs read through it, the pod deleted: the record."""
     pod = f"look-{node['name']}"
     rc, _, err = kube("apply", "-f", "-", input=json.dumps(pod_doc(pod, node["name"], cfg["machines"]["image"])))
@@ -312,7 +306,7 @@ def look(cfg, node, release):
             reason = reason.strip()
             return {"at": int(time.time()), "error": f"the pod wasn't ready in {POD_SECONDS} s"
                                                      + (f" ({reason})" if reason else "")}
-        return look_at(cfg, node, release, pod)
+        return look_at(cfg, node, target, pod)
     finally:
         kube("delete", "pod", pod, "-n", NS, "--wait=false", "--ignore-not-found")
 
@@ -329,9 +323,9 @@ def describe(cfg, name, rec, release):
     if rec.get("error"):
         lines.append(f"  couldn't look: {rec['error']}")
         return lines
-    host = host_release()
     rel = rec.get("release") or "?"
-    lines.append(f"  release   {rel}" + (f" (this host: {host})" if host and host != rel else ""))
+    which = "the newest" if cfg["upgrade"]["release"] == "latest" else "upgrade.release"
+    lines.append(f"  release   {rel}" + (f" ({which}: {release})" if release and release != rel else ""))
     running, boot = rec.get("kernel") or "?", rec.get("boot_kernel") or "?"
     lines.append(f"  kernel    {running} runs; " + ("the same is set to boot" if boot == running else f"{boot} is set to boot"))
     lines.append(f"  reboot    {rec['reboot'] or ('not needed' if rec['reboot'] == '' else 'not known (below)')}")
@@ -363,7 +357,8 @@ def do_status(cfg):
     if not machines:
         print("none")
         return 0
-    release = target_release(cfg)
+    target = dnfrelease.resolve(cfg)
+    release = target[0]
     records, worst = {}, 0
     why = setup_namespace()
     if why:
@@ -371,13 +366,17 @@ def do_status(cfg):
         return 2
     try:
         for node in machines:
-            if not node["ready"]:
+            if not node["joined"]:
+                rec = {"at": int(time.time()), "skipped": "never joined: no kubelet has reported for its Node"
+                                                          + (f" (made {when(node['created'])})" if node["created"] else "")}
+            elif not node["ready"]:
                 rec = {"at": int(time.time()), "skipped": "not Ready: not looked at"}
+                worst = 1
             else:
-                rec = look(cfg, node, release)
+                rec = look(cfg, node, target)
             rec.update({k: node[k] for k in ("address", "arch", "ready", "cordoned")})
             records[node["name"]] = rec
-            if rec.get("error") or rec.get("skipped"):
+            if rec.get("error"):
                 worst = 1
             print("\n".join(describe(cfg, node["name"], rec, release)), flush=True)
     finally:
@@ -406,7 +405,13 @@ def verdict(cfg):
             else f"no machines (no Node labelled {label})")
     if names:
         text += f"; looked {when(st['looked'])}" if st.get("looked") else "; never looked (sudo hb machines status)"
-    problems = [f"{m['name']} not Ready" for m in machines if not m["ready"]]
+    now = time.time()
+    problems = [f"{m['name']} not Ready" for m in machines if m["joined"] and not m["ready"]]
+    problems += [f"{m['name']} never joined (its Node made {when(m['created'])})" for m in machines
+                 if not m["joined"] and now - m["created"] > JOIN_GRACE]
+    joining = [m["name"] for m in machines if not m["joined"] and now - m["created"] <= JOIN_GRACE]
+    if joining:
+        text += f"; joining: {', '.join(joining)}"
     problems += [f"{n} couldn't be looked at: {looked[n]['error']}" for n in names if (looked.get(n) or {}).get("error")]
     if host_labelled:
         problems.append(f"this host's own Node carries {label} (left out)")

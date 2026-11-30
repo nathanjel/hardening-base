@@ -101,8 +101,10 @@ LABEL = "example.com/machine"
 KERNEL = "6.1.189-236.400.amzn2023.x86_64"
 
 
-def node(name="m1", ready=True, mid="mid-1", kernel=KERNEL, cordoned=False, address="10.0.0.11"):
-    return {"metadata": {"name": name, "labels": {LABEL: name}},
+def node(name="m1", ready=True, mid="mid-1", kernel=KERNEL, cordoned=False, address="10.0.0.11",
+         created="2026-11-02T10:00:00Z"):
+    """A Node; mid "" for one no kubelet has reported for (made ahead of a launch)."""
+    return {"metadata": {"name": name, "labels": {LABEL: name}, "creationTimestamp": created},
             "spec": {"unschedulable": True} if cordoned else {},
             "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "Unknown"}],
                        "addresses": [{"type": "InternalIP", "address": address}, {"type": "Hostname", "address": name}],
@@ -129,9 +131,12 @@ class Base(unittest.TestCase):
         for name, value in (("KUBECTL", [sys.executable, "-I", os.path.join(self.d, "kubectl.py"), self.d]),
                             ("local_machine_id", lambda: "host-mid"),
                             ("local_names", lambda: {"thehost.example.net", "thehost"}),
-                            ("host_release", lambda: "2023.9.20261116")):
+                            ):
             self.addCleanup(setattr, machines, name, getattr(machines, name))
             setattr(machines, name, value)
+        self.target = ("2023.9.20261116", None)        # what dnfrelease.resolve says: the newest release
+        self.addCleanup(setattr, machines.dnfrelease, "resolve", machines.dnfrelease.resolve)
+        machines.dnfrelease.resolve = lambda cfg: self.target
 
     def put(self, name, text):
         with open(os.path.join(self.d, name), "w") as f:
@@ -223,6 +228,19 @@ class CheckTest(Base):
         self.assertIn("this host's own Node carries", line)
         self.assertIn("1 machine: m1", line)
 
+    def test_never_joined_warns_after_an_hour(self):
+        self.nodes(node("m1"), node("t3", ready=False, mid="", created="2026-11-30T10:45:00Z"))
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 1)
+        self.assertTrue(line.startswith("warn: t3 never joined (its Node made 30 Nov "), line)
+
+    def test_joining_is_fine_for_an_hour(self):
+        just_now = machines.datetime.datetime.now(machines.datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.nodes(node("m1"), node("t3", ready=False, mid="", created=just_now))
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 0, line)
+        self.assertIn("2 machines: m1, t3; never looked (sudo hb machines status); joining: t3", line)
+
     def test_this_host_by_its_name_too(self):
         self.nodes(node("m1"), node("TheHost", mid="unknown-mid"))
         found, host_labelled, _ = machines.list_machines(settings())
@@ -288,7 +306,7 @@ class StatusTest(Base):
         self.assertEqual(rec["snaps"], {"microk8s": "held"})
         self.assertEqual(rec["accounts"], ["ec2-user"])
         self.assertEqual(rec["unknown"], [])
-        for text in ("m1  10.0.0.11, amd64, Ready", "release   2023.9.20261102 (this host: 2023.9.20261116)",
+        for text in ("m1  10.0.0.11, amd64, Ready", "release   2023.9.20261102 (the newest: 2023.9.20261116)",
                      f"kernel    {KERNEL} runs; the same is set to boot", "reboot    not needed",
                      "waiting   2 security advisories, 3 packages, for release 2023.9.20261116, from amazonlinux",
                      "snaps     microk8s held", "accounts  ec2-user still there"):
@@ -338,12 +356,37 @@ class StatusTest(Base):
         self.nodes(node())
         cfg = settings()
         cfg["upgrade"].update({"security_only": False, "release": "", "repos": []})
+        self.target = ("", None)
         self.put("out-updateinfo", "ALAS2023-2026-101 Important/Sec. openssl-libs-1:3.2.2-1.amzn2023.0.3.x86_64\n"
                                    "ALAS2023-2026-102 bugfix tzdata-2026a-1.amzn2023.0.1.noarch\n")
         rc, out = self.status(cfg)
         dnf = next(e for e in self.execs() if "updateinfo" in e)
         self.assertEqual(dnf, ["dnf", "-q", "--refresh", "updateinfo", "list"])
         self.assertIn("waiting   2 advisories (1 security), 2 packages, for its own release", out)
+
+    def test_no_newest_release_means_no_count(self):
+        self.nodes(node())
+        self.target = (None, "can't tell the newest release (Error: Failed to download metadata)")
+        rc, out = self.status(settings())
+        self.assertEqual(rc, 0, out)
+        self.assertFalse([e for e in self.execs() if "updateinfo" in e])
+        self.assertNotIn("  waiting   ", out)
+        self.assertIn("can't tell the advisories waiting: can't tell the newest release (Error: Failed", out)
+        self.assertIsNone(machines.load_state()["machines"]["m1"]["advisories"])
+
+    def test_a_machine_on_the_newest_release_shows_just_it(self):
+        self.nodes(node())
+        self.target = ("2023.9.20261102", None)
+        rc, out = self.status(settings())
+        self.assertIn("release   2023.9.20261102\n", out)
+
+    def test_a_node_that_never_joined_isnt_looked_at(self):
+        self.nodes(node("m1"), node("t3", ready=False, mid="", created="2026-11-30T10:45:00Z"))
+        rc, out = self.status(settings())
+        self.assertEqual(rc, 0, out)
+        pods = [d["spec"]["nodeName"] for d in self.applied() if d.get("kind") == "Pod"]
+        self.assertEqual(pods, ["m1"])
+        self.assertIn("never joined: no kubelet has reported for its Node (made 30 Nov", out)
 
     def test_the_wrong_machine_stops_at_once(self):
         self.nodes(node())
