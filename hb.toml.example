@@ -310,3 +310,6 @@ upgrade = false               # true: each machine's nightly upgrade (hb-machine
                               # 30 minutes until upgrade.window_end), with [upgrade]'s release, repos and
                               # security_only, as a systemd unit on the machine; no reboot, no snap refresh.
                               # hb machines upgrade runs it by hand
+busy_pods = []                # label selectors (key=value, or key): a running pod one picks means someone
+                              # works on that machine, so hb machines reboot waits (after its cordon) and
+                              # never drains it then; e.g. what your machine launcher labels its own pods

@@ -60,6 +60,48 @@ DEFAULTS = {
                 "\x1e/etc/sudoers.d/admins\nDefaults:%wheel timestamp_timeout=5\n%wheel ALL=(ALL) ALL\n\n"),
 }
 RCS = {"getent": "2"}
+KERNEL_AFTER = "6.1.190-237.446.amzn2023.x86_64"
+if a[0] == "get" and a[1] == "node":              # one Node by name: after the reboot, another boot
+    item = next(i for i in json.loads(cat("nodes.json"))["items"] if i["metadata"]["name"] == a[2])
+    if has("rebooted"):
+        if has("never-back"):
+            item["status"]["conditions"] = [{"type": "Ready", "status": "Unknown"}]
+        else:
+            item["status"]["nodeInfo"].update(bootID="boot-2", kernelVersion=cat("kernel-after", KERNEL_AFTER).strip())
+    item["spec"]["unschedulable"] = has("cordoned") or bool(item["spec"].get("unschedulable") and not has("uncordoned"))
+    sys.stdout.write(json.dumps(item)); sys.exit(0)
+if a[0] in ("cordon", "uncordon"):
+    open(os.path.join(d, a[0] + "ed"), "w").close()
+    if a[0] == "uncordon" and has("cordoned"):
+        os.remove(os.path.join(d, "cordoned"))
+    sys.exit(0)
+if a[0] == "annotate":
+    with open(os.path.join(d, "annotations"), "a") as f:
+        f.write(a[-1] + "\n")
+    sys.exit(0)
+if a[0] == "drain":
+    with open(os.path.join(d, "drain.json"), "w") as f:
+        json.dump(a, f)
+    if has("rc-drain"):
+        sys.stderr.write("error: unable to drain node \"m1\" due to error: global timeout reached: 5m0s\n"); sys.exit(1)
+    sys.exit(0)
+if a[0] == "get" and a[1] == "pods" and "--field-selector" in a:
+    pods = [{"metadata": {"namespace": "slot-a", "name": "web-1", "labels": {"app": "web"},
+                          "ownerReferences": [{"kind": "ReplicaSet"}]},
+             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}},
+            {"metadata": {"namespace": "kube-system", "name": "calico-node-x", "labels": {"k8s-app": "calico-node"},
+                          "ownerReferences": [{"kind": "DaemonSet"}]},
+             "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}},
+            {"metadata": {"namespace": "hb-machines", "name": "reboot-m1", "labels": {"app.kubernetes.io/managed-by": "hb"}},
+             "status": {"phase": "Running"}}]
+    n = int(cat("busy-count", "0") or 0)
+    if n > 0:
+        pods.append({"metadata": {"namespace": "launcher-images", "name": "prune-m1",
+                                  "labels": {"app.kubernetes.io/managed-by": "launcher"}},
+                     "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}})
+        with open(os.path.join(d, "busy-count"), "w") as f:
+            f.write(str(n - 1))
+    sys.stdout.write(json.dumps({"items": pods})); sys.exit(0)
 if a[0] == "get" and a[1] == "nodes":
     if has("nodes-fail"):
         sys.stderr.write("The connection to the server 127.0.0.1:16443 was refused\n"); sys.exit(1)
@@ -107,6 +149,13 @@ if a[0] == "exec":
     elif cmd[:2] == ["systemctl", "is-active"]:
         running = has("still-running")
         sys.stdout.write("active\n" if running else "inactive\n"); sys.exit(0 if running else 3)
+    elif cmd[0] == "systemd-run" and "--on-active=5" in cmd:
+        with open(os.path.join(d, "reboot.json"), "w") as f:
+            json.dump(cmd, f)
+        if has("rc-reboot"):
+            sys.stderr.write("Failed to start transient timer unit: Access denied\n"); sys.exit(1)
+        open(os.path.join(d, "rebooted"), "w").close()
+        sys.exit(0)
     elif cmd[0] == "systemd-run":
         with open(os.path.join(d, "systemd-run.json"), "w") as f:
             json.dump(cmd, f)
@@ -154,9 +203,10 @@ KERNEL = "6.1.189-236.400.amzn2023.x86_64"
 
 
 def node(name="m1", ready=True, mid="mid-1", kernel=KERNEL, cordoned=False, address="10.0.0.11",
-         created="2026-11-02T10:00:00Z"):
-    """A Node; mid "" for one no kubelet has reported for (made ahead of a launch)."""
-    return {"metadata": {"name": name, "labels": {LABEL: name}, "creationTimestamp": created},
+         created="2026-11-02T10:00:00Z", note=None):
+    """A Node; mid "" for one no kubelet has reported for (made ahead of a launch); note: hb's cordon note."""
+    return {"metadata": {"name": name, "labels": {LABEL: name}, "creationTimestamp": created,
+                         "annotations": {"hardening-base/cordoned": note} if note else {}},
             "spec": {"unschedulable": True} if cordoned else {},
             "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "Unknown"}],
                        "addresses": [{"type": "InternalIP", "address": address}, {"type": "Hostname", "address": name}],
@@ -365,7 +415,8 @@ class StatusTest(Base):
         self.assertEqual(rec["unknown"], [])
         for text in ("m1  10.0.0.11, amd64, Ready", "release   2023.9.20261102 (the newest: 2023.9.20261116)",
                      f"kernel    {KERNEL} runs; the same is set to boot", "reboot    not needed",
-                     "waiting   2 security advisories, 3 packages, for release 2023.9.20261116, from amazonlinux",
+                     "waiting   2 security advisories, 3 packages, for release 2023.9.20261116, from amazonlinux: "
+                     "glibc, openssl, openssl-libs",
                      "snaps     microk8s held", "accounts  ec2-user still there"):
             self.assertIn(text, out)
         rc, line = machines.verdict(cfg)
@@ -386,7 +437,7 @@ class StatusTest(Base):
         self.put("out-needs-restarting", "Core libraries or services have been updated since boot-up:\n  * kernel\n\n"
                                          "Reboot is required to fully utilize these updates.\n")
         rc, out = self.status(settings())
-        self.assertIn("reboot    dnf needs-restarting: Core libraries or services have been updated since boot-up:", out)
+        self.assertIn("reboot    dnf needs-restarting: kernel updated since boot", out)
 
     def test_dnf_without_the_plugin_is_no_reboot(self):
         self.nodes(node())
@@ -807,6 +858,159 @@ class UpgradeTest(Base):
         util.write_json(machines.state_path(), {})
         self.nodes(node(created=just_now))
         self.assertEqual(machines.verdict(cfg)[0], 0)                      # a new machine has two days
+
+
+class RebootTest(Base):
+    AFTER = "6.1.190-237.446.amzn2023.x86_64"
+
+    def setUp(self):
+        super().setUp()
+        self.answer, self.notes = True, []
+        for name, value in (("ask", lambda q: self.answer), ("notify", lambda *a: self.notes.append(a))):
+            self.addCleanup(setattr, machines.util, name, getattr(machines.util, name))
+            setattr(machines.util, name, value)
+        for name in ("REBOOT_WAIT", "BUSY_WAIT", "SETTLE_WAIT"):
+            self.addCleanup(setattr, machines, name, getattr(machines, name))
+        self.nodes(node())
+        self.put("out-grubby", f"/boot/vmlinuz-{self.AFTER}\n")   # the new kernel, set to boot
+
+    def reboot(self, cfg=None, name="m1", yes=True):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = machines.do_reboot(cfg or settings(busy_pods=["app.kubernetes.io/managed-by=launcher"]), name, yes=yes)
+        return rc, buf.getvalue()
+
+    def kinds(self):
+        return [c[0] if c[0] != "exec" else ("reboot" if "--on-active=5" in c else "exec") for c in self.calls()]
+
+    def test_a_reboot_by_hand(self):
+        rc, out = self.reboot()
+        self.assertEqual(rc, 0, out)
+        k = self.kinds()
+        self.assertLess(k.index("cordon"), k.index("drain"))
+        self.assertLess(k.index("drain"), k.index("reboot"))
+        self.assertLess(k.index("reboot"), k.index("uncordon"))
+        with open(os.path.join(self.d, "drain.json")) as f:
+            self.assertEqual(json.load(f), ["drain", "m1", "--ignore-daemonsets", "--delete-emptydir-data", "--force",
+                                            "--disable-eviction", "--pod-selector=app.kubernetes.io/managed-by!=hb",
+                                            "--timeout=300s"])
+        with open(os.path.join(self.d, "reboot.json")) as f:
+            self.assertEqual(json.load(f), ["systemd-run", "--on-active=5", "--unit=hb-machines-reboot", "--collect",
+                                            "--quiet", "--", "systemctl", "reboot"])
+        reboot = next(c for c in self.calls() if c[0] == "exec" and "--on-active=5" in c)
+        self.assertEqual(reboot[3], "reboot-m1")
+        with open(os.path.join(self.d, "annotations")) as f:
+            notes = f.read().splitlines()
+        self.assertRegex(notes[0], r"^hardening-base/cordoned=hb: reboot \(kernel 6\.1\.190-237\.446\.amzn2023\.x86_64 "
+                                   r"is set to boot, 6\.1\.189-236\.400\.amzn2023\.x86_64 runs\), \d\d \w{3} \d\d:\d\d UTC$")
+        self.assertEqual(notes[1], "hardening-base/cordoned-")
+        rb = machines.load_state()["reboots"]["m1"]
+        self.assertEqual((rb["state"], rb["from_kernel"], rb["to_kernel"], rb["ours"]), ("back", KERNEL, self.AFTER, True))
+        self.assertEqual(rb["not_ready"], [])
+        self.assertEqual(machines.load_state()["machines"]["m1"]["reboot"], "")
+        for text in ("m1: kernel 6.1.190-237.446.amzn2023.x86_64 is set to boot", "2 pods there", "m1: rebooting",
+                     f"m1: back after 0 min, kernel {self.AFTER}", "m1: its pods are Ready", "m1: reboot not needed now"):
+            self.assertIn(text, out)
+        self.assertEqual(self.calls()[-1][:3], ["delete", "namespace", "hb-machines"])
+        self.assertEqual(self.notes, [])
+
+    def test_it_asks_first(self):
+        self.answer = False
+        rc, out = self.reboot(yes=False)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("cordon", self.kinds())
+        self.assertFalse(os.path.exists(os.path.join(self.d, "rebooted")))
+
+    def test_someone_elses_cordon_stays(self):
+        self.nodes(node(cordoned=True))
+        rc, out = self.reboot()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("cordon", self.kinds())
+        self.assertNotIn("uncordon", self.kinds())
+        self.assertIn("it is cordoned already, not by hb: it stays cordoned afterwards", out)
+        self.assertIn("still cordoned (not by hb)", out)
+        self.assertFalse(machines.load_state()["reboots"]["m1"]["ours"])
+
+    def test_an_earlier_hb_cordon_is_lifted(self):
+        self.nodes(node(cordoned=True, note="hb: reboot (by hand), 30 Nov 05:10 UTC"))
+        rc, out = self.reboot()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("cordon", self.kinds())
+        self.assertIn("uncordon", self.kinds())
+
+    def test_work_started_before_the_cordon_is_waited_for(self):
+        self.put("busy-count", "3")
+        rc, out = self.reboot()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("busy now: launcher-images/prune-m1 runs (app.kubernetes.io/managed-by=launcher)", out)
+        self.assertIn("drain", self.kinds())
+
+    def test_busy_too_long_and_nothing_else_happens(self):
+        machines.BUSY_WAIT = 0
+        self.put("busy-count", "99")
+        rc, out = self.reboot()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("still busy after 0 minutes", out)
+        self.assertNotIn("drain", self.kinds())
+        self.assertIn("uncordon", self.kinds())
+        self.assertFalse(os.path.exists(os.path.join(self.d, "rebooted")))
+
+    def test_a_drain_that_doesnt_finish(self):
+        self.put("rc-drain", "")
+        rc, out = self.reboot()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("didn't all go in 5 minutes", out)
+        self.assertIn("uncordoned, not rebooted", out)
+        self.assertFalse(os.path.exists(os.path.join(self.d, "rebooted")))
+
+    def test_a_reboot_that_doesnt_start(self):
+        self.put("rc-reboot", "")
+        rc, out = self.reboot()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the reboot didn't start", out)
+        self.assertIn("uncordon", self.kinds())
+
+    def test_a_machine_that_doesnt_come_back(self):
+        machines.REBOOT_WAIT = 0
+        self.put("never-back", "")
+        rc, out = self.reboot()
+        self.assertEqual(rc, 2, out)
+        self.assertIn("m1 didn't come back in 0 minutes from its reboot: left cordoned", out)
+        self.assertNotIn("uncordon", self.kinds())
+        self.assertEqual(self.notes[0][:2], ("fail", "machines.reboot"))
+        self.assertEqual(machines.load_state()["reboots"]["m1"]["state"], "not back")
+        self.nodes(node(ready=False, cordoned=True, note="hb: reboot"))
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 2)
+        self.assertIn("m1 didn't come back from its reboot at", line)
+
+    def test_only_a_ready_machine(self):
+        self.nodes(node(ready=False))
+        rc, out = self.reboot()
+        self.assertEqual(rc, 2)
+        self.assertIn("hb can't reach it through the cluster", out)
+        rc, out = self.reboot(name="nope")
+        self.assertEqual(rc, 2)
+        self.assertIn("not a machine here: nope", out)
+
+    def test_the_check_on_an_hb_cordon_left_behind(self):
+        self.nodes(node(cordoned=True, note="hb: reboot (by hand), 30 Nov 05:10 UTC"))
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 1)
+        self.assertIn("m1 is cordoned by hb (hb: reboot (by hand), 30 Nov 05:10 UTC)", line)
+
+    def test_busy_with(self):
+        cfg = settings(busy_pods=["app.kubernetes.io/managed-by=launcher", "example.com/busy"])
+        pods = [{"name": "a/x", "owner": "", "done": False, "ready": True, "labels": {"app.kubernetes.io/managed-by": "launcher"}},
+                {"name": "a/y", "owner": "", "done": True, "ready": False, "labels": {"app.kubernetes.io/managed-by": "launcher"}},
+                {"name": "a/z", "owner": "", "done": False, "ready": True, "labels": {"example.com/busy": "1"}},
+                {"name": "b/j", "owner": "Job", "done": False, "ready": False, "labels": {}},
+                {"name": "b/k", "owner": "Job", "done": True, "ready": False, "labels": {}},
+                {"name": "c/w", "owner": "ReplicaSet", "done": False, "ready": True, "labels": {"app.kubernetes.io/managed-by": "Helm"}}]
+        self.assertEqual(machines.busy_with(cfg, pods), ["a/x runs (app.kubernetes.io/managed-by=launcher)",
+                                                         "a/z runs (example.com/busy)", "b/j (a Job) runs"])
+        self.assertIsNone(machines.busy_with(cfg, None))
+        self.assertIn("busy_pods", machines.settings_problem(settings(busy_pods=["Not A Label=x"])))
 
 
 class ScriptTest(unittest.TestCase):

@@ -13,8 +13,10 @@
   hb machines run         the nightly job (hb-machines.timer: 05:00, then every 30 minutes until
                           upgrade.window_end): each machine's upgrade, once a night, when
                           machines.upgrade is true
+  hb machines reboot MACHINE [--yes]
+                          reboot one machine now, after you confirm (below)
   hb machines check       one-line verdict (exit 0 ok, 1 attention, 2 broken), from the Nodes and
-                          the last status and upgrades; runs no pod
+                          the last status, upgrades and reboots; runs no pod
 
 Items, on each Ready machine:
   accounts  the accounts machines.remove_accounts names go, the way they went from this host:
@@ -52,6 +54,19 @@ upgrade that started and never finished (a crash, a reboot halfway) is found by 
 dnf check runs, and the machine gets no new upgrade until it is clean. A machine gets no reboot
 and no snap refresh here: microk8s stays held, and kernels wait for a reboot by hand.
 
+A reboot: hb cordons the Node, with a note in its annotation hardening-base/cordoned (why and
+when), unless it is cordoned already. A cordon that was there before is never lifted by hb. Then
+hb waits for work that started just before the cordon to end (BUSY_WAIT at most): a running pod
+that machines.busy_pods selects (whatever launches the machines marks its own pods), or a Job not
+done; whoever starts work on a machine marks it first and then looks for a cordon, so one of the
+two always sees the other. The drain deletes every pod there but the DaemonSets' and hb's own
+(deleted, not evicted, so no PodDisruptionBudget holds it; DRAIN_SECONDS at most); pods pinned to
+the machine wait, Pending, for it to come back. The machine reboots through hb's pod (systemd-run
+--on-active, so the command returns first); hb waits for a new boot ID and Ready (REBOOT_WAIT
+at most: otherwise it stays cordoned and the owner gets a text), lifts its own cordon, and waits
+for the pods to be Ready again (SETTLE_WAIT), then looks at the machine. A reboot that couldn't
+start, or a drain that didn't finish, lifts hb's own cordon again and changes nothing else.
+
 The advisories counted are the ones hb upgrade's settings would take on this host: its release,
 resolved as hb upgrade resolves it (upgrade.release "latest": the newest, asked of the repositories
 each time, so host and machines stay on one; a pinned one: that one), upgrade.repos and
@@ -64,7 +79,7 @@ for its first hour, after that it never joined. The last status is kept in
 and warns about a machine that isn't Ready, never joined, the last status couldn't look at, or
 that still has an account to remove or a snap not held.
 
-Config ([machines] in hb.toml): label, image, remove_accounts, upgrade. The upgrade's own settings
+Config ([machines] in hb.toml): label, image, remove_accounts, upgrade, busy_pods. The upgrade's own settings
 are [upgrade]'s (release, security_only, repos, window_end).
 """
 import contextlib
@@ -113,6 +128,9 @@ def settings_problem(cfg):
         return f"machines.remove_accounts {accounts!r} must be a list of account names"
     if "root" in accounts:
         return "machines.remove_accounts can't name root"
+    busy = m["busy_pods"]
+    if not isinstance(busy, list) or not all(isinstance(b, str) and LABEL.fullmatch(b.partition("=")[0]) for b in busy):
+        return f"machines.busy_pods {busy!r} must be a list of label selectors (key=value, or key)"
     if not isinstance(m["upgrade"], bool):
         return f"machines.upgrade {m['upgrade']!r} must be true or false"
     return None
@@ -173,6 +191,7 @@ def node_facts(item):
     return {"name": md.get("name", ""), "ready": ready, "created": created,
             "joined": bool(info.get("machineID")),       # a kubelet has reported (a Node made ahead of a launch hasn't)
             "cordoned": bool((item.get("spec") or {}).get("unschedulable")),
+            "cordon_note": (md.get("annotations") or {}).get(CORDON_KEY, ""),
             "address": address, "arch": info.get("architecture", ""), "kernel": info.get("kernelVersion", ""),
             "machine_id": info.get("machineID", ""), "boot_id": info.get("bootID", "")}
 
@@ -302,6 +321,34 @@ def parse_updateinfo(out):
     return found
 
 
+def reboot_reason(pod, node):
+    """(the kernel set to boot or "", why a reboot is due: "" none, None can't tell; what can't be
+    told). dnf needs-restarting first (its exit 1 counts only with its own words: dnf without the
+    plugin exits 1 too), then another kernel set to boot than the one that runs."""
+    unknown = []
+    rc, out, err = on_machine(pod, "grubby", "--default-kernel")
+    boot = (util.boot_kernel_version(out) if rc == 0 else None) or ""
+    if not boot:
+        unknown.append(f"grubby --default-kernel: {why_not(rc, err) if rc else 'no kernel in its answer'}")
+    rc, out, err = on_machine(pod, "dnf", "needs-restarting", "-r", timeout=DNF_SECONDS)
+    reason = ""
+    if rc == 1 and ("Reboot is required" in out or "Core libraries or services have been updated" in out):
+        items = [l.strip()[1:].strip() for l in out.splitlines() if l.strip().startswith("*")]
+        reason = ("dnf needs-restarting: " + ", ".join(items[:6]) + (", ..." if len(items) > 6 else "")
+                  + " updated since boot") if items else "dnf needs-restarting: a reboot is required"
+    elif boot and node["kernel"] and boot != node["kernel"]:
+        reason = f"kernel {boot} is set to boot, {node['kernel']} runs"
+    if rc and not reason.startswith("dnf"):
+        unknown.append(f"dnf needs-restarting -r: {why_not(rc, err)}")
+        reason = reason or None
+    return boot, reason, unknown
+
+
+def package_name(nevra):
+    """kernel from kernel-1:6.1.190-237.446.amzn2023.x86_64."""
+    return nevra.rsplit(".", 1)[0].rsplit("-", 2)[0]
+
+
 def look_at(cfg, node, target, pod):
     """What node's machine runs, through pod (made and ready): a record for the state file.
     target: (the release to count advisories for, "" for the machine's own; or None, why not)."""
@@ -313,21 +360,8 @@ def look_at(cfg, node, target, pod):
     rec["release"] = out.strip() if rc == 0 and RELEASE.fullmatch(out.strip()) else ""
     if not rec["release"]:
         unknown.append(f"release: {why_not(rc, err) if rc else 'not an Amazon Linux 2023 release'}")
-    rc, out, err = on_machine(pod, "grubby", "--default-kernel")
-    rec["boot_kernel"] = (util.boot_kernel_version(out) if rc == 0 else None) or ""
-    if not rec["boot_kernel"]:
-        unknown.append(f"grubby --default-kernel: {why_not(rc, err) if rc else 'no kernel in its answer'}")
-    rc, out, err = on_machine(pod, "dnf", "needs-restarting", "-r", timeout=DNF_SECONDS)
-    rec["reboot"] = ""
-    # exit 1 is its answer only with its words: dnf without the plugin exits 1 too ("No such command")
-    if rc == 1 and ("Reboot is required" in out or "Core libraries or services have been updated" in out):
-        lines = [l.strip() for l in out.splitlines() if l.strip()]
-        rec["reboot"] = "dnf needs-restarting: " + next(l for l in lines if "Reboot" in l or "updated" in l)
-    elif rec["boot_kernel"] and node["kernel"] and rec["boot_kernel"] != node["kernel"]:
-        rec["reboot"] = f"kernel {rec['boot_kernel']} is set to boot, {node['kernel']} runs"
-    if rc and not rec["reboot"].startswith("dnf"):
-        unknown.append(f"dnf needs-restarting -r: {why_not(rc, err)}")
-        rec["reboot"] = rec["reboot"] or None             # None: can't tell
+    rec["boot_kernel"], rec["reboot"], more = reboot_reason(pod, node)
+    unknown += more
     rec["advisories_for"] = release
     rec["advisories"] = None
     if release is None:
@@ -341,6 +375,7 @@ def look_at(cfg, node, target, pod):
             rec["advisories"] = len(found)
             rec["security"] = sum(1 for kind, _ in found.values() if "Sec." in kind or kind == "security")
             rec["packages"] = len(set().union(*(p for _, p in found.values())))
+            rec["waiting_names"] = sorted({package_name(n) for _, pk in found.values() for n in pk})
     read_snaps_and_accounts(cfg, pod, rec)
     return rec
 
@@ -851,7 +886,233 @@ def do_upgrade(cfg, names=(), nightly=False, yes=False):
     return worst
 
 
-def describe(cfg, name, rec, release, up=None):
+# --- reboots -----------------------------------------------------------------------------------
+
+CORDON_KEY = "hardening-base/cordoned"      # on a Node hb cordoned: why and when (a launcher may show it)
+DRAIN_SECONDS = 300                         # for the pods to go
+REBOOT_WAIT = 900                           # for the machine to come back: a new boot ID, Ready
+SETTLE_WAIT = 600                           # then for its pods to be Ready again
+BUSY_WAIT = 600                             # after the cordon, for work started before it to end
+NOT_DRAINED = "app.kubernetes.io/managed-by!=hb"   # hb's own pod stays: it reboots the machine
+
+
+def get_node(name):
+    """A Node's facts, read again, or None."""
+    rc, out, _ = kube("get", "node", name, "-o", "json", timeout=60, read=True)
+    try:
+        return node_facts(json.loads(out)) if rc == 0 else None
+    except ValueError:
+        return None
+
+
+def pods_on(name):
+    """The pods on a Node, but hb's own: [{"name": ns/name, "ready", "done", "labels", "owner"}],
+    or None when they can't be listed."""
+    rc, out, _ = kube("get", "pods", "-A", "--field-selector", f"spec.nodeName={name}", "-o", "json",
+                      timeout=60, read=True)
+    try:
+        items = json.loads(out).get("items") or [] if rc == 0 else None
+    except ValueError:
+        items = None
+    if items is None:
+        return None
+    pods = []
+    for p in items:
+        md, st = p.get("metadata") or {}, p.get("status") or {}
+        if md.get("namespace") == NS:
+            continue
+        owner = next((o.get("kind", "") for o in md.get("ownerReferences") or []), "")
+        pods.append({"name": f"{md.get('namespace')}/{md.get('name')}", "owner": owner,
+                     "labels": md.get("labels") or {}, "done": st.get("phase") in ("Succeeded", "Failed"),
+                     "ready": any(c.get("type") == "Ready" and c.get("status") == "True"
+                                  for c in st.get("conditions") or [])})
+    return pods
+
+
+def selects(selector, labels):
+    """Whether a selector of machines.busy_pods (key=value, or key) picks a pod with labels."""
+    key, eq, value = selector.partition("=")
+    return key in labels and (not eq or labels[key] == value)
+
+
+def busy_with(cfg, pods):
+    """Why a machine is busy, from its pods: running ones machines.busy_pods selects (someone works
+    there), and Jobs not done. [] when none, None when the pods can't be listed."""
+    if pods is None:
+        return None
+    why = [f"{p['name']} runs ({sel})" for p in pods if not p["done"]
+           for sel in cfg["machines"]["busy_pods"] if selects(sel, p["labels"])]
+    why += [f"{p['name']} (a Job) runs" for p in pods if p["owner"] == "Job" and not p["done"]]
+    return why
+
+
+def cordon(name, note):
+    rc, _, err = kube("cordon", name)
+    if rc:
+        return f"kubectl cordon: {why_not(rc, err)}"
+    rc, _, err = kube("annotate", "node", name, "--overwrite", f"{CORDON_KEY}={note}")
+    return f"kubectl annotate: {why_not(rc, err)}" if rc else None
+
+
+def uncordon(name):
+    """hb's cordon lifted, its note gone."""
+    rc, _, err = kube("uncordon", name)
+    kube("annotate", "node", name, f"{CORDON_KEY}-")
+    return f"kubectl uncordon: {why_not(rc, err)}" if rc else None
+
+
+def drain(name):
+    """Every pod on the Node but hb's own and the DaemonSets' deleted, not evicted, so no
+    PodDisruptionBudget holds it: (exit code, why it failed)."""
+    rc, _, err = kube("drain", name, "--ignore-daemonsets", "--delete-emptydir-data", "--force", "--disable-eviction",
+                      f"--pod-selector={NOT_DRAINED}", f"--timeout={DRAIN_SECONDS}s", timeout=DRAIN_SECONDS + 60)
+    return rc, why_not(rc, err)
+
+
+def wait_back(name, old_boot):
+    """The Node's facts once it booted again (another boot ID) and is Ready, or None after REBOOT_WAIT."""
+    deadline = time.time() + REBOOT_WAIT
+    while time.time() < deadline:
+        time.sleep(POLL)
+        node = get_node(name)
+        if node and node["boot_id"] and node["boot_id"] != old_boot and node["ready"]:
+            return node
+    return None
+
+
+def wait_settled(name):
+    """The pods on the Node that aren't Ready after SETTLE_WAIT ([] when all are), or None."""
+    deadline = time.time() + SETTLE_WAIT
+    while True:
+        pods = pods_on(name)
+        waiting = None if pods is None else [p["name"] for p in pods if not p["done"] and not p["ready"]]
+        if waiting == [] or time.time() > deadline:
+            return waiting
+        time.sleep(POLL)
+
+
+def do_reboot(cfg, name, yes=False):
+    """name's machine rebooted, its pods deleted first and back after: cordon (unless one is there),
+    wait for work started before the cordon to end, drain, reboot through the pod, wait for a new
+    boot ID and Ready, lift hb's own cordon (never one that was there before), wait for the pods."""
+    machines, _, err = list_machines(cfg)
+    if err:
+        print(f"error: can't list the machines: {err}", file=sys.stderr)
+        return 2
+    node = next((m for m in machines if m["name"] == name), None)
+    if node is None:
+        print(f"error: not a machine here: {name}", file=sys.stderr)
+        return 2
+    if not (node["joined"] and node["ready"]):
+        print(f"{name}: {'never joined' if not node['joined'] else 'not Ready'}: hb can't reach it through the "
+              "cluster; reboot it from where it was launched")
+        return 2
+    st = load_state()
+    reboots = st.setdefault("reboots", {})
+
+    def save():
+        util.write_json(state_path(), st)
+
+    why = setup_namespace()
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return 2
+    try:
+        with machine_pod(cfg, node, "reboot") as (pod, why):
+            if why:
+                print(f"{name}: couldn't look: {why}")
+                return 2
+            _, reason, unknown = reboot_reason(pod, node)
+            pods = pods_on(name)
+            busy = busy_with(cfg, pods)
+            if pods is None:
+                print(f"{name}: can't list its pods: not rebooted")
+                return 2
+            ours = not node["cordoned"] or bool(node["cordon_note"])
+            print(f"{name}: " + (reason or ("no reboot needed" if reason == ""
+                                            else "can't tell whether a reboot is needed: " + "; ".join(unknown))))
+            print(f"  {len([p for p in pods if not p['done']])} pods there; all but the DaemonSets' are deleted first, "
+                  "and come back after"
+                  + ("" if ours else "; it is cordoned already, not by hb: it stays cordoned afterwards, and they "
+                                     "wait for you to uncordon it"))
+            if busy:
+                print(f"  busy now: {'; '.join(busy)}")
+            if not yes and not util.ask(f"reboot {name} now?"):
+                return 1
+            now = int(time.time())
+            note = (f"hb: reboot ({reason or 'by hand'}), "
+                    f"{datetime.datetime.fromtimestamp(now, datetime.timezone.utc):%d %b %H:%M} UTC")
+            if not node["cordoned"]:
+                why = cordon(name, note)
+                if why:
+                    uncordon(name)
+                    print(f"{name}: {why}: not rebooted")
+                    return 2
+            # work started just before the cordon: whoever starts work on a machine checks for a
+            # cordon after marking it (its pod), so one of the two always sees the other
+            deadline = time.time() + BUSY_WAIT
+            while True:
+                busy = busy_with(cfg, pods_on(name))
+                if busy == []:
+                    break
+                if busy is None or time.time() > deadline:
+                    if ours:
+                        uncordon(name)
+                    print(f"{name}: still busy after {BUSY_WAIT // 60} minutes: "
+                          f"{'; '.join(busy) if busy else 'its pods can not be listed'}; not rebooted")
+                    return 1
+                time.sleep(POLL)
+            rc, why = drain(name)
+            if rc:
+                if ours:
+                    uncordon(name)
+                print(f"{name}: the pods didn't all go in {DRAIN_SECONDS // 60} minutes ({why}): "
+                      f"{'uncordoned' if ours else 'left cordoned'}, not rebooted")
+                return 2
+            rc, _, err = on_machine(pod, "systemd-run", "--on-active=5", "--unit=hb-machines-reboot", "--collect",
+                                    "--quiet", "--", "systemctl", "reboot", read=False)
+            if rc:
+                if ours:
+                    uncordon(name)
+                print(f"{name}: the reboot didn't start ({why_not(rc, err)}): "
+                      f"{'uncordoned' if ours else 'left cordoned'}; its pods come back when it opens")
+                return 2
+            reboots[name] = {"state": "rebooting", "at": now, "why": reason or "by hand",
+                             "from_kernel": node["kernel"], "from_boot": node["boot_id"], "ours": ours}
+            save()
+            print(f"{name}: rebooting", flush=True)
+        back = wait_back(name, node["boot_id"])
+        r = reboots[name]
+        if not back:
+            r.update(state="not back", checked=int(time.time()))
+            text = f"{name} didn't come back in {REBOOT_WAIT // 60} minutes from its reboot: left cordoned"
+            print(text)
+            util.notify("fail", "machines.reboot", text)
+            return 2
+        r.update(state="back", back_at=int(time.time()), to_kernel=back["kernel"])
+        if ours and (why := uncordon(name)):
+            print(f"{name}: {why}")
+        print(f"{name}: back after {(r['back_at'] - r['at']) // 60} min, kernel {back['kernel']}"
+              + ("" if ours else "; still cordoned (not by hb): its pods wait for you to uncordon it"), flush=True)
+        if ours:
+            waiting = wait_settled(name)
+            r["not_ready"] = waiting
+            print(f"{name}: " + ("its pods are Ready" if waiting == [] else
+                                 f"not Ready after {SETTLE_WAIT // 60} minutes: {', '.join((waiting or ['?'])[:8])}"))
+        with machine_pod(cfg, back, "look") as (pod, why):
+            if not why:
+                rec = look_at(cfg, back, dnfrelease.resolve(cfg, run=machine_runner(pod)), pod)
+                st.setdefault("machines", {})[name] = {**rec, **{k: back[k] for k in ("address", "arch", "ready", "cordoned")}}
+                print(f"{name}: reboot " + (rec["reboot"] and f"still needed: {rec['reboot']}" or "not needed now"))
+        return 0
+    finally:
+        why = teardown_namespace()
+        if why:
+            print(f"error: {why}", file=sys.stderr)
+        save()
+
+
+def describe(cfg, name, rec, release, up=None, rb=None):
     """status lines for one machine's record."""
     lines = []
     where = ", ".join(x for x in (rec.get("address"), rec.get("arch")) if x)
@@ -873,9 +1134,11 @@ def describe(cfg, name, rec, release, up=None):
         n, sec, pk = rec["advisories"], rec.get("security", 0), rec.get("packages", 0)
         what = (f"{n} security advisor{'y' if n == 1 else 'ies'}" if cfg["upgrade"]["security_only"]
                 else f"{n} advisor{'y' if n == 1 else 'ies'} ({sec} security)")
+        names = rec.get("waiting_names") or []
         lines.append(f"  waiting   {what}, {pk} package{'' if pk == 1 else 's'}"
                      + (f", for release {release}" if release else ", for its own release")
-                     + (f", from {', '.join(cfg['upgrade']['repos'])}" if cfg["upgrade"]["repos"] else ""))
+                     + (f", from {', '.join(cfg['upgrade']['repos'])}" if cfg["upgrade"]["repos"] else "")
+                     + (f": {', '.join(names[:8])}{', ...' if len(names) > 8 else ''}" if names else ""))
     if rec.get("snaps"):
         lines.append("  snaps     " + ", ".join(f"{s} {v}" for s, v in rec["snaps"].items()))
     if cfg["machines"]["remove_accounts"]:
@@ -884,6 +1147,9 @@ def describe(cfg, name, rec, release, up=None):
                                        else f"none of {', '.join(cfg['machines']['remove_accounts'])}"))
     if up:
         lines.append(f"  upgrade   {upgrade_summary(up)}")
+    if rb:
+        lines.append(f"  rebooted  {when(rb['at'])}: {rb.get('state')}"
+                     + (f", {rb.get('from_kernel')} -> {rb.get('to_kernel')}" if rb.get("to_kernel") else ""))
     lines += [f"  can't tell {u}" for u in rec.get("unknown", [])]
     return lines
 
@@ -920,8 +1186,10 @@ def do_status(cfg):
             records[node["name"]] = rec
             if rec.get("error"):
                 worst = 1
-            up = (load_state().get("upgrades") or {}).get(node["name"])
-            print("\n".join(describe(cfg, node["name"], rec, release, up)), flush=True)
+            old = load_state()
+            up = (old.get("upgrades") or {}).get(node["name"])
+            rb = (old.get("reboots") or {}).get(node["name"])
+            print("\n".join(describe(cfg, node["name"], rec, release, up, rb)), flush=True)
     finally:
         why = teardown_namespace()
         if why:
@@ -979,6 +1247,13 @@ def verdict(cfg):
             problems.append(f"{n}: an upgrade running since {when(up['started'])}")
         if cfg["machines"]["upgrade"] and m["joined"] and now - max(up.get("ok_at", 0), m["created"]) > STALE_DAYS * 86400:
             problems.append(f"{n}: no upgrade in {STALE_DAYS} days (is hb-machines.timer running?)")
+    rbs = st.get("reboots") or {}
+    for m in machines:
+        n, rb = m["name"], rbs.get(m["name"]) or {}
+        if rb.get("state") == "not back" and not m["ready"]:
+            failed.append(f"{n} didn't come back from its reboot at {when(rb['at'])}")
+        elif m["cordoned"] and m["cordon_note"] and not (rb.get("state") == "rebooting" and now - rb["at"] < 3600):
+            problems.append(f"{n} is cordoned by hb ({m['cordon_note']}): sudo hb machines reboot {n} again, or uncordon it")
     reboots = [n for n in names if (looked.get(n) or {}).get("reboot")]
     if reboots:
         text += f"; reboot waiting: {', '.join(reboots)}"
@@ -1002,7 +1277,8 @@ def main(argv):
         rc, line = verdict(cfg)
         print(line)
         return rc
-    if verb not in ("status", "plan", "apply", "upgrade", "run"):
+    if verb not in ("status", "plan", "apply", "upgrade", "run", "reboot") or (
+            verb == "reboot" and len([a for a in argv[2:] if a != "--yes"]) != 1):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     problem = settings_problem(cfg)
@@ -1024,6 +1300,8 @@ def main(argv):
             return do_upgrade(cfg, [a for a in argv[2:] if a != "--yes"], yes="--yes" in argv[2:])
         if verb == "run":
             return do_upgrade(cfg, nightly=True)
+        if verb == "reboot":
+            return do_reboot(cfg, next(a for a in argv[2:] if a != "--yes"), yes="--yes" in argv[2:])
         return do_status(cfg)
 
 
