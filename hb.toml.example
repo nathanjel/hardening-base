@@ -306,3 +306,7 @@ remove_accounts = []          # accounts that should be gone from the machines, 
                               # default user: status shows the ones still there, apply removes them
                               # (userdel -r, their sudoers.d file, cloud-init's default user off, the
                               # uid reserved). Containers may share the uid; any other process stops it
+upgrade = false               # true: each machine's nightly upgrade (hb-machines.timer, 05:00 and every
+                              # 30 minutes until upgrade.window_end), with [upgrade]'s release, repos and
+                              # security_only, as a systemd unit on the machine; no reboot, no snap refresh.
+                              # hb machines upgrade runs it by hand

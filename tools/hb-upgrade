@@ -183,10 +183,7 @@ resolve_release = dnfrelease.resolve
 
 def nightly_command(cfg, release=None):
     """The dnf upgrade the night runs; release None: as configured ("latest" is resolved at run time)."""
-    rel = cfg["upgrade"]["release"] if release is None else release
-    cmd = ["dnf", "upgrade", "--refresh", "-y", *repo_args(cfg)]
-    cmd += [f"--releasever={rel}"] if rel else []
-    return cmd + (["--security"] if cfg["upgrade"]["security_only"] else [])
+    return dnfrelease.upgrade_command(cfg, cfg["upgrade"]["release"] if release is None else release)
 
 
 def unit_active(unit):

@@ -1,0 +1,11 @@
+# Managed by hb install from units/; changes made here are overwritten.
+[Unit]
+Description=hb: the worker machines' nightly upgrade at 05:00, after this host's; retried every 30 minutes
+
+[Timer]
+OnCalendar=*-*-* 05,06:00,30:00
+# A missed night isn't caught up at boot: the window is the point.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

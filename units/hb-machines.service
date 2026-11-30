@@ -1,0 +1,14 @@
+# Managed by hb install from units/; changes made here are overwritten.
+[Unit]
+Description=hb: the worker machines' nightly upgrade (dnf on each, as a unit of its own there)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/opt/hb/hb machines run
+Nice=10
+# The upgrade runs on each machine as a systemd unit of its own, which nothing here can stop
+# halfway; this only waits for it (3 hours at most per machine, then a later run collects it).
+TimeoutStartSec=infinity

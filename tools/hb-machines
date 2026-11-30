@@ -7,8 +7,14 @@
   hb machines plan        what apply would change on each machine (changes nothing)
   hb machines apply [--yes]
                           make the changes, asking before each item on each machine
+  hb machines upgrade [MACHINE...] [--yes]
+                          the upgrade (below) now, on each Ready machine or the ones named, asking
+                          before each; it waits for each to finish
+  hb machines run         the nightly job (hb-machines.timer: 05:00, then every 30 minutes until
+                          upgrade.window_end): each machine's upgrade, once a night, when
+                          machines.upgrade is true
   hb machines check       one-line verdict (exit 0 ok, 1 attention, 2 broken), from the Nodes and
-                          the last status; runs no pod
+                          the last status and upgrades; runs no pod
 
 Items, on each Ready machine:
   accounts  the accounts machines.remove_accounts names go, the way they went from this host:
@@ -35,6 +41,17 @@ Node reports, so hb knows it reached the machine's own files. The pod ends by it
 POD_DEADLINE seconds, should hb stop before deleting it. What apply changes takes seconds, so
 it runs through the pod too; this host's own Node is never touched.
 
+The upgrade is hb upgrade's: dnf upgrade --refresh -y with upgrade.repos, upgrade.security_only
+and upgrade.release, which the machine resolves itself ("latest": the newest release, against its
+own installed one; never another major version). It runs on the machine as a systemd unit of its
+own (hb-machines-upgrade, a transient one), so neither the pod nor hb ending can stop an RPM
+transaction halfway; the unit keeps its exit code and log in /var/lib/hb/upgrade on the machine.
+hb waits for it (UPGRADE_WAIT at most; a later run collects one that took longer), lists what
+changed, and looks at the machine again, so status and the check show a reboot it now needs. An
+upgrade that started and never finished (a crash, a reboot halfway) is found by the next run:
+dnf check runs, and the machine gets no new upgrade until it is clean. A machine gets no reboot
+and no snap refresh here: microk8s stays held, and kernels wait for a reboot by hand.
+
 The advisories counted are the ones hb upgrade's settings would take on this host: its release,
 resolved as hb upgrade resolves it (upgrade.release "latest": the newest, asked of the repositories
 each time, so host and machines stay on one; a pinned one: that one), upgrade.repos and
@@ -47,7 +64,8 @@ for its first hour, after that it never joined. The last status is kept in
 and warns about a machine that isn't Ready, never joined, the last status couldn't look at, or
 that still has an account to remove or a snap not held.
 
-Config ([machines] in hb.toml): label, image, remove_accounts.
+Config ([machines] in hb.toml): label, image, remove_accounts, upgrade. The upgrade's own settings
+are [upgrade]'s (release, security_only, repos, window_end).
 """
 import contextlib
 import datetime
@@ -67,6 +85,12 @@ CONTAINER = "nsenter"
 POD_SECONDS = 180                   # for a pod to be ready (its image is pulled on a machine's first run)
 POD_DEADLINE = 1800                 # a pod ends by itself after this, should hb stop before deleting it
 DNF_SECONDS = 300
+UPGRADE_UNIT = "hb-machines-upgrade"
+UPGRADE_DIR = "/var/lib/hb/upgrade"     # on the machine: started, rc, log
+UPGRADE_WAIT = 3 * 3600             # how long one run waits for a machine's upgrade
+POLL = 15
+RUN_WARN = 3 * 3600                 # an upgrade running this long shows in the check
+STALE_DAYS = 2                      # with machines.upgrade, a machine not upgraded for this long
 ENTER = ["nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--", "env", "LC_ALL=C"]
 # a Kubernetes label key: an optional DNS subdomain prefix and /, then a name of at most 63
 LABEL = re.compile(r"(?:[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*/)?"
@@ -89,6 +113,8 @@ def settings_problem(cfg):
         return f"machines.remove_accounts {accounts!r} must be a list of account names"
     if "root" in accounts:
         return "machines.remove_accounts can't name root"
+    if not isinstance(m["upgrade"], bool):
+        return f"machines.upgrade {m['upgrade']!r} must be true or false"
     return None
 
 
@@ -178,7 +204,7 @@ def namespace_doc():
          "spec": {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]}}]}
 
 
-def pod_doc(name, node, image):
+def pod_doc(name, node, image, deadline=POD_DEADLINE):
     """A pod on node that only waits, privileged and in the machine's process namespace, for
     commands run through it (kubectl exec, then nsenter). It ends by itself after POD_DEADLINE.
     No memory limit: what runs on the machine through it (dnf) counts against the pod."""
@@ -188,11 +214,11 @@ def pod_doc(name, node, image):
         "spec": {
             "nodeName": node, "hostPID": True, "restartPolicy": "Never",
             "automountServiceAccountToken": False, "enableServiceLinks": False,
-            "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": POD_DEADLINE,
+            "terminationGracePeriodSeconds": 1, "activeDeadlineSeconds": deadline,
             "tolerations": [{"operator": "Exists"}],
             "containers": [{
                 "name": CONTAINER, "image": image, "imagePullPolicy": "IfNotPresent",
-                "command": ["sleep", str(POD_DEADLINE)],
+                "command": ["sleep", str(deadline)],
                 "securityContext": {"privileged": True},
                 "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}}}]}}
 
@@ -229,12 +255,13 @@ def on_machine(pod, *cmd, timeout=60, read=True):
 
 
 @contextlib.contextmanager
-def machine_pod(cfg, node, verb):
+def machine_pod(cfg, node, verb, deadline=POD_DEADLINE):
     """A pod on node's machine for the length of a with-block, deleted afterwards: (its name, None),
     or (None, why there is none). The way in is proven first: the machine's /etc/machine-id must
     be the one its Node reports."""
     pod = f"{verb}-{node['name']}"
-    rc, _, err = kube("apply", "-f", "-", input=json.dumps(pod_doc(pod, node["name"], cfg["machines"]["image"])))
+    doc = pod_doc(pod, node["name"], cfg["machines"]["image"], deadline)
+    rc, _, err = kube("apply", "-f", "-", input=json.dumps(doc))
     if rc:
         yield None, f"the pod couldn't be made: {why_not(rc, err)}"
         return
@@ -575,7 +602,256 @@ def do_plan(cfg, apply=False, yes=False):
     return worst
 
 
-def describe(cfg, name, rec, release):
+# --- the upgrade ------------------------------------------------------------------------------
+
+# Run on the machine by its unit: started (the run's id), then the command, its output in log and
+# its exit code in rc (written last, in one step: an rc file means the command ended).
+UPGRADE = """# hb: upgrade
+d=%s
+mkdir -p "$d" && chmod 700 "$d" || exit 1
+rm -f "$d/rc" "$d/log"
+echo "$1" > "$d/started"
+shift
+"$@" > "$d/log" 2>&1
+echo $? > "$d/rc.new" && mv "$d/rc.new" "$d/rc"
+""" % UPGRADE_DIR
+UPGRADE_STATE = """# hb: upgrade-state
+d=%s
+printf 'started %%s\\n' "$(cat "$d/started" 2>/dev/null)"
+printf 'rc %%s\\n' "$(cat "$d/rc" 2>/dev/null)"
+tail -n 5 "$d/log" 2>/dev/null | sed 's/^/log /'
+""" % UPGRADE_DIR
+RUN_ID = re.compile(r"[0-9]{8}-[0-9]{6}")
+
+
+def machine_runner(pod):
+    """util.run's shape, on the machine (for dnfrelease.resolve)."""
+    return lambda *cmd, timeout=60, **_kw: on_machine(pod, *cmd, timeout=timeout)
+
+
+def unit_running(pod):
+    """Whether the upgrade unit runs on the machine: True, False, or None (can't tell)."""
+    rc, out, _ = on_machine(pod, "systemctl", "is-active", UPGRADE_UNIT)
+    state = out.strip()
+    if state in ("active", "activating", "deactivating", "reloading"):
+        return True
+    return False if state in ("inactive", "failed", "unknown") else None
+
+
+def upgrade_files(pod):
+    """{"started": the id of the last upgrade the machine ran, "rc": its exit code (None: not
+    ended, or never), "log": its last lines} from UPGRADE_DIR on the machine."""
+    rc, out, _ = on_machine(pod, "sh", "-c", UPGRADE_STATE)
+    found = {"started": "", "rc": None, "log": []}
+    for line in out.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "started" and RUN_ID.fullmatch(value.strip()):
+            found["started"] = value.strip()
+        elif key == "rc" and value.strip().lstrip("-").isdigit():
+            found["rc"] = int(value.strip())
+        elif key == "log":
+            found["log"].append(value)
+    return found
+
+
+def packages(pod):
+    """{name.arch: version-release} on the machine, or None."""
+    rc, out, _ = on_machine(pod, "rpm", "-qa", "--qf", "%{NAME}.%{ARCH} %{VERSION}-%{RELEASE}\n", timeout=120)
+    if rc:
+        return None
+    return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+
+
+def changes(before, after):
+    """The packages that changed, came or went: sorted names, or None when either list is unknown."""
+    if before is None or after is None:
+        return None
+    return sorted(n for n in set(before) | set(after) if before.get(n) != after.get(n))
+
+
+def finish(up, files, before, after):
+    """up (an upgrade's record) once its unit has ended: done, failed, or unfinished."""
+    up["finished"] = int(time.time())
+    if files["rc"] is None:
+        up.update(state="unfinished", why="its unit ended without an exit code (stopped halfway?)")
+    elif files["rc"]:
+        up.update(state="failed", rc=files["rc"],
+                  why=(files["log"] or [f"exit {files['rc']}"])[-1][:200])
+    else:
+        up.update(state="done", rc=0, ok_at=up["finished"])
+    changed = changes(before, after)
+    if changed is not None:
+        up["changed"] = len(changed)
+        up["changed_names"] = changed[:40]
+
+
+def upgrade_one(cfg, node, pod, up, save):
+    """The upgrade on node's machine through pod, waited for. up is its record (an earlier one,
+    or {}), brought up to date here; save() keeps it, once the unit has started."""
+    running = unit_running(pod)
+    files = upgrade_files(pod)
+    if running is None:
+        up["note"] = "can't tell whether an upgrade runs there"
+        return
+    if running:
+        if up.get("state") == "running" and up.get("id") == files["started"]:
+            up["note"] = "still running, from an earlier run"
+        else:
+            up.update(id=files["started"], state="running", started=int(time.time()),
+                      note="an upgrade hb didn't start is running there")
+        return
+    if up.get("state") == "running" and files["started"] == up.get("id"):
+        finish(up, files, up.pop("before", None), packages(pod))       # ended while nobody watched
+        up["note"] = "finished while hb wasn't waiting"
+        return
+    note = ""
+    if files["started"] and files["rc"] is None:
+        rc, out, err = on_machine(pod, "dnf", "check", timeout=DNF_SECONDS)
+        if rc or out.strip():
+            up.update(state="unfinished", id=files["started"], finished=int(time.time()),
+                      why=f"the upgrade {files['started']} stopped halfway; dnf check: "
+                          + ((out.strip() or err).splitlines() or [f"exit {rc}"])[0][:160])
+            return
+        note = f"the upgrade {files['started']} had stopped halfway; dnf check was clean"
+    release, why = dnfrelease.resolve(cfg, run=machine_runner(pod))
+    now = int(time.time())
+    run_id = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    up.clear()
+    up.update(id=run_id, night=time.strftime("%Y-%m-%d", time.localtime(now)), started=now, release=release)
+    if note:
+        up["note"] = note
+    if release is None:
+        up.update(state="failed", finished=now, why=why)
+        return
+    before = packages(pod)
+    cmd = dnfrelease.upgrade_command(cfg, release)
+    rc, _, err = on_machine(pod, "systemd-run", f"--unit={UPGRADE_UNIT}", "--collect", "--quiet",
+                            "--description=hb machines: the nightly upgrade", "-p", "Nice=10",
+                            "--", "sh", "-c", UPGRADE, "sh", run_id, *cmd, read=False)
+    if rc:
+        up.update(state="failed", finished=int(time.time()), why=f"systemd-run: {why_not(rc, err)}")
+        return
+    up.update(state="running", command=" ".join(cmd))
+    up["before"] = before                    # for a later run, should this one stop waiting
+    save()
+    deadline = time.time() + UPGRADE_WAIT
+    while True:
+        time.sleep(POLL)
+        running = unit_running(pod)
+        if running is False:
+            break
+        if running is None:
+            up["note"] = "lost sight of it: a later run collects it"
+            return
+        if time.time() > deadline:
+            up["note"] = f"still running after {UPGRADE_WAIT // 3600} h: a later run collects it"
+            return
+    finish(up, upgrade_files(pod), up.pop("before", None), packages(pod))
+
+
+def upgrade_summary(up):
+    """One line about an upgrade's record."""
+    at = up.get("finished") or up.get("started") or 0
+    state = up.get("state", "?")
+    text = f"{when(at)} " if at else ""
+    if state == "done":
+        n = up.get("changed")
+        text += "done" + (f": {n} package{'' if n == 1 else 's'} changed" if n is not None else "")
+    elif state == "running":
+        text = f"running since {when(up.get('started', 0))}"
+    else:
+        text += f"{state}: {up.get('why', '')}"
+    if up.get("release"):
+        text += f" (release {up['release']})"
+    return text + (f"; {up['note']}" if up.get("note") else "")
+
+
+def in_window(cfg, now=None):
+    now = now or datetime.datetime.now()
+    h, m = (int(x) for x in cfg["upgrade"]["window_end"].split(":"))
+    return now.time() < datetime.time(h, m)
+
+
+def do_upgrade(cfg, names=(), nightly=False, yes=False):
+    """Each Ready machine's upgrade (or the ones named), one at a time. Nightly: once a night per
+    machine, none started after upgrade.window_end; by hand: asks before each, unless yes."""
+    machines, _, err = list_machines(cfg)
+    if err:
+        print(f"error: can't list the machines: {err}", file=sys.stderr)
+        return 2
+    unknown = [n for n in names if n not in [m["name"] for m in machines]]
+    if unknown:
+        print(f"error: not a machine here: {', '.join(unknown)}", file=sys.stderr)
+        return 2
+    chosen = [m for m in machines if not names or m["name"] in names]
+    worst = 0
+    for node in chosen:
+        if not (node["joined"] and node["ready"]):
+            print(f"{node['name']}: {'never joined' if not node['joined'] else 'not Ready'}: left out")
+            worst = max(worst, 0 if not node["joined"] else 1)
+    st = load_state()
+    ups = st.setdefault("upgrades", {})
+    tonight = time.strftime("%Y-%m-%d")
+    ready = []
+    for node in (m for m in chosen if m["joined"] and m["ready"]):
+        up = ups.get(node["name"]) or {}
+        if nightly and up.get("night") == tonight and up.get("state") != "running":
+            continue                                    # tonight's is done (or failed: tomorrow again)
+        if not nightly and not yes:
+            rec = (st.get("machines") or {}).get(node["name"]) or {}
+            waiting = (f" ({rec['advisories']} advisories waiting at the last look)"
+                       if rec.get("advisories") is not None else "")
+            if not util.ask(f"upgrade {node['name']} now{waiting}?"):
+                worst = max(worst, 1)
+                continue
+        ready.append(node)
+    if not ready:
+        return worst
+    why = setup_namespace()
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return 2
+
+    def save():
+        util.write_json(state_path(), st)
+
+    try:
+        for node in ready:
+            if nightly and not in_window(cfg):
+                print(f"{node['name']}: left for tomorrow (past upgrade.window_end)")
+                break
+            print(f"{node['name']}: upgrading", flush=True)
+            with machine_pod(cfg, node, "upgrade", deadline=UPGRADE_WAIT + 900) as (pod, why):
+                up = ups.setdefault(node["name"], {})
+                if why:
+                    up["note"] = f"couldn't look: {why}"
+                    print(f"{node['name']}: couldn't look: {why}")
+                    worst = 2
+                    continue
+                upgrade_one(cfg, node, pod, up, save)
+                save()
+                if up.get("state") in ("done", "failed", "unfinished"):
+                    target = ((up["release"], None) if up.get("release") is not None
+                              else (None, "the release wasn't resolved"))
+                    rec = look_at(cfg, node, target, pod)
+                    (st.setdefault("machines", {}))[node["name"]] = {**rec, **{k: node[k] for k in ("address", "arch", "ready", "cordoned")}}
+                    save()
+                    reboot = f"; reboot needed: {rec['reboot']}" if rec.get("reboot") else ""
+                else:
+                    reboot = ""
+                print(f"{node['name']}: {upgrade_summary(up)}{reboot}")
+                if up.get("state") in ("failed", "unfinished"):
+                    worst = 2
+    finally:
+        why = teardown_namespace()
+        if why:
+            print(f"error: {why}", file=sys.stderr)
+            worst = 2
+        save()
+    return worst
+
+
+def describe(cfg, name, rec, release, up=None):
     """status lines for one machine's record."""
     lines = []
     where = ", ".join(x for x in (rec.get("address"), rec.get("arch")) if x)
@@ -606,6 +882,8 @@ def describe(cfg, name, rec, release):
         there = rec.get("accounts") or []
         lines.append("  accounts  " + (", ".join(there) + " still there" if there
                                        else f"none of {', '.join(cfg['machines']['remove_accounts'])}"))
+    if up:
+        lines.append(f"  upgrade   {upgrade_summary(up)}")
     lines += [f"  can't tell {u}" for u in rec.get("unknown", [])]
     return lines
 
@@ -642,13 +920,16 @@ def do_status(cfg):
             records[node["name"]] = rec
             if rec.get("error"):
                 worst = 1
-            print("\n".join(describe(cfg, node["name"], rec, release)), flush=True)
+            up = (load_state().get("upgrades") or {}).get(node["name"])
+            print("\n".join(describe(cfg, node["name"], rec, release, up)), flush=True)
     finally:
         why = teardown_namespace()
         if why:
             print(f"error: {why}", file=sys.stderr)
             worst = 2
-        util.write_json(state_path(), {"looked": int(time.time()), "machines": records})
+        st = load_state()
+        st.update({"looked": int(time.time()), "machines": records})
+        util.write_json(state_path(), st)
     return worst
 
 
@@ -686,6 +967,23 @@ def verdict(cfg):
             problems.append(f"{n}: {', '.join(loose)} not held")
     if host_labelled:
         problems.append(f"this host's own Node carries {label} (left out)")
+    failed = []
+    ups = st.get("upgrades") or {}
+    for m in machines:
+        n, up = m["name"], ups.get(m["name"]) or {}
+        if up.get("state") == "failed":
+            failed.append(f"{n}: the upgrade failed {when(up.get('finished') or up.get('started', 0))}: {up.get('why', '')}")
+        elif up.get("state") == "unfinished":
+            failed.append(f"{n}: {up.get('why', '')}")
+        elif up.get("state") == "running" and now - up.get("started", now) > RUN_WARN:
+            problems.append(f"{n}: an upgrade running since {when(up['started'])}")
+        if cfg["machines"]["upgrade"] and m["joined"] and now - max(up.get("ok_at", 0), m["created"]) > STALE_DAYS * 86400:
+            problems.append(f"{n}: no upgrade in {STALE_DAYS} days (is hb-machines.timer running?)")
+    reboots = [n for n in names if (looked.get(n) or {}).get("reboot")]
+    if reboots:
+        text += f"; reboot waiting: {', '.join(reboots)}"
+    if failed:
+        return 2, f"fail: {'; '.join(failed + problems)}; {text}"
     if problems:
         return 1, f"warn: {'; '.join(problems)}; {text}"
     return 0, f"ok: {text}"
@@ -704,7 +1002,7 @@ def main(argv):
         rc, line = verdict(cfg)
         print(line)
         return rc
-    if verb not in ("status", "plan", "apply"):
+    if verb not in ("status", "plan", "apply", "upgrade", "run"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     problem = settings_problem(cfg)
@@ -714,11 +1012,18 @@ def main(argv):
     if not cfg["machines"]["label"]:
         print("not configured (machines.label is empty)")
         return 0
+    if verb == "run" and not cfg["machines"]["upgrade"]:
+        print("not managed (machines.upgrade is false)")
+        return 0
     with util.Lock(os.path.join(util.state_dir("machines"), "lock")):
         if verb == "plan":
             return do_plan(cfg)
         if verb == "apply":
             return do_plan(cfg, apply=True, yes="--yes" in argv[2:])
+        if verb == "upgrade":
+            return do_upgrade(cfg, [a for a in argv[2:] if a != "--yes"], yes="--yes" in argv[2:])
+        if verb == "run":
+            return do_upgrade(cfg, nightly=True)
         return do_status(cfg)
 
 

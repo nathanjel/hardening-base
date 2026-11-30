@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -49,6 +50,10 @@ DEFAULTS = {
              "core20    20240416  2318   latest/stable  canonical**  base\n"
              "microk8s  v1.32.9   8148   1.32/stable    canonical**  classic,held\n"),
     "getent": "",
+    "rpm-qa": "bash.x86_64 5.2.15-1.amzn2023\nopenssl-libs.x86_64 3.2.2-1.amzn2023.0.2\nvim-minimal.x86_64 9.1-1\n",
+    "rpm-qa-after": "bash.x86_64 5.2.15-1.amzn2023\nopenssl-libs.x86_64 3.2.2-1.amzn2023.0.3\nvim-minimal.x86_64 9.1-2\n",
+    "repoquery": "2023.9.20261127\n\n",
+    "dnf-check": "",
     "processes": "",
     "sudoers": ("\x1e/etc/sudoers.d/90-cloud-init-users\n# Created by cloud-init v. 22.2.2\n\n"
                 "# User rules for ec2-user\nec2-user ALL=(ALL) NOPASSWD:ALL\n\n"
@@ -93,6 +98,30 @@ if a[0] == "wait":
 if a[0] == "exec":
     cmd = a[a.index("LC_ALL=C") + 1:]
     key = cmd[0]
+    if cmd[:2] == ["rpm", "-qa"]:
+        key = "rpm-qa-after" if has("upgraded") else "rpm-qa"
+    elif cmd[:2] == ["dnf", "check"]:
+        key = "dnf-check"
+    elif cmd[:2] == ["dnf", "repoquery"]:
+        key = "repoquery"
+    elif cmd[:2] == ["systemctl", "is-active"]:
+        running = has("still-running")
+        sys.stdout.write("active\n" if running else "inactive\n"); sys.exit(0 if running else 3)
+    elif cmd[0] == "systemd-run":
+        with open(os.path.join(d, "systemd-run.json"), "w") as f:
+            json.dump(cmd, f)
+        if has("rc-systemd-run"):
+            sys.stderr.write("Failed to start transient service unit: Unit hb-machines-upgrade.service already exists.\n")
+            sys.exit(1)
+        with open(os.path.join(d, "upgrade-started"), "w") as f:
+            f.write(cmd[cmd.index("sh", cmd.index("-c")) + 1])
+        if has("run-long"):                      # the unit keeps running after it starts
+            open(os.path.join(d, "still-running"), "w").close()
+        else:
+            with open(os.path.join(d, "upgrade-rc"), "w") as f:
+                f.write(cat("dnf-rc", "0"))
+            open(os.path.join(d, "upgraded"), "w").close()
+        sys.exit(0)
     if cmd[:2] == ["dnf", "needs-restarting"]:
         key = "needs-restarting"
     elif cmd[0] == "dnf" and "updateinfo" in cmd:
@@ -102,6 +131,10 @@ if a[0] == "exec":
     elif cmd[:3] == ["snap", "refresh", "--hold"]:
         key = "snap-hold"
         open(os.path.join(d, "held"), "w").close()
+    if key == "upgrade-state":
+        sys.stdout.write("started %s\nrc %s\n" % (cat("upgrade-started").strip(), cat("upgrade-rc").strip()))
+        sys.stdout.write("".join("log " + l + "\n" for l in cat("upgrade-log").splitlines()))
+        sys.exit(0)
     if key == "remove":
         with open(os.path.join(d, "remove-args.json"), "w") as f:
             json.dump(cmd[4:], f)
@@ -154,8 +187,13 @@ class Base(unittest.TestCase):
             self.addCleanup(setattr, machines, name, getattr(machines, name))
             setattr(machines, name, value)
         self.target = ("2023.9.20261116", None)        # what dnfrelease.resolve says: the newest release
+        self.real_resolve = machines.dnfrelease.resolve
         self.addCleanup(setattr, machines.dnfrelease, "resolve", machines.dnfrelease.resolve)
-        machines.dnfrelease.resolve = lambda cfg: self.target
+        machines.dnfrelease.resolve = lambda cfg, run=None: self.target
+        for name, value in (("POLL", 0), ("in_window", lambda cfg, now=None: self.window)):
+            self.addCleanup(setattr, machines, name, getattr(machines, name))
+            setattr(machines, name, value)
+        self.window = True
 
     def put(self, name, text):
         with open(os.path.join(self.d, name), "w") as f:
@@ -595,6 +633,180 @@ class PlanTest(Base):
         rc, line = machines.verdict(settings())
         self.assertEqual(rc, 1)
         self.assertIn("m1: microk8s not held", line)
+
+
+class UpgradeTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.answer = True
+        self.addCleanup(setattr, machines.util, "ask", machines.util.ask)
+        machines.util.ask = lambda q: self.answer
+        self.nodes(node())
+
+    def upgrade(self, cfg=None, nightly=False, yes=True, names=()):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = machines.do_upgrade(cfg or settings(), list(names), nightly=nightly, yes=yes)
+        return rc, buf.getvalue()
+
+    def started_with(self):
+        try:
+            with open(os.path.join(self.d, "systemd-run.json")) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    def up(self):
+        return machines.load_state()["upgrades"]["m1"]
+
+    def test_by_hand(self):
+        self.put("out-grubby", "/boot/vmlinuz-6.1.190-237.446.amzn2023.x86_64\n")
+        rc, out = self.upgrade()
+        self.assertEqual(rc, 0, out)
+        cmd = self.started_with()
+        run_id = cmd[cmd.index("-c") + 3]
+        self.assertRegex(run_id, r"^\d{8}-\d{6}$")
+        self.assertEqual(cmd[:cmd.index("-c") + 2], [
+            "systemd-run", "--unit=hb-machines-upgrade", "--collect", "--quiet",
+            "--description=hb machines: the nightly upgrade", "-p", "Nice=10", "--", "sh", "-c",
+            machines.UPGRADE])
+        self.assertEqual(cmd[cmd.index("-c") + 4:], [
+            "dnf", "upgrade", "--refresh", "-y", "--disablerepo=*", "--enablerepo=amazonlinux",
+            "--setopt=amazonlinux.skip_if_unavailable=False", "--releasever=2023.9.20261116", "--security"])
+        pod = next(d for d in self.applied() if d.get("kind") == "Pod")
+        self.assertEqual(pod["metadata"]["name"], "upgrade-m1")
+        self.assertEqual(pod["spec"]["activeDeadlineSeconds"], machines.UPGRADE_WAIT + 900)
+        up = self.up()
+        self.assertEqual((up["state"], up["rc"], up["changed"], up["release"]), ("done", 0, 2, "2023.9.20261116"))
+        self.assertEqual(up["changed_names"], ["openssl-libs.x86_64", "vim-minimal.x86_64"])
+        self.assertNotIn("before", up)
+        rec = machines.load_state()["machines"]["m1"]
+        self.assertEqual(rec["reboot"], f"kernel 6.1.190-237.446.amzn2023.x86_64 is set to boot, {KERNEL} runs")
+        self.assertIn("m1: upgrading", out)
+        self.assertRegex(out, r"m1: \d\d \w{3} \d\d:\d\d done: 2 packages changed \(release 2023.9.20261116\); "
+                              r"reboot needed: kernel 6.1.190")
+        self.assertEqual(self.calls()[-1][:3], ["delete", "namespace", "hb-machines"])
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 0, line)
+        self.assertTrue(line.endswith("; reboot waiting: m1"), line)
+
+    def test_it_asks_first(self):
+        self.answer = False
+        rc, out = self.upgrade(yes=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.applied(), [])
+        self.assertIsNone(self.started_with())
+
+    def test_a_machine_by_name_and_one_that_isnt(self):
+        rc, out = self.upgrade(names=["nope"])
+        self.assertEqual(rc, 2)
+        self.assertIn("not a machine here: nope", out)
+        rc, out = self.upgrade(names=["m1"])
+        self.assertEqual(rc, 0, out)
+
+    def test_a_failed_upgrade(self):
+        self.put("dnf-rc", "1")
+        self.put("upgrade-log", "Downloading Packages:\nError: Failed to download packages: Cannot download repomd.xml")
+        rc, out = self.upgrade()
+        self.assertEqual(rc, 2, out)
+        up = self.up()
+        self.assertEqual((up["state"], up["rc"]), ("failed", 1))
+        self.assertIn("Cannot download repomd.xml", up["why"])
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 2)
+        self.assertIn("m1: the upgrade failed", line)
+
+    def test_no_release_no_upgrade(self):
+        self.target = (None, "can't tell the newest release (Error: Failed to download metadata)")
+        rc, out = self.upgrade()
+        self.assertEqual(rc, 2, out)
+        self.assertIsNone(self.started_with())
+        self.assertIn("can't tell the newest release", self.up()["why"])
+
+    def test_the_release_is_the_machines_own_answer(self):
+        self.target = None
+        machines.dnfrelease.resolve = self.real_resolve
+        rc, out = self.upgrade()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("--releasever=2023.9.20261127", self.started_with())
+        self.assertIn(["rpm", "-q", "--qf", "%{VERSION}\n", "system-release"], self.execs())
+        self.assertTrue(any(e[:2] == ["dnf", "repoquery"] for e in self.execs()))
+
+    def test_an_upgrade_hb_didnt_start_is_left_alone(self):
+        self.put("still-running", "")
+        self.put("upgrade-started", "20261130-040000")
+        rc, out = self.upgrade()
+        self.assertIsNone(self.started_with())
+        self.assertEqual(self.up()["note"], "an upgrade hb didn't start is running there")
+
+    def test_a_long_upgrade_is_collected_later(self):
+        self.put("run-long", "")
+        self.addCleanup(setattr, machines, "UPGRADE_WAIT", machines.UPGRADE_WAIT)
+        machines.UPGRADE_WAIT = 0
+        rc, out = self.upgrade()
+        self.assertEqual(rc, 0, out)
+        up = self.up()
+        self.assertEqual(up["state"], "running")
+        self.assertIn("still running after 0 h", up["note"])
+        self.assertIn("before", up)                       # kept for the run that collects it
+        rc, out = self.upgrade(nightly=True, cfg=settings(upgrade=True))
+        self.assertIn("still running, from an earlier run", self.up()["note"])
+        os.remove(os.path.join(self.d, "still-running"))
+        os.remove(os.path.join(self.d, "run-long"))
+        self.put("upgrade-rc", "0")
+        self.put("upgraded", "")
+        rc, out = self.upgrade(nightly=True, cfg=settings(upgrade=True))
+        self.assertEqual(rc, 0, out)
+        up = self.up()
+        self.assertEqual((up["state"], up["changed"]), ("done", 2))
+        self.assertEqual(up["note"], "finished while hb wasn't waiting")
+        self.assertEqual(len([1 for c in self.calls() if c[0] == "exec" and "systemd-run" in c]), 1)
+
+    def test_one_that_stopped_halfway_blocks_until_dnf_check_is_clean(self):
+        self.put("upgrade-started", "20261129-050000")
+        self.put("out-dnf-check", "glibc-2.34-117.amzn2023.0.2.x86_64 is a duplicate with glibc-2.34-117.amzn2023.0.1.x86_64\n")
+        rc, out = self.upgrade()
+        self.assertEqual(rc, 2, out)
+        self.assertIsNone(self.started_with())
+        up = self.up()
+        self.assertEqual(up["state"], "unfinished")
+        self.assertIn("the upgrade 20261129-050000 stopped halfway; dnf check: glibc", up["why"])
+        self.assertEqual(machines.verdict(settings())[0], 2)
+        self.put("out-dnf-check", "")
+        rc, out = self.upgrade()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.up()["state"], "done")
+        self.assertEqual(self.up()["note"], "the upgrade 20261129-050000 had stopped halfway; dnf check was clean")
+
+    def test_nightly_once_a_night(self):
+        cfg = settings(upgrade=True)
+        rc, out = self.upgrade(cfg=cfg, nightly=True, yes=False)       # never asks
+        self.assertEqual(rc, 0, out)
+        os.remove(os.path.join(self.d, "systemd-run.json"))
+        rc, out = self.upgrade(cfg=cfg, nightly=True, yes=False)
+        self.assertEqual(rc, 0, out)
+        self.assertIsNone(self.started_with())
+        self.assertEqual(self.applied()[-1]["kind"], "Pod")              # no namespace made the 2nd time
+        self.assertEqual(len([d for d in self.applied() if d.get("kind") == "List"]), 1)
+
+    def test_nothing_starts_past_the_window(self):
+        self.window = False
+        rc, out = self.upgrade(cfg=settings(upgrade=True), nightly=True)
+        self.assertIn("m1: left for tomorrow (past upgrade.window_end)", out)
+        self.assertIsNone(self.started_with())
+
+    def test_the_check_wants_an_upgrade_every_two_days(self):
+        cfg = settings(upgrade=True)
+        rc, line = machines.verdict(cfg)
+        self.assertEqual(rc, 1)
+        self.assertIn("m1: no upgrade in 2 days (is hb-machines.timer running?)", line)
+        util.write_json(machines.state_path(), {"upgrades": {"m1": {"state": "done", "ok_at": int(time.time())}}})
+        self.assertEqual(machines.verdict(cfg)[0], 0)
+        self.assertEqual(machines.verdict(settings())[0], 0)               # machines.upgrade false: not asked
+        just_now = machines.datetime.datetime.now(machines.datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        util.write_json(machines.state_path(), {})
+        self.nodes(node(created=just_now))
+        self.assertEqual(machines.verdict(cfg)[0], 0)                      # a new machine has two days
 
 
 class ScriptTest(unittest.TestCase):

@@ -22,12 +22,15 @@ def repo_args(cfg):
            [f"--setopt={r}.skip_if_unavailable=False" for r in repos]
 
 
-def resolve(cfg):
-    """(the --releasever to pass, "" for none; or None, why it can't be used)."""
+def resolve(cfg, run=None):
+    """(the --releasever to pass, "" for none; or None, why it can't be used). run: how commands
+    run, as util.run (default) answers: hb machines passes one that runs them on a machine, which
+    then asks its own repositories and is compared with its own installed release."""
+    run = run or util.run
     want = cfg["upgrade"]["release"]
     if not want:
         return "", None
-    rc, out, _ = util.run("rpm", "-q", "--qf", "%{VERSION}\n", "system-release")
+    rc, out, _ = run("rpm", "-q", "--qf", "%{VERSION}\n", "system-release")
     have = out.strip() if rc == 0 and RELEASE.fullmatch(out.strip()) else ""
     if want != "latest":                               # a pinned release: never another major version either
         if not have:
@@ -35,7 +38,7 @@ def resolve(cfg):
         if want.split(".")[0] != have.split(".")[0]:
             return None, f"pinned release {want} is another major version than {have}: not moving"
         return want, None
-    rc, out, err = util.run("dnf", "repoquery", "-q", "--refresh", "--releasever=latest", *repo_args(cfg),
+    rc, out, err = run("dnf", "repoquery", "-q", "--refresh", "--releasever=latest", *repo_args(cfg),
                             "--latest-limit=1", "--qf", "%{version}\n", "system-release", timeout=600)
     found = {line.strip() for line in out.splitlines() if RELEASE.fullmatch(line.strip())}
     if rc or len(found) != 1:
@@ -47,3 +50,10 @@ def resolve(cfg):
     if newest.split(".")[0] != have.split(".")[0]:
         return None, f"newest release {newest} is another major version than {have}: not moving"
     return newest, None
+
+
+def upgrade_command(cfg, release):
+    """The dnf upgrade upgrade.* asks for, on release ("" for none)."""
+    cmd = ["dnf", "upgrade", "--refresh", "-y", *repo_args(cfg)]
+    cmd += [f"--releasever={release}"] if release else []
+    return cmd + (["--security"] if cfg["upgrade"]["security_only"] else [])

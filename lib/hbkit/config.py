@@ -222,6 +222,7 @@ DEFAULTS = {
         # only brings nsenter; busybox 1.37.0, its multi-arch index
         "image": "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec",
         "remove_accounts": [],  # accounts that should be gone from the machines (a cloud image's default user)
+        "upgrade": False,       # each machine's nightly upgrade (hb-machines.timer), with [upgrade]'s settings
     },
 }
 
