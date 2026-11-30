@@ -61,7 +61,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-disk` | what's eating the disk: the biggest folders, what grew since last week, big folders nobody has touched in a month; reports only |
 | `hb-inventory` | the state dump a rebuild needs (packages, snaps, accounts, units, every Kubernetes object you made, ...), written before each backup, and what changed since the one before: new packages, accounts, listening ports, SSH keys, sudoers, firewall rules, Kubernetes objects (in the morning digest) |
 | `hb-rebuild` | sets up a fresh box from the newest snapshot: files, packages, snaps, accounts, data, microk8s add-ons, Kubernetes objects, units; only ever adds. See [docs/RUNBOOK-rebuild.md](docs/RUNBOOK-rebuild.md) |
-| `hb-machines` | the cluster's worker machines, through the cluster and never SSH: `status` looks at each through a short-lived pod on its Node (release, kernels, a reboot due, the advisories waiting, its snaps' hold, accounts that should be gone); the Nodes come from a label |
+| `hb-machines` | the cluster's worker machines, through the cluster and never SSH: `status` looks at each through a short-lived pod on its Node (release, kernels, a reboot due, the advisories waiting, its snaps' hold, accounts that should be gone); `plan`/`apply` remove those accounts as they went from the host (forced past container processes that share the uid, never past others; the uid reserved) and hold the snaps; the Nodes come from a label |
 | `phase0/inventory.sh` | the read-only survey hb starts from on a new box (Fedora or AL2023, bare metal or EC2, any kubeconfig) |
 
 ## Conventions

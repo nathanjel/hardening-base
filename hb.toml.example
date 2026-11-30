@@ -303,4 +303,6 @@ label = ""                    # e.g. "example.com/machine"; "" = no machines
 image = "docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
                               # only brings nsenter; must be pinned by digest
 remove_accounts = []          # accounts that should be gone from the machines, e.g. a cloud image's
-                              # default user; status shows the ones still there
+                              # default user: status shows the ones still there, apply removes them
+                              # (userdel -r, their sudoers.d file, cloud-init's default user off, the
+                              # uid reserved). Containers may share the uid; any other process stops it

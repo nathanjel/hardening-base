@@ -4,8 +4,22 @@
   hb machines status      each machine: its Node, release, kernels, whether a reboot is due, the
                           advisories waiting, its snaps' hold and the accounts that should be gone.
                           Looks through a pod on each (below) and changes nothing on the machines
+  hb machines plan        what apply would change on each machine (changes nothing)
+  hb machines apply [--yes]
+                          make the changes, asking before each item on each machine
   hb machines check       one-line verdict (exit 0 ok, 1 attention, 2 broken), from the Nodes and
                           the last status; runs no pod
+
+Items, on each Ready machine:
+  accounts  the accounts machines.remove_accounts names go, the way they went from this host:
+            cloud-init makes no default user again (99-hb-no-default-user.cfg: users: []),
+            userdel -r, the sudoers.d files whose every rule is for them go, and each one's uid
+            is reserved (uid<N>: no login, no home) so it is never handed out again. A uid can
+            be in use by containers (the slots' Keycloak runs as 1000, a cloud image's default
+            user's uid): when every process with it is under kubepods, userdel is forced (-f);
+            a process outside the containers stops the removal. What changes is copied first
+            to /var/lib/hb/backup/<run>-machines on the machine
+  snaps     auto-refresh held for upgrade.snaps, as here (snap refresh --hold)
 
 A machine is a Node that carries the label machines.label (with any value), which whatever
 launches the machines sets. A Node that is this host (its machine ID or its name is this host's)
@@ -18,22 +32,24 @@ service account token. Its image (machines.image, pinned by digest) only brings 
 command runs on the machine itself, in its own namespaces (nsenter -t 1), with its own rpm, dnf,
 grubby and snap. The first command reads the machine's /etc/machine-id, which must be the one its
 Node reports, so hb knows it reached the machine's own files. The pod ends by itself after
-POD_DEADLINE seconds, should hb stop before deleting it.
+POD_DEADLINE seconds, should hb stop before deleting it. What apply changes takes seconds, so
+it runs through the pod too; this host's own Node is never touched.
 
 The advisories counted are the ones hb upgrade's settings would take on this host: its release,
 resolved as hb upgrade resolves it (upgrade.release "latest": the newest, asked of the repositories
 each time, so host and machines stay on one; a pinned one: that one), upgrade.repos and
 upgrade.security_only. Not the release installed here: with security advisories only, the
-system-release package rarely moves, so it stays behind the release the packages come from. The snaps are upgrade.snaps,
-which should be held on the machines as here.
+system-release package rarely moves, so it stays behind the release the packages come from.
 
 A Node that no kubelet has reported for (one made ahead of a launch) isn't looked at: joining
 for its first hour, after that it never joined. The last status is kept in
-/var/lib/hb/machines/state.json; the check reads it, along with the Nodes, and warns about a
-machine that isn't Ready, never joined, or that the last status couldn't look at.
+/var/lib/hb/machines/state.json (apply updates it); the check reads it, along with the Nodes,
+and warns about a machine that isn't Ready, never joined, the last status couldn't look at, or
+that still has an account to remove or a snap not held.
 
 Config ([machines] in hb.toml): label, image, remove_accounts.
 """
+import contextlib
 import datetime
 import json
 import os
@@ -206,9 +222,39 @@ def teardown_namespace():
     return f"namespace {NS} wasn't deleted: {why_not(rc, err)}" if rc else None
 
 
-def on_machine(pod, *cmd, timeout=60):
-    """A command that only reads, run on the machine through pod: (exit code, output, error end)."""
-    return kube("exec", "-n", NS, pod, "-c", CONTAINER, "--", *ENTER, *cmd, timeout=timeout, read=True)
+def on_machine(pod, *cmd, timeout=60, read=True):
+    """A command run on the machine through pod: (exit code, output, error end). read: it only
+    reads, so it is tried once more when a signal ended kubectl; a change never is."""
+    return kube("exec", "-n", NS, pod, "-c", CONTAINER, "--", *ENTER, *cmd, timeout=timeout, read=read)
+
+
+@contextlib.contextmanager
+def machine_pod(cfg, node, verb):
+    """A pod on node's machine for the length of a with-block, deleted afterwards: (its name, None),
+    or (None, why there is none). The way in is proven first: the machine's /etc/machine-id must
+    be the one its Node reports."""
+    pod = f"{verb}-{node['name']}"
+    rc, _, err = kube("apply", "-f", "-", input=json.dumps(pod_doc(pod, node["name"], cfg["machines"]["image"])))
+    if rc:
+        yield None, f"the pod couldn't be made: {why_not(rc, err)}"
+        return
+    try:
+        rc, _, err = kube("wait", "-n", NS, "--for=condition=Ready", f"pod/{pod}", f"--timeout={POD_SECONDS}s",
+                          timeout=POD_SECONDS + 30)
+        if rc:
+            _, reason, _ = kube("get", "pod", pod, "-n", NS, "-o",
+                                "jsonpath={.status.containerStatuses[0].state.waiting.reason}", timeout=60, read=True)
+            reason = reason.strip()
+            yield None, f"the pod wasn't ready in {POD_SECONDS} s" + (f" ({reason})" if reason else "")
+            return
+        rc, out, err = on_machine(pod, "cat", "/etc/machine-id")
+        if rc or not node["machine_id"] or out.strip() != node["machine_id"]:
+            yield None, ("the pod didn't reach the machine's own files: /etc/machine-id "
+                         + (why_not(rc, err) if rc else f"is {out.strip()[:40]!r}, its Node says {node['machine_id']!r}"))
+            return
+        yield pod, None
+    finally:
+        kube("delete", "pod", pod, "-n", NS, "--wait=false", "--ignore-not-found")
 
 
 # --- what a machine runs ----------------------------------------------------------------------
@@ -236,11 +282,6 @@ def look_at(cfg, node, target, pod):
     rec = {"at": int(time.time()), "address": node["address"], "arch": node["arch"], "ready": node["ready"],
            "cordoned": node["cordoned"], "kernel": node["kernel"], "unknown": []}
     unknown = rec["unknown"]
-    rc, out, err = on_machine(pod, "cat", "/etc/machine-id")
-    if rc or not node["machine_id"] or out.strip() != node["machine_id"]:
-        rec["error"] = ("the pod didn't reach the machine's own files: /etc/machine-id "
-                        + (why_not(rc, err) if rc else f"is {out.strip()[:40]!r}, its Node says {node['machine_id']!r}"))
-        return rec
     rc, out, err = on_machine(pod, "rpm", "-q", "--qf", "%{VERSION}\n", "system-release")
     rec["release"] = out.strip() if rc == 0 and RELEASE.fullmatch(out.strip()) else ""
     if not rec["release"]:
@@ -273,11 +314,18 @@ def look_at(cfg, node, target, pod):
             rec["advisories"] = len(found)
             rec["security"] = sum(1 for kind, _ in found.values() if "Sec." in kind or kind == "security")
             rec["packages"] = len(set().union(*(p for _, p in found.values())))
+    read_snaps_and_accounts(cfg, pod, rec)
+    return rec
+
+
+def read_snaps_and_accounts(cfg, pod, rec):
+    """rec's snaps (upgrade.snaps: held, not held or not installed) and accounts (the ones of
+    machines.remove_accounts still there), as the machine has them now."""
     if cfg["upgrade"]["snaps"]:
         rc, out, err = on_machine(pod, "snap", "list")
         have = util.snap_list(out) if rc == 0 else {}
         if rc:
-            unknown.append(f"snap list: {why_not(rc, err)}")
+            rec["unknown"].append(f"snap list: {why_not(rc, err)}")
         else:
             rec["snaps"] = {s: ("held" if have[s]["held"] else "not held") if s in have else "not installed"
                             for s in cfg["upgrade"]["snaps"]}
@@ -287,28 +335,244 @@ def look_at(cfg, node, target, pod):
         if rc == 0:
             rec["accounts"].append(name)
         elif rc != 2:                                  # 2: no such account
-            unknown.append(f"getent passwd {name}: {why_not(rc, err)}")
-    return rec
+            rec["unknown"].append(f"getent passwd {name}: {why_not(rc, err)}")
 
 
 def look(cfg, node, target):
     """A pod on node's machine, what it runs read through it, the pod deleted: the record."""
-    pod = f"look-{node['name']}"
-    rc, _, err = kube("apply", "-f", "-", input=json.dumps(pod_doc(pod, node["name"], cfg["machines"]["image"])))
-    if rc:
-        return {"at": int(time.time()), "error": f"the pod couldn't be made: {why_not(rc, err)}"}
-    try:
-        rc, _, err = kube("wait", "-n", NS, "--for=condition=Ready", f"pod/{pod}", f"--timeout={POD_SECONDS}s",
-                          timeout=POD_SECONDS + 30)
-        if rc:
-            _, reason, _ = kube("get", "pod", pod, "-n", NS, "-o",
-                                "jsonpath={.status.containerStatuses[0].state.waiting.reason}", timeout=60, read=True)
-            reason = reason.strip()
-            return {"at": int(time.time()), "error": f"the pod wasn't ready in {POD_SECONDS} s"
-                                                     + (f" ({reason})" if reason else "")}
+    with machine_pod(cfg, node, "look") as (pod, why):
+        if why:
+            return {"at": int(time.time()), "error": why}
         return look_at(cfg, node, target, pod)
+
+
+# --- items: what apply changes on a machine ---------------------------------------------------
+
+# Run on the machine by its own sh. Each starts with a "# hb: NAME" line.
+PROCS = """# hb: processes
+for p in $(pgrep -u "$1" || true); do
+  c=$(tr '\\n' ' ' < "/proc/$p/cgroup" 2>/dev/null) || continue
+  [ -n "$c" ] && printf '%s %s\\n' "$p" "$c"
+done
+"""
+SUDOERS = """# hb: sudoers
+for f in /etc/sudoers.d/*; do
+  [ -f "$f" ] || continue
+  printf '\\036%s\\n' "$f"
+  cat "$f"
+  echo
+done
+"""
+# REMOVE DIR [user:NAME:UID:force|user:NAME:UID:] ... [file:PATH] ...: copies of what changes go to
+# DIR first; then for each user cloud-init's default user goes off, userdel -r (forced with
+# force), and the uid is reserved; then the files go and sudo's rules are checked. GECOS has no
+# colon in it: it would split passwd's fields.
+REMOVE = """# hb: remove
+set -eu
+cloud=${HB_CLOUD_CFG_D:-/etc/cloud/cloud.cfg.d}     # another folder only in hb's tests
+dir=$1; shift
+umask 077
+mkdir -p "$dir"
+cp -a --parents /etc/passwd /etc/shadow /etc/group /etc/gshadow "$dir"
+for x in "$@"; do case $x in file:*) cp -a --parents "${x#file:}" "$dir" ;; esac; done
+for x in "$@"; do
+  case $x in user:*)
+    rest=${x#user:}; a=${rest%%:*}; rest=${rest#*:}; uid=${rest%%:*}; force=${rest#*:}
+    home=$(getent passwd "$a" | cut -d: -f6)
+    if [ -n "$home" ] && [ -d "$home" ]; then cp -a --parents "$home" "$dir"; fi
+    if [ -d "$cloud" ]; then
+      f=$cloud/99-hb-no-default-user.cfg
+      printf '#cloud-config\\n# hb machines removed %s: cloud-init makes no default user again (on a new instance ID, say)\\nusers: []\\n' "$a" > "$f"
+      chmod 644 "$f"
+    fi
+    if [ "$force" = force ]; then userdel -r -f "$a"; else userdel -r "$a"; fi
+    getent group "$uid" > /dev/null || groupadd -g "$uid" "uid$uid"
+    getent passwd "$uid" > /dev/null || useradd -u "$uid" -g "$uid" -M -d /nonexistent -s /usr/sbin/nologin \\
+      -c "reserved uid $uid (was $a), never a person or a service" "uid$uid"
+    ;;
+  esac
+done
+for x in "$@"; do case $x in file:*) rm -f "${x#file:}" ;; esac; done
+visudo -c > /dev/null
+"""
+SUDOERS_FILE = re.compile(r"/etc/sudoers\.d/[^/\s]+")
+
+
+def parse_procs(out):
+    """[(pid, in a container)] from PROCS: a process is in a container when its cgroup is under kubepods."""
+    rows = []
+    for line in out.splitlines():
+        pid, _, cgroup = line.partition(" ")
+        if pid.isdigit():
+            rows.append((int(pid), "kubepods" in cgroup))
+    return rows
+
+
+def parse_sudoers(out):
+    """{path: its text} from SUDOERS."""
+    files, current = {}, None
+    for line in out.split("\n"):
+        if line.startswith("\x1e"):
+            current = line[1:]
+            files[current] = []
+        elif current is not None:
+            files[current].append(line)
+    return {path: "\n".join(lines) for path, lines in files.items()}
+
+
+def only_for(text, accounts):
+    """Whether every rule of a sudoers file is for one of accounts (cloud-init writes one such file
+    for its default user). A file without rules, or with any other line (Defaults, an alias, an
+    include), isn't."""
+    rules = [l.strip() for l in text.splitlines()
+             if l.strip() and not (l.strip().startswith("#") and not l.strip().startswith("#include"))]
+    return bool(rules) and all(r.split()[0] in accounts for r in rules)
+
+
+def chk_accounts(ctx):
+    """(rc, line, what fix_accounts is to do): the accounts of machines.remove_accounts still there,
+    and the sudoers files whose every rule is for them."""
+    names, pod = ctx["cfg"]["machines"]["remove_accounts"], ctx["pod"]
+    if not names:
+        return 0, "none to remove", None
+    users, notes, blocked = [], [], []
+    for name in names:
+        rc, out, err = on_machine(pod, "getent", "passwd", name)
+        if rc == 2:                                     # no such account
+            continue
+        f = out.strip().split(":")
+        if rc or len(f) < 7 or not f[2].isdigit():
+            return 2, f"can't tell whether {name} is there: {why_not(rc, err) if rc else out.strip()[:80]}", None
+        uid = int(f[2])
+        if uid == 0:
+            return 2, f"{name} has uid 0: not removed", None
+        rc, out, err = on_machine(pod, "sh", "-c", PROCS, "sh", str(uid))
+        if rc:
+            return 2, f"can't tell what runs as uid {uid}: {why_not(rc, err)}", None
+        procs = parse_procs(out)
+        outside = [str(pid) for pid, inside in procs if not inside]
+        if outside:
+            blocked.append(f"{name} (uid {uid}) runs processes outside the containers ({', '.join(outside[:5])}): "
+                           "not removed")
+            continue
+        users.append((name, uid, bool(procs)))
+        n = len(procs)
+        notes.append(f"{name} goes (uid {uid}" + (f", in use by {n} container process{'' if n == 1 else 'es'}: "
+                                                   "userdel forced" if n else "") + f"; reserved as uid{uid} after)")
+    rc, out, err = on_machine(pod, "sh", "-c", SUDOERS)
+    if rc:
+        return 2, f"can't read /etc/sudoers.d: {why_not(rc, err)}", None
+    files = sorted(p for p, text in parse_sudoers(out).items() if SUDOERS_FILE.fullmatch(p) and only_for(text, names))
+    if files:
+        notes.append(f"{', '.join(files)} go{'es' if len(files) == 1 else ''} (only rules for them)")
+    if users:
+        notes.append("cloud-init (where there is one) makes no default user again")
+    if blocked:
+        return 2, "; ".join(blocked + notes), None
+    if not users and not files:
+        return 0, f"none of {', '.join(names)}", None
+    return 1, "; ".join(notes), (users, files)
+
+
+def fix_accounts(ctx, todo):
+    users, files = todo
+    copies = f"/var/lib/hb/backup/{time.strftime('%Y%m%d-%H%M%S')}-machines"
+    args = [f"user:{name}:{uid}:{'force' if forced else ''}" for name, uid, forced in users]
+    args += [f"file:{path}" for path in files]
+    rc, _, err = on_machine(ctx["pod"], "sh", "-c", REMOVE, "sh", copies, *args, timeout=120, read=False)
+    print(f"  copies of what changed: {copies}, on {ctx['node']['name']}")
+    return why_not(rc, err) if rc else None
+
+
+def chk_snaps(ctx):
+    want = ctx["cfg"]["upgrade"]["snaps"]
+    if not want:
+        return 0, "none held (upgrade.snaps is empty)", None
+    rc, out, err = on_machine(ctx["pod"], "snap", "list")
+    if rc:
+        return 2, f"snap list: {why_not(rc, err)}", None
+    have = util.snap_list(out)
+    missing = [s for s in want if s not in have]
+    if missing:
+        return 2, f"upgrade.snaps names {', '.join(missing)}, not installed here", None
+    loose = [s for s in want if not have[s]["held"]]
+    if loose:
+        return 1, f"will hold auto-refresh for {', '.join(loose)}", loose
+    return 0, f"{', '.join(want)} held", None
+
+
+def fix_snaps(ctx, loose):
+    rc, _, err = on_machine(ctx["pod"], "snap", "refresh", "--hold", *loose, timeout=120, read=False)
+    return why_not(rc, err) if rc else None
+
+
+ITEMS = (("accounts", chk_accounts, fix_accounts), ("snaps", chk_snaps, fix_snaps))
+
+
+def do_plan(cfg, apply=False, yes=False):
+    """Each Ready machine's items: what apply would change, or (apply) the changes, asking before
+    each item. The record of each machine apply went to is brought up to date."""
+    machines, _, err = list_machines(cfg)
+    if err:
+        print(f"error: can't list the machines: {err}", file=sys.stderr)
+        return 2
+    worst, todo = 0, 0
+    for node in machines:
+        if not node["joined"]:
+            print(f"{node['name']}: never joined: left out")
+        elif not node["ready"]:
+            print(f"{node['name']}: not Ready: left out")
+            worst = 1
+    ready = [m for m in machines if m["joined"] and m["ready"]]
+    if not machines:
+        print(f"no machines (no Node labelled {cfg['machines']['label']})")
+    if not ready:
+        return worst
+    why = setup_namespace()
+    if why:
+        print(f"error: {why}", file=sys.stderr)
+        return 2
+    st = load_state()
+    try:
+        for node in ready:
+            with machine_pod(cfg, node, "apply" if apply else "plan") as (pod, why):
+                if why:
+                    print(f"{node['name']}: couldn't look: {why}")
+                    worst = 2
+                    continue
+                ctx = {"cfg": cfg, "node": node, "pod": pod}
+                changed = False
+                for name, chk, fix in ITEMS:
+                    rc, line, data = chk(ctx)
+                    if rc == 0:
+                        continue
+                    todo += 1
+                    print(f"{node['name']}: {name}: {line}", flush=True)
+                    if rc == 2 or not apply:
+                        worst = max(worst, rc)
+                        continue
+                    if not yes and not util.ask(f"  apply {name} on {node['name']}?"):
+                        worst = max(worst, 1)
+                        continue
+                    err = fix(ctx, data)
+                    changed = True
+                    rc, line, _ = chk(ctx)
+                    print(f"  now: {line}" if not err else f"  failed: {err}")
+                    worst = max(worst, rc if not err else 2)
+                if changed:
+                    rec = st.setdefault("machines", {}).setdefault(node["name"], {})
+                    rec["unknown"] = [u for u in rec.get("unknown", []) if not u.startswith(("snap list", "getent"))]
+                    read_snaps_and_accounts(cfg, pod, rec)
     finally:
-        kube("delete", "pod", pod, "-n", NS, "--wait=false", "--ignore-not-found")
+        why = teardown_namespace()
+        if why:
+            print(f"error: {why}", file=sys.stderr)
+            worst = 2
+        if apply and st.get("machines"):
+            util.write_json(state_path(), st)
+    if not todo:
+        print("nothing to change")
+    return worst
 
 
 def describe(cfg, name, rec, release):
@@ -413,6 +677,13 @@ def verdict(cfg):
     if joining:
         text += f"; joining: {', '.join(joining)}"
     problems += [f"{n} couldn't be looked at: {looked[n]['error']}" for n in names if (looked.get(n) or {}).get("error")]
+    for n in names:
+        rec = looked.get(n) or {}
+        if rec.get("accounts"):
+            problems.append(f"{n} still has {', '.join(rec['accounts'])} (sudo hb machines apply)")
+        loose = [s for s, v in (rec.get("snaps") or {}).items() if v != "held"]
+        if loose:
+            problems.append(f"{n}: {', '.join(loose)} not held")
     if host_labelled:
         problems.append(f"this host's own Node carries {label} (left out)")
     if problems:
@@ -433,7 +704,7 @@ def main(argv):
         rc, line = verdict(cfg)
         print(line)
         return rc
-    if verb != "status":
+    if verb not in ("status", "plan", "apply"):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     problem = settings_problem(cfg)
@@ -444,6 +715,10 @@ def main(argv):
         print("not configured (machines.label is empty)")
         return 0
     with util.Lock(os.path.join(util.state_dir("machines"), "lock")):
+        if verb == "plan":
+            return do_plan(cfg)
+        if verb == "apply":
+            return do_plan(cfg, apply=True, yes="--yes" in argv[2:])
         return do_status(cfg)
 
 

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -48,6 +49,10 @@ DEFAULTS = {
              "core20    20240416  2318   latest/stable  canonical**  base\n"
              "microk8s  v1.32.9   8148   1.32/stable    canonical**  classic,held\n"),
     "getent": "",
+    "processes": "",
+    "sudoers": ("\x1e/etc/sudoers.d/90-cloud-init-users\n# Created by cloud-init v. 22.2.2\n\n"
+                "# User rules for ec2-user\nec2-user ALL=(ALL) NOPASSWD:ALL\n\n"
+                "\x1e/etc/sudoers.d/admins\nDefaults:%wheel timestamp_timeout=5\n%wheel ALL=(ALL) ALL\n\n"),
 }
 RCS = {"getent": "2"}
 if a[0] == "get" and a[1] == "nodes":
@@ -92,6 +97,20 @@ if a[0] == "exec":
         key = "needs-restarting"
     elif cmd[0] == "dnf" and "updateinfo" in cmd:
         key = "updateinfo"
+    elif cmd[0] == "sh":                         # one of hb's scripts: "# hb: NAME" on its first line
+        key = cmd[2].splitlines()[0].split(": ")[1]
+    elif cmd[:3] == ["snap", "refresh", "--hold"]:
+        key = "snap-hold"
+        open(os.path.join(d, "held"), "w").close()
+    if key == "remove":
+        with open(os.path.join(d, "remove-args.json"), "w") as f:
+            json.dump(cmd[4:], f)
+        if not has("rc-remove"):
+            open(os.path.join(d, "removed"), "w").close()
+    if has("removed") and key in ("getent", "sudoers"):
+        sys.exit(2 if key == "getent" else 0)
+    if key == "snap" and has("snap-loose") and not has("held"):
+        sys.stdout.write(DEFAULTS["snap"].replace("classic,held", "classic")); sys.exit(0)
     sys.stdout.write(cat(f"out-{key}", DEFAULTS.get(key, "")))
     sys.exit(int(cat(f"rc-{key}", RCS.get(key, "0")) or 0))
 sys.stderr.write("fake kubectl: unexpected " + " ".join(a) + "\n"); sys.exit(9)
@@ -312,8 +331,9 @@ class StatusTest(Base):
                      "snaps     microk8s held", "accounts  ec2-user still there"):
             self.assertIn(text, out)
         rc, line = machines.verdict(cfg)
-        self.assertEqual(rc, 0)
-        self.assertRegex(line, r"^ok: 1 machine: m1; looked \d\d \w{3} \d\d:\d\d$")
+        self.assertEqual(rc, 1)
+        self.assertRegex(line, r"^warn: m1 still has ec2-user \(sudo hb machines apply\); 1 machine: m1; "
+                               r"looked \d\d \w{3} \d\d:\d\d$")
 
     def test_reboot_due_by_the_kernel_set_to_boot(self):
         self.nodes(node())
@@ -447,6 +467,209 @@ class StatusTest(Base):
         self.assertIn("wasn't deleted", out)
 
 
+EC2_USER = "ec2-user:x:1000:1000:EC2 Default User:/home/ec2-user:/bin/bash\n"
+KUBEPODS = "4242 0::/kubepods/burstable/pod1a2b/3c4d \n4243 0::/kubepods.slice/kubepods-burstable.slice/x.scope \n"
+
+
+class PlanTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.answer = False
+        self.addCleanup(setattr, machines.util, "ask", machines.util.ask)
+        machines.util.ask = lambda q: self.answer
+        self.nodes(node())
+
+    def present(self, processes=""):
+        self.put("rc-getent", "0")
+        self.put("out-getent", EC2_USER)
+        self.put("out-processes", processes)
+
+    def plan(self, cfg, apply=False, yes=False):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            rc = machines.do_plan(cfg, apply=apply, yes=yes)
+        return rc, buf.getvalue()
+
+    def removed_with(self):
+        try:
+            with open(os.path.join(self.d, "remove-args.json")) as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+
+    def test_plan_changes_nothing(self):
+        self.present()
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("m1: accounts: ec2-user goes (uid 1000; reserved as uid1000 after); "
+                      "/etc/sudoers.d/90-cloud-init-users goes (only rules for them); "
+                      "cloud-init (where there is one) makes no default user again", out)
+        self.assertNotIn("admins", out)                         # a file with other rules stays
+        self.assertNotIn("snaps", out)                          # microk8s is held already
+        self.assertIsNone(self.removed_with())
+        pods = [d["metadata"]["name"] for d in self.applied() if d.get("kind") == "Pod"]
+        self.assertEqual(pods, ["plan-m1"])
+        self.assertEqual(self.calls()[-1][:3], ["delete", "namespace", "hb-machines"])
+        self.assertIn(["sh", "-c", machines.PROCS, "sh", "1000"], self.execs())
+
+    def test_apply_removes_the_account_forced_past_its_containers(self):
+        self.present(KUBEPODS)
+        cfg = settings(remove_accounts=["ec2-user"])
+        rc, out = self.plan(cfg, apply=True, yes=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("in use by 2 container processes: userdel forced", out)
+        args = self.removed_with()
+        self.assertRegex(args[0], r"^/var/lib/hb/backup/\d{8}-\d{6}-machines$")
+        self.assertEqual(args[1:], ["user:ec2-user:1000:force", "file:/etc/sudoers.d/90-cloud-init-users"])
+        remove = next(c for c in self.calls() if c[0] == "exec" and "# hb: remove" in c[-len(args) - 2])
+        self.assertEqual(remove[3], "apply-m1")
+        self.assertIn("  now: none of ec2-user", out)
+        self.assertIn(f"copies of what changed: {args[0]}, on m1", out)
+        rec = machines.load_state()["machines"]["m1"]
+        self.assertEqual(rec["accounts"], [])
+        self.assertEqual(rec["snaps"], {"microk8s": "held"})
+        rc, line = machines.verdict(cfg)
+        self.assertEqual(rc, 0, line)
+
+    def test_a_process_outside_the_containers_stops_it(self):
+        self.present(KUBEPODS + "777 0::/user.slice/user-1000.slice/session-3.scope \n")
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]), apply=True, yes=True)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("ec2-user (uid 1000) runs processes outside the containers (777): not removed", out)
+        self.assertIsNone(self.removed_with())
+
+    def test_no_process_no_force(self):
+        self.present()
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]), apply=True, yes=True)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.removed_with()[1], "user:ec2-user:1000:")
+
+    def test_it_asks_first(self):
+        self.present()
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]), apply=True)
+        self.assertEqual(rc, 1, out)
+        self.assertIsNone(self.removed_with())
+
+    def test_a_leftover_sudoers_file_goes_alone(self):
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]), apply=True, yes=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("m1: accounts: /etc/sudoers.d/90-cloud-init-users goes (only rules for them)", out)
+        self.assertNotIn("cloud-init (where", out)
+        self.assertEqual(self.removed_with()[1:], ["file:/etc/sudoers.d/90-cloud-init-users"])
+
+    def test_nothing_to_change(self):
+        self.put("out-sudoers", "")
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nothing to change", out)
+
+    def test_a_failed_removal_is_said(self):
+        self.present()
+        self.put("rc-remove", "1")
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]), apply=True, yes=True)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("  failed: exit 1", out)
+
+    def test_snaps_held(self):
+        self.put("snap-loose", "")
+        cfg = settings()
+        rc, out = self.plan(cfg)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("m1: snaps: will hold auto-refresh for microk8s", out)
+        rc, out = self.plan(cfg, apply=True, yes=True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(["snap", "refresh", "--hold", "microk8s"], self.execs())
+        self.assertIn("  now: microk8s held", out)
+        self.assertEqual(machines.load_state()["machines"]["m1"]["snaps"], {"microk8s": "held"})
+
+    def test_machines_not_ready_are_left_out(self):
+        self.nodes(node("m1", ready=False), node("t3", ready=False, mid=""))
+        rc, out = self.plan(settings(remove_accounts=["ec2-user"]))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("m1: not Ready: left out", out)
+        self.assertIn("t3: never joined: left out", out)
+        self.assertEqual(self.applied(), [])
+
+    def test_check_warns_about_a_snap_not_held(self):
+        util.write_json(machines.state_path(), {"looked": 1, "machines": {"m1": {"snaps": {"microk8s": "not held"}}}})
+        rc, line = machines.verdict(settings())
+        self.assertEqual(rc, 1)
+        self.assertIn("m1: microk8s not held", line)
+
+
+class ScriptTest(unittest.TestCase):
+    """The scripts that run on a machine, run here: REMOVE against stand-ins for the commands that
+    change accounts and files, PROCS against this test's own processes."""
+
+    def test_remove(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.mkdir(os.path.join(d, "cloud"))
+        stub = ('#!/bin/sh\necho "$(basename "$0") $*" >> %s/log\n'
+                'case "$(basename "$0") $*" in "getent passwd ec2-user") echo "%s";; getent*) exit 2;; esac\n'
+                % (d, EC2_USER.strip()))
+        for name in ("cp", "mkdir", "getent", "userdel", "groupadd", "useradd", "rm", "visudo", "chmod"):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(stub)
+            os.chmod(os.path.join(d, name), 0o755)
+        env = {"PATH": f"{d}:/usr/bin:/bin", "HB_CLOUD_CFG_D": os.path.join(d, "cloud")}
+        r = subprocess.run(["sh", "-c", machines.REMOVE, "sh", "/var/lib/hb/backup/x-machines",
+                            "user:ec2-user:1000:force", "file:/etc/sudoers.d/90-cloud-init-users"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(d, "log")) as f:
+            log = f.read().splitlines()
+        self.assertEqual(log, [
+            "mkdir -p /var/lib/hb/backup/x-machines",
+            "cp -a --parents /etc/passwd /etc/shadow /etc/group /etc/gshadow /var/lib/hb/backup/x-machines",
+            "cp -a --parents /etc/sudoers.d/90-cloud-init-users /var/lib/hb/backup/x-machines",
+            "getent passwd ec2-user",
+            f"chmod 644 {d}/cloud/99-hb-no-default-user.cfg",
+            "userdel -r -f ec2-user",
+            "getent group 1000",
+            "groupadd -g 1000 uid1000",
+            "getent passwd 1000",
+            "useradd -u 1000 -g 1000 -M -d /nonexistent -s /usr/sbin/nologin -c reserved uid 1000 (was ec2-user), "
+            "never a person or a service uid1000",
+            "rm -f /etc/sudoers.d/90-cloud-init-users",
+            "visudo -c"])
+        with open(os.path.join(d, "cloud", "99-hb-no-default-user.cfg")) as f:
+            self.assertEqual(f.read(), "#cloud-config\n# hb machines removed ec2-user: cloud-init makes no default "
+                                       "user again (on a new instance ID, say)\nusers: []\n")
+        r = subprocess.run(["sh", "-c", machines.REMOVE, "sh", "/x", "user:ec2-user:1000:"], env=env,
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(d, "log")) as f:
+            self.assertIn("userdel -r ec2-user", f.read().splitlines())
+
+    def test_remove_stops_at_the_first_failure(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for name, body in (("cp", "exit 0"), ("mkdir", "exit 0"), ("getent", 'echo "%s"' % EC2_USER.strip()),
+                           ("userdel", 'echo "userdel: user ec2-user is currently used by process 4242" >&2; exit 8'),
+                           ("rm", f"echo rm >> {d}/log"), ("useradd", f"echo useradd >> {d}/log")):
+            with open(os.path.join(d, name), "w") as f:
+                f.write(f"#!/bin/sh\n{body}\n")
+            os.chmod(os.path.join(d, name), 0o755)
+        r = subprocess.run(["sh", "-c", machines.REMOVE, "sh", "/x", "user:ec2-user:1000:",
+                            "file:/etc/sudoers.d/90-cloud-init-users"],
+                           env={"PATH": f"{d}:/usr/bin:/bin", "HB_CLOUD_CFG_D": os.path.join(d, "none")},
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 8, r.stderr)
+        self.assertIn("currently used by process", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(d, "log")))     # neither the uid nor the file
+
+    def test_procs_lists_this_users_processes_with_their_cgroups(self):
+        if not shutil.which("pgrep"):
+            self.skipTest("no pgrep")
+        r = subprocess.run(["sh", "-c", machines.PROCS, "sh", str(os.getuid())], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rows = machines.parse_procs(r.stdout)
+        self.assertIn(os.getpid(), [pid for pid, _ in rows])
+        r = subprocess.run(["sh", "-c", machines.PROCS, "sh", "4999999"], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+
 class ParseTest(unittest.TestCase):
     def test_updateinfo(self):
         found = machines.parse_updateinfo(
@@ -458,6 +681,23 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(sorted(found), ["ALAS2023-2026-101", "FEDORA-2026-1a2b3c"])
         self.assertEqual(found["ALAS2023-2026-101"][1], {"openssl-libs-1:3.2.2-1.amzn2023.0.3.x86_64",
                                                          "openssl-1:3.2.2-1.amzn2023.0.3.x86_64"})
+
+    def test_only_for(self):
+        cloud = "# Created by cloud-init v. 22.2.2\n\n# User rules for ec2-user\nec2-user ALL=(ALL) NOPASSWD:ALL\n"
+        self.assertTrue(machines.only_for(cloud, ["ec2-user"]))
+        self.assertFalse(machines.only_for(cloud, ["fedora"]))
+        self.assertFalse(machines.only_for(cloud + "Defaults:ec2-user !requiretty\n", ["ec2-user"]))
+        self.assertFalse(machines.only_for(cloud + "#includedir /etc/sudoers.d/more\n", ["ec2-user"]))
+        self.assertFalse(machines.only_for(cloud + "@include more\n", ["ec2-user"]))
+        self.assertFalse(machines.only_for("# nothing but a comment\n", ["ec2-user"]))
+        self.assertFalse(machines.only_for("", ["ec2-user"]))
+
+    def test_procs_and_sudoers(self):
+        self.assertEqual(machines.parse_procs(KUBEPODS + "777 0::/user.slice/x \nnoise\n"),
+                         [(4242, True), (4243, True), (777, False)])
+        files = machines.parse_sudoers("\x1e/etc/sudoers.d/a\nline 1\n\n\x1e/etc/sudoers.d/b\n\n")
+        self.assertEqual(sorted(files), ["/etc/sudoers.d/a", "/etc/sudoers.d/b"])
+        self.assertIn("line 1", files["/etc/sudoers.d/a"])
 
     def test_snap_list(self):
         snaps = util.snap_list("Name      Version   Rev    Tracking       Publisher   Notes\n"
