@@ -219,6 +219,30 @@ DEFAULTS = {
     "digest": {
         "reminders": [],
     },
+    "certs": {
+        "files": [],            # globs of certificate files (PEM or DER): each certificate in them counts
+        "crls": [],             # CRLs: files or http(s) URLs
+        "warn_days": 21,
+        "fail_days": 7,
+        "crl_warn_days": 3,     # less time than this to a CRL's next update warns; less than a day fails
+        "crl_max_age_hours": 0,  # a CRL signed longer ago than this warns (its signer stopped); 0: off
+        "cert_manager": False,  # cert-manager's Certificates in the cluster (microk8s)
+    },
+    "secrets": {
+        "enabled": False,
+        # walked, each on its own filesystem; a path listed here is walked even when skip covers it
+        "paths": ["/etc", "/opt", "/srv", "/root", "/home", "/var", "/usr/local", "/tmp", "/mnt", "/media"],
+        # never walked: container and package stores, caches, logs (big, and no one's secrets)
+        "skip": ["/var/lib/containerd", "/var/lib/docker", "/var/lib/containers", "/var/lib/snapd", "/var/snap",
+                 "/var/cache", "/var/log", "/var/lib/rpm", "/var/lib/dpkg", "/var/lib/apt", "/var/lib/dnf",
+                 "/var/lib/kubelet"],
+        "allow": [],            # globs: files meant to be readable by others
+        "names": [],            # globs: more file names that are secrets
+        "markers": [],          # regular expressions: more content that is a secret
+        "groups": "note",       # "warn": a secret its group or an ACL entry can read warns
+        "max_kb": 64,           # files up to this size are read for their content
+        "archive_mb": 50,       # archives up to this size have their members looked at
+    },
     "machines": {
         "label": "",            # the Node label (any value) that makes a Node a machine; "": none
         # only brings nsenter; busybox 1.37.0, its multi-arch index

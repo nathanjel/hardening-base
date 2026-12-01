@@ -62,6 +62,32 @@ nvme_wear_warn_pct = 80       # warn when an NVMe drive reports this much wear
 pod_grace_minutes = 15        # a pod or node not Ready counts as down only after this long (a deploy, a
                               # move, a machine's reboot); a Job's pods are judged by the Job
 
+[certs]
+# hb certs: certificates and revocation lists that run out (hb certs status). Nothing here: not managed.
+files = []                    # globs of certificate files, PEM or DER; every certificate in them counts,
+                              # e.g. ["/etc/letsencrypt/live/*/cert.pem", "/etc/pki/my-ca/certs/ca.crt"]
+crls = []                     # CRLs, files or http(s) URLs, e.g. ["http://crl.example.com/ca.crl"]
+warn_days = 21
+fail_days = 7
+crl_warn_days = 3             # less than this to a CRL's next update warns; less than a day fails
+crl_max_age_hours = 0         # a CRL signed longer ago than this warns (whatever signs it stopped); 0: off
+cert_manager = false          # cert-manager's Certificates in the cluster (microk8s): not Ready, or expiring
+
+[secrets]
+# hb secrets: private keys, passwords and tokens someone besides their owner can read (nightly,
+# hb-secrets.timer; hb secrets shows the last scan). It never changes a file.
+enabled = false
+paths = ["/etc", "/opt", "/srv", "/root", "/home", "/var", "/usr/local", "/tmp", "/mnt", "/media"]
+skip = ["/var/lib/containerd", "/var/lib/docker", "/var/lib/containers", "/var/lib/snapd", "/var/snap",
+        "/var/cache", "/var/log", "/var/lib/rpm", "/var/lib/dpkg", "/var/lib/apt", "/var/lib/dnf",
+        "/var/lib/kubelet"]   # a path listed in paths is walked even when this covers it
+allow = []                    # globs: files meant to be readable by others (shown, not counted)
+names = []                    # more file names that are secrets, e.g. ["*.token"]
+markers = []                  # more content that is a secret (regular expressions)
+groups = "note"               # "warn": a secret its group (with other members) or an ACL entry can read warns
+max_kb = 64                   # files up to this size are read for their content
+archive_mb = 50               # tar, tgz, zip up to this size have their members looked at
+
 [snapshot]
 dir = "/.hb-snapshots"
 keep_days = 14                # hb snapshot check warns about older ones. A snapshot keeps everything

@@ -232,7 +232,9 @@ TABLE = [
     Need(["git"], "git-core", [
         Use("install", git_checkout, why="copies the checkout's git-tracked files"),
         Use("clean", setting("clean.project_roots"), why="looks at idle projects")]),
-    Need(["openssl"], "openssl", [Use("k8s", setting("k8s.freeze_certs"), why="the frozen certificate's end date")]),
+    Need(["openssl"], "openssl", [
+        Use("k8s", setting("k8s.freeze_certs"), why="the frozen certificate's end date"),
+        Use("certs", setting("certs.files", "certs.crls"), why="reads the certificates and CRLs it watches")]),
     Need(["sshd"], "openssh-server", [
         Use("ssh", setting("ssh.keys"), why="checks what sshd would do (sshd -T)"),
         Use("fail2ban", setting("fail2ban.enabled"), why="the jail's ports, and whether a key comes before the code"),
@@ -289,7 +291,8 @@ TABLE = [
         Use("k8s", K8S, why="the cluster's settings"),
         Use("dump", setting("backup.dumps"), why="database dumps from pods"),
         Use("webshell", setting("webshell.host"), why="the web shell's ingress"),
-        Use("machines", setting("machines.label"), why="the worker machines, through a pod on each")],
+        Use("machines", setting("machines.label"), why="the worker machines, through a pod on each"),
+        Use("certs", setting("certs.cert_manager"), why="cert-manager's Certificates")],
          instead="snap install microk8s --classic"),
     Need(["testparm", "pdbedit", "smbpasswd"], "samba", [Use("share", setting("share.user"), why="the shares")],
          installs="hb share apply"),

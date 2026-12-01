@@ -1,0 +1,308 @@
+#!/usr/bin/python3 -IB
+"""hb-certs — certificates and revocation lists that run out.
+
+  hb certs [status]   each certificate and CRL with its dates, and cert-manager's Certificates
+  hb certs check      one-line verdict (exit 0 ok, 1 warn, 2 fail)
+
+certs.files: globs of certificate files (PEM; DER when a file holds no PEM). Every certificate in
+a file counts, a chain's too: one that expires within certs.warn_days warns, within
+certs.fail_days (or already) fails. A glob that matches nothing warns, and so does a file with no
+certificate in it: a renamed or emptied file shouldn't pass in silence. E.g. a CA's certificates,
+a client certificate a service presents, /etc/letsencrypt/live/*/cert.pem (certbot renews 30
+days ahead, so a warning at 21 means renewal has failed for 9 days).
+
+certs.crls: certificate revocation lists, each a file or an http(s) URL, PEM or DER. One past its
+nextUpdate fails: whoever checks it may refuse every certificate then. Less than a day left
+fails, less than certs.crl_warn_days warns. With certs.crl_max_age_hours, one last signed longer
+ago than that warns: the job that signs it has stopped, long before the list runs out.
+
+certs.cert_manager: cert-manager's Certificates in the cluster (microk8s): one not Ready warns
+(with cert-manager's reason), and each one's expiry counts as for files.
+
+openssl reads the certificates and CRLs; nothing is changed.
+
+Config ([certs] in hb.toml): files, crls, warn_days, fail_days, crl_warn_days, crl_max_age_hours,
+cert_manager.
+"""
+import datetime
+import glob
+import json
+import os
+import re
+import ssl
+import subprocess
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import config, util  # noqa: E402
+
+KUBECTL = ["/snap/bin/microk8s", "kubectl"]
+OPENSSL = "openssl"
+FETCH_BYTES = 10 * 2 ** 20
+DAY = 86400
+PEM_CERT = re.compile(rb"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
+OK, WARN, FAIL = 0, 1, 2
+WORD = {OK: "ok", WARN: "warn", FAIL: "FAIL"}
+
+
+def settings_problem(cfg):
+    c = cfg["certs"]
+    for key in ("files", "crls"):
+        if not isinstance(c[key], list) or not all(isinstance(x, str) and x for x in c[key]):
+            return f"certs.{key} must be a list of strings"
+    if not all(f.startswith("/") for f in c["files"]):
+        return "certs.files are full paths (globs)"
+    if not all(x.startswith(("/", "http://", "https://")) for x in c["crls"]):
+        return "certs.crls are full paths or http(s) URLs"
+    for key in ("warn_days", "fail_days", "crl_warn_days", "crl_max_age_hours"):
+        if isinstance(c[key], bool) or not isinstance(c[key], (int, float)) or c[key] < 0:
+            return f"certs.{key} must be a number, 0 or more"
+    if c["fail_days"] > c["warn_days"]:
+        return "certs.fail_days can't be more than certs.warn_days"
+    if not isinstance(c["cert_manager"], bool):
+        return f"certs.cert_manager {c['cert_manager']!r} must be true or false"
+    return None
+
+
+def configured(cfg):
+    c = cfg["certs"]
+    return bool(c["files"] or c["crls"] or c["cert_manager"])
+
+
+def openssl(*args, data):
+    """openssl with data on its standard input: (exit code, output, error)."""
+    try:
+        p = subprocess.run([OPENSSL, *args], input=data, capture_output=True, timeout=30)
+    except FileNotFoundError:
+        return 127, "", "openssl: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", "openssl: timed out"
+    return p.returncode, p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace")
+
+
+def fields(out):
+    """{key: value} from openssl's key=value lines (notAfter=..., subject=...)."""
+    found = {}
+    for line in out.splitlines():
+        key, eq, value = line.partition("=")
+        if eq:
+            found[key.strip()] = value.strip()
+    return found
+
+
+def seconds(text):
+    """Epoch seconds from openssl's date (Dec 30 22:14:25 2026 GMT), or None."""
+    try:
+        return ssl.cert_time_to_seconds(" ".join(text.split()))
+    except (ValueError, TypeError):
+        return None
+
+
+def judge(left, cfg):
+    """The level for a certificate with left seconds to go."""
+    c = cfg["certs"]
+    if left < c["fail_days"] * DAY:
+        return FAIL
+    return WARN if left < c["warn_days"] * DAY else OK
+
+
+def days(left):
+    if left < 0:
+        return f"expired {-left / DAY:.0f} days ago" if left < -DAY else "expired"
+    return f"{left / DAY:.0f} days left" if left >= DAY else f"{left / 3600:.0f} hours left"
+
+
+def read_certs(path):
+    """[(subject, notAfter epoch)] of the certificates in a file, or (None, why)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        return None, f"can't read it ({e.strerror})"
+    blocks = PEM_CERT.findall(data) or [data]
+    inform = "PEM" if PEM_CERT.search(data) else "DER"
+    found = []
+    for block in blocks:
+        rc, out, err = openssl("x509", "-inform", inform, "-noout", "-subject", "-enddate", "-nameopt", "RFC2253",
+                               data=block)
+        f = fields(out)
+        end = seconds(f.get("notAfter", ""))
+        if rc or end is None:
+            if inform == "DER":
+                return None, "no certificate in it"
+            return None, f"openssl: {(err.strip().splitlines() or [f'exit {rc}'])[-1][:120]}"
+        found.append((f.get("subject", "?"), end))
+    return found, None
+
+
+def fetch(source):
+    """The bytes of a CRL file or URL, or (None, why)."""
+    if source.startswith("/"):
+        try:
+            with open(source, "rb") as f:
+                return f.read(FETCH_BYTES), None
+        except OSError as e:
+            return None, f"can't read it ({e.strerror})"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(source, headers={"User-Agent": "hb-certs"}), timeout=20) as r:
+            return r.read(FETCH_BYTES), None
+    except Exception as e:                       # noqa: BLE001 (any failure to fetch is the answer)
+        return None, f"can't fetch it ({str(e)[:120]})"
+
+
+def read_crl(source):
+    """{"issuer", "last", "next"} of a CRL (next None: it names no nextUpdate), or (None, why)."""
+    data, why = fetch(source)
+    if data is None:
+        return None, why
+    inform = "PEM" if b"-----BEGIN X509 CRL-----" in data else "DER"
+    rc, out, err = openssl("crl", "-inform", inform, "-noout", "-issuer", "-lastupdate", "-nextupdate",
+                           "-nameopt", "RFC2253", data=data)
+    f = fields(out)
+    last = seconds(f.get("lastUpdate", ""))
+    if rc or last is None:
+        return None, f"not a CRL openssl can read ({(err.strip().splitlines() or [f'exit {rc}'])[-1][:120]})"
+    return {"issuer": f.get("issuer", "?"), "last": last, "next": seconds(f.get("nextUpdate", ""))}, None
+
+
+def cert_manager():
+    """[{"name", "ready", "why", "not_after"}] of cert-manager's Certificates, or (None, why)."""
+    if not os.path.exists(KUBECTL[0]):
+        return None, "microk8s isn't installed"
+    rc, out, err = util.run_read(*KUBECTL, "get", "certificates.cert-manager.io", "-A", "-o", "json", timeout=60)
+    if rc:
+        return None, (err.strip().splitlines() or [f"exit {rc}"])[-1][:160]
+    try:
+        items = json.loads(out).get("items") or []
+    except ValueError:
+        return None, "kubectl: not JSON"
+    found = []
+    for it in items:
+        md, st = it.get("metadata") or {}, it.get("status") or {}
+        ready = next((c for c in st.get("conditions") or [] if c.get("type") == "Ready"), {})
+        try:
+            not_after = datetime.datetime.fromisoformat(st["notAfter"].replace("Z", "+00:00")).timestamp()
+        except (KeyError, ValueError, AttributeError):
+            not_after = None
+        found.append({"name": f"{md.get('namespace')}/{md.get('name')}", "ready": ready.get("status") == "True",
+                      "why": ready.get("reason") or ready.get("message") or "", "not_after": not_after})
+    return found, None
+
+
+def look(cfg, now=None):
+    """[(level, kind, name, text)] for everything [certs] names."""
+    c, now = cfg["certs"], now or time.time()
+    rows = []
+    for pattern in c["files"]:
+        paths = sorted(glob.glob(pattern))
+        if not paths:
+            rows.append((WARN, "cert", pattern, "no file matches"))
+        for path in paths:
+            certs, why = read_certs(path)
+            if why:
+                rows.append((WARN, "cert", path, why))
+                continue
+            for subject, end in certs:
+                left = end - now
+                rows.append((judge(left, cfg), "cert", path,
+                             f"{subject}: until {time.strftime('%Y-%m-%d', time.gmtime(end))} ({days(left)})"))
+    for source in c["crls"]:
+        crl, why = read_crl(source)
+        if why:
+            rows.append((WARN, "crl", source, why))
+            continue
+        age = now - crl["last"]
+        text = f"{crl['issuer']}: signed {days_ago(age)}"
+        if crl["next"] is None:
+            rows.append((WARN, "crl", source, text + "; it names no next update"))
+            continue
+        left = crl["next"] - now
+        text += f", next update {time.strftime('%Y-%m-%d %H:%M', time.gmtime(crl['next']))} UTC ({days(left)})"
+        level = FAIL if left < DAY else WARN if left < c["crl_warn_days"] * DAY else OK
+        if c["crl_max_age_hours"] and age > c["crl_max_age_hours"] * 3600:
+            level = max(level, WARN)
+            text += f"; older than {c['crl_max_age_hours']} h: is whatever signs it still running?"
+        rows.append((level, "crl", source, text))
+    if c["cert_manager"]:
+        found, why = cert_manager()
+        if why:
+            rows.append((WARN, "cert-manager", "Certificates", why))
+        for it in found or []:
+            if not it["ready"]:
+                rows.append((WARN, "cert-manager", it["name"], f"not Ready: {it['why'] or 'no reason given'}"))
+            elif it["not_after"] is not None:
+                left = it["not_after"] - now
+                rows.append((judge(left, cfg), "cert-manager", it["name"],
+                             f"until {time.strftime('%Y-%m-%d', time.gmtime(it['not_after']))} ({days(left)})"))
+    return rows
+
+
+def days_ago(age):
+    if age < 3600:
+        return f"{age / 60:.0f} min ago"
+    return f"{age / 3600:.0f} h ago" if age < 2 * DAY else f"{age / DAY:.0f} days ago"
+
+
+def verdict(cfg, now=None):
+    problem = settings_problem(cfg)
+    if problem:
+        return FAIL, f"fail: {problem}"
+    if not configured(cfg):
+        return OK, "ok: not configured"
+    rows = look(cfg, now)
+    worst = max((r[0] for r in rows), default=OK)
+    bad = [r for r in rows if r[0] == worst and worst != OK]
+    certs = sum(1 for r in rows if r[1] != "crl" and "until " in r[3])
+    crls = sum(1 for r in rows if r[1] == "crl" and "signed " in r[3])
+    count = ", ".join(x for x in (f"{certs} certificate{'' if certs == 1 else 's'}" if certs else "",
+                                  f"{crls} CRL{'' if crls == 1 else 's'}" if crls else "") if x) or "nothing readable"
+    if bad:
+        shown = "; ".join(f"{name}: {text}" for _, _, name, text in bad[:2])
+        more = f" and {len(bad) - 2} more" if len(bad) > 2 else ""
+        return worst, f"{'fail' if worst == FAIL else 'warn'}: {shown}{more} ({count}; sudo hb certs)"
+    return OK, f"ok: {count} in date"
+
+
+def do_status(cfg):
+    rows = look(cfg)
+    if not rows:
+        print("nothing to check")
+    for level, kind, name, text in rows:
+        print(f"{WORD[level]:<5} {kind:<12} {name}")
+        print(f"      {text}")
+    rc, line = verdict(cfg)
+    print(line)
+    return rc
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else "status"
+    if verb in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() != 0:
+        print("error: run with sudo", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    if verb == "check":
+        rc, line = verdict(cfg)
+        print(line)
+        return rc
+    if verb != "status":
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    problem = settings_problem(cfg)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    if not configured(cfg):
+        print("not configured ([certs] names nothing)")
+        return 0
+    return do_status(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
