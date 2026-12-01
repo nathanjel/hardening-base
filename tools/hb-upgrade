@@ -33,6 +33,9 @@ Each night, once:
                               it has unless told), or one release such as "2023.12.20261102"
        upgrade.security_only  only security advisories (--security)
        upgrade.repos          only these repositories, e.g. ["amazonlinux"]; [] = all
+     Then upgrade.extra: for each rule, its packages that are installed take every
+     update from its repository (one with no advisories, such as a COPR: snapd from
+     it, say), in the same step; only those names, so nothing else of it comes in
   3. upgrade.after: for each rule, when one of its packages changed (no packages:
      every night) and its unit was running before: its test, then systemctl
      restart (or its action). One rule per unit. A failing test leaves the unit as it is; the step
@@ -51,7 +54,7 @@ hb check and the digest; with upgrade.force_after_days set it then happens even
 when busy. Fedora release upgrades stay manual.
 
 Config ([upgrade] in hb.toml): enabled, window_end, snaps, refresh_snaps,
-snapshot_days, force_after_days, release, security_only, repos, after, reboot.
+snapshot_days, force_after_days, release, security_only, repos, after, extra, reboot.
 The busy checks read [busy]. With enabled false and snaps
 listed, only the hold is managed: no nightly run, and the snaps refresh when you
 refresh them (sudo snap refresh microk8s), at a moment you choose.
@@ -136,7 +139,7 @@ def settings_problem(cfg):
     for key in ("enabled", "refresh_snaps", "security_only"):
         if not isinstance(u[key], bool):
             return f"upgrade.{key}: true or false, not {u[key]!r}"
-    for key in ("snaps", "repos", "after"):
+    for key in ("snaps", "repos", "after", "extra"):
         if not isinstance(u[key], list):
             return f"upgrade.{key}: a list, not {u[key]!r}"
     for key in ("snapshot_days", "force_after_days"):
@@ -170,6 +173,9 @@ def settings_problem(cfg):
                 return f"{where}: {key} is a list of words"
         if rule.get("test") and not rule["test"][0].startswith("/"):
             return f"{where}: test starts with a full path"
+    problem = dnfrelease.extra_problem(u["extra"])
+    if problem:
+        return problem
     units = [rule["unit"] for rule in u["after"]]
     twice = sorted({x for x in units if units.count(x) > 1})
     if twice:
@@ -340,10 +346,18 @@ def dnf_upgrade(cfg, st):
                          "was_active": was_active}
     save_state(st)
     rc, out, err = util.run(*cmd, timeout=None)        # never kill an RPM transaction halfway
+    failed_in = ""
+    if rc == 0:                                         # then upgrade.extra: every update of its packages
+        names = [n for rule in cfg["upgrade"]["extra"] for n in rule["packages"]]
+        for repo, extra in dnfrelease.extra_commands(cfg, release, dnfrelease.installed(names)):
+            rc, out, err = util.run(*extra, timeout=None)
+            if rc:
+                failed_in = f"from {repo}: "
+                break
     st.pop("dnf_started", None)
     changed = changes(before, packages())
     done = after_steps(cfg, st, changed, was_active)
-    error = "" if rc == 0 else ((err or out).strip().splitlines() or [f"exit {rc}"])[-1][:200]
+    error = "" if rc == 0 else failed_in + ((err or out).strip().splitlines() or [f"exit {rc}"])[-1][:200]
     st["dnf"] = {"at": int(time.time()), "rc": rc, "changed": changed, "error": error, "release": release,
                  "after": done}
     pending = st.get("after_pending", {})
@@ -618,6 +632,8 @@ def do_status(cfg):
     shown = "<the newest release, resolved first>" if cfg["upgrade"]["release"] == "latest" else None
     print("nightly: " + " ".join(nightly_command(cfg, shown)) + (f"; after: {len(cfg['upgrade']['after'])} rule{'s' if len(cfg['upgrade']['after']) != 1 else ''}"
                                                            if cfg["upgrade"]["after"] else ""))
+    for rule in cfg["upgrade"]["extra"]:
+        print(f"then, every update from {rule['repo']}: {' '.join(rule['packages'])} (those installed)")
     st = load_state()
     r = st.get("reboot", {})
     if r.get("rebooted_at"):

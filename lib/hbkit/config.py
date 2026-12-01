@@ -207,6 +207,7 @@ DEFAULTS = {
         "security_only": False,
         "repos": [],
         "after": [],
+        "extra": [],            # [{repo, packages}]: these packages take every update from that repo too
         "reboot": "idle",
     },
     "busy": {

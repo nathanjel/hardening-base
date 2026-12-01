@@ -5,6 +5,7 @@ import copy
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -156,6 +157,9 @@ if a[0] == "wait":
 if a[0] == "exec":
     cmd = a[a.index("LC_ALL=C") + 1:]
     key = cmd[0]
+    if cmd[:3] == ["rpm", "-q", "--qf"] and cmd[3] == "%{NAME}\n":
+        mine = cat("installed-names").split()
+        sys.stdout.write("".join(n + "\n" for n in cmd[4:] if n in mine)); sys.exit(0)
     if cmd[:2] == ["rpm", "-qa"]:
         key = "rpm-qa-after" if has("upgraded") else "rpm-qa"
     elif cmd[:2] == ["dnf", "check"]:
@@ -737,9 +741,9 @@ class UpgradeTest(Base):
             "systemd-run", "--unit=hb-machines-upgrade", "--collect", "--quiet",
             "--description=hb machines: the nightly upgrade", "-p", "Nice=10", "--", "sh", "-c",
             machines.UPGRADE])
-        self.assertEqual(cmd[cmd.index("-c") + 4:], [
+        self.assertEqual([shlex.split(c) for c in cmd[cmd.index("-c") + 4:]], [[
             "dnf", "upgrade", "--refresh", "-y", "--disablerepo=*", "--enablerepo=amazonlinux",
-            "--setopt=amazonlinux.skip_if_unavailable=False", "--releasever=2023.9.20261116", "--security"])
+            "--setopt=amazonlinux.skip_if_unavailable=False", "--releasever=2023.9.20261116", "--security"]])
         pod = next(d for d in self.applied() if d.get("kind") == "Pod")
         self.assertEqual(pod["metadata"]["name"], "upgrade-m1")
         self.assertEqual(pod["spec"]["activeDeadlineSeconds"], machines.UPGRADE_WAIT + 900)
@@ -756,6 +760,27 @@ class UpgradeTest(Base):
         rc, line = machines.verdict(settings())
         self.assertEqual(rc, 0, line)
         self.assertTrue(line.endswith("; reboot waiting: m1"), line)
+
+    def test_extra_rules_follow_the_upgrade(self):
+        cfg = settings()
+        cfg["upgrade"]["extra"] = [{"repo": "copr:example:al2023", "packages": ["snapd", "snap-confine", "btop"]}]
+        self.put("installed-names", "snapd snap-confine")          # btop isn't on the machine
+        rc, out = self.upgrade(cfg=cfg)
+        self.assertEqual(rc, 0, out)
+        cmds = [shlex.split(c) for c in self.started_with()[self.started_with().index("-c") + 4:]]
+        self.assertEqual(len(cmds), 2)
+        self.assertIn("--security", cmds[0])
+        self.assertEqual(cmds[1], ["dnf", "upgrade", "--refresh", "-y", "--disablerepo=*", "--enablerepo=amazonlinux",
+                                   "--setopt=amazonlinux.skip_if_unavailable=False", "--enablerepo=copr:example:al2023",
+                                   "--setopt=copr:example:al2023.skip_if_unavailable=False",
+                                   "--releasever=2023.9.20261116", "snapd", "snap-confine"])
+        self.assertIn("; dnf upgrade", self.up()["command"])
+
+    def test_extra_rules_without_their_packages_add_nothing(self):
+        cfg = settings()
+        cfg["upgrade"]["extra"] = [{"repo": "copr:example:al2023", "packages": ["btop"]}]
+        rc, out = self.upgrade(cfg=cfg)
+        self.assertEqual(len(self.started_with()) - self.started_with().index("-c") - 4, 1)
 
     def test_it_asks_first(self):
         self.answer = False
@@ -795,7 +820,7 @@ class UpgradeTest(Base):
         machines.dnfrelease.resolve = self.real_resolve
         rc, out = self.upgrade()
         self.assertEqual(rc, 0, out)
-        self.assertIn("--releasever=2023.9.20261127", self.started_with())
+        self.assertIn("--releasever=2023.9.20261127", shlex.split(self.started_with()[-1]))
         self.assertIn(["rpm", "-q", "--qf", "%{VERSION}\n", "system-release"], self.execs())
         self.assertTrue(any(e[:2] == ["dnf", "repoquery"] for e in self.execs()))
 
@@ -1321,6 +1346,25 @@ class ScriptTest(unittest.TestCase):
         self.assertEqual(r.returncode, 8, r.stderr)
         self.assertIn("currently used by process", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(d, "log")))     # neither the uid nor the file
+
+    def test_upgrade_runs_each_command_until_one_fails(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        script = machines.UPGRADE.replace(f"d={machines.UPGRADE_DIR}", f"d={d}/up")
+        r = subprocess.run(["sh", "-c", script, "sh", "20261201-014500", "echo one", "exit 3", "echo three"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(f"{d}/up/rc") as f:
+            self.assertEqual(f.read().strip(), "3")
+        with open(f"{d}/up/log") as f:
+            self.assertEqual(f.read(), "one\n")                    # the third never ran
+        with open(f"{d}/up/started") as f:
+            self.assertEqual(f.read().strip(), "20261201-014500")
+        r = subprocess.run(["sh", "-c", script, "sh", "20261201-020000", "echo a", "echo b"], capture_output=True, text=True)
+        with open(f"{d}/up/rc") as f:
+            self.assertEqual(f.read().strip(), "0")
+        with open(f"{d}/up/log") as f:
+            self.assertEqual(f.read(), "a\nb\n")
 
     def test_procs_lists_this_users_processes_with_their_cgroups(self):
         if not shutil.which("pgrep"):

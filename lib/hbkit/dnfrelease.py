@@ -57,3 +57,48 @@ def upgrade_command(cfg, release):
     cmd = ["dnf", "upgrade", "--refresh", "-y", *repo_args(cfg)]
     cmd += [f"--releasever={release}"] if release else []
     return cmd + (["--security"] if cfg["upgrade"]["security_only"] else [])
+
+
+PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*")
+
+
+def extra_problem(extra):
+    """What in upgrade.extra can't be used as written, or None. Each rule: a table with repo (a
+    repository id) and packages (the names that may take every update from it)."""
+    if not isinstance(extra, list):
+        return f"upgrade.extra: a list of tables, not {extra!r}"
+    for i, rule in enumerate(extra):
+        where = f"upgrade.extra[{i}]"
+        if not isinstance(rule, dict) or set(rule) != {"repo", "packages"}:
+            return f"{where}: a table of repo and packages"
+        if not isinstance(rule["repo"], str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", rule["repo"]):
+            return f"{where}: repo {rule['repo']!r} is not a repository id"
+        names = rule["packages"]
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) and PACKAGE.fullmatch(n) for n in names):
+            return f"{where}: packages is a list of package names (at least one)"
+    return None
+
+
+def installed(names, run=None):
+    """The names of these packages that are installed, from rpm (run: as resolve's)."""
+    if not names:
+        return set()
+    rc, out, _ = (run or util.run)("rpm", "-q", "--qf", "%{NAME}\n", *names)
+    return {line.strip() for line in out.splitlines()} & set(names)
+
+
+def extra_commands(cfg, release, have):
+    """[(repo, the dnf upgrade)] for upgrade.extra: per rule, its packages that are installed (have)
+    take every update from its repository. Every one, not only security ones: a repository such as a
+    COPR publishes no advisories. Only those names, so nothing else of it comes in; upgrade.repos
+    stay enabled for what they need. A rule with none of its packages installed is left out."""
+    out = []
+    for rule in cfg["upgrade"]["extra"]:
+        names = [n for n in rule["packages"] if n in have]
+        if not names:
+            continue
+        repo = rule["repo"]
+        out.append((repo, ["dnf", "upgrade", "--refresh", "-y", *repo_args(cfg), f"--enablerepo={repo}",
+                           f"--setopt={repo}.skip_if_unavailable=False", *([f"--releasever={release}"] if release else []),
+                           *names]))
+    return out

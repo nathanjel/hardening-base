@@ -44,10 +44,15 @@ class Fake:
         self.rpm_after = ["bash.x86_64 5.2-2", "kernel-core.x86_64 7.2.14-200"]
         self.release, self.newest, self.repoquery_rc = "2023.12.20261102", "2023.12.20261116", 0
         self.active, self.tests, self.kw, self.check_rc = set(), {}, [], 0
+        self.installed_names, self.extra_rc = {"snapd", "snap-confine"}, 0
 
     def __call__(self, *cmd, **kw):
         self.calls.append(cmd)
         self.kw.append((cmd, kw))
+        if cmd[:4] == ("rpm", "-q", "--qf", "%{NAME}\n"):             # which of these are installed
+            return 0, "".join(n + "\n" for n in cmd[4:] if n in self.installed_names), ""
+        if cmd[:3] == ("dnf", "upgrade", "--refresh") and any(a.startswith("--enablerepo=copr") for a in cmd):
+            return self.extra_rc, "", "Error: Failed to download metadata for repo 'copr:example:al2023'" if self.extra_rc else ""
         if cmd[:2] == ("rpm", "-q") and cmd[-1] == "system-release":
             return 0, self.release + "\n", ""
         if cmd[:2] == ("dnf", "repoquery"):                     # dnf 4 prints its own newline after --qf
@@ -287,6 +292,42 @@ class AmazonLinuxUpgradeTest(unittest.TestCase):
             vrc, line = up.verdict(cfg(**self.AL))
             self.assertEqual(vrc, 2)
             self.assertIn(text, line)
+
+    def test_extra_rules_take_every_update_of_their_packages(self):
+        self.fake.restart = 0
+        extra = [{"repo": "copr:example:al2023", "packages": ["snapd", "snap-confine", "btop"]}]
+        self.assertEqual(up.do_run(cfg(**dict(self.AL, extra=extra)), now=NIGHT), 0)
+        upgrades = [c for c in self.fake.calls if c[:2] == ("dnf", "upgrade")]
+        self.assertEqual(len(upgrades), 2)
+        self.assertIn("--security", upgrades[0])
+        self.assertEqual(upgrades[1], ("dnf", "upgrade", "--refresh", "-y", "--disablerepo=*", "--enablerepo=amazonlinux",
+                                       "--setopt=amazonlinux.skip_if_unavailable=False", "--enablerepo=copr:example:al2023",
+                                       "--setopt=copr:example:al2023.skip_if_unavailable=False",
+                                       "--releasever=2023.12.20261116", "snapd", "snap-confine"))   # btop isn't installed
+        self.assertNotIn("--security", upgrades[1])
+
+    def test_a_failed_extra_rule_fails_the_night(self):
+        self.fake.restart, self.fake.extra_rc = 0, 1
+        extra = [{"repo": "copr:example:al2023", "packages": ["snapd"]}]
+        self.assertEqual(up.do_run(cfg(**dict(self.AL, extra=extra)), now=NIGHT), 2)
+        d = up.load_state()["dnf"]
+        self.assertEqual(d["rc"], 1)
+        self.assertEqual(d["error"], "from copr:example:al2023: Error: Failed to download metadata for repo 'copr:example:al2023'")
+        self.assertEqual(up.verdict(cfg(**dict(self.AL, extra=extra)))[0], 2)
+
+    def test_no_extra_after_a_failed_upgrade(self):
+        self.fake.restart, self.fake.dnf_rc = 0, 1
+        extra = [{"repo": "copr:example:al2023", "packages": ["snapd"]}]
+        up.do_run(cfg(**dict(self.AL, extra=extra)), now=NIGHT)
+        self.assertEqual(len([c for c in self.fake.calls if c[:2] == ("dnf", "upgrade")]), 1)
+
+    def test_extra_settings(self):
+        for extra, word in (("copr", "a list"), ([{"repo": "copr:x"}], "repo and packages"),
+                            ([{"repo": "copr x", "packages": ["snapd"]}], "repository id"),
+                            ([{"repo": "copr:x", "packages": []}], "package names"),
+                            ([{"repo": "copr:x", "packages": ["snapd; rm"]}], "package names")):
+            self.assertIn(word, up.settings_problem(cfg(**dict(self.AL, extra=extra))) or "", extra)
+        self.assertIsNone(up.settings_problem(cfg(**dict(self.AL, extra=[{"repo": "copr:x:y", "packages": ["snapd"]}]))))
 
     def test_a_pinned_release_is_used_as_it_is(self):
         self.fake.restart = 0

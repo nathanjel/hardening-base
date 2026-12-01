@@ -45,7 +45,8 @@ it runs through the pod too; this host's own Node is never touched.
 
 The upgrade is hb upgrade's: dnf upgrade --refresh -y with upgrade.repos, upgrade.security_only
 and upgrade.release, which the machine resolves itself ("latest": the newest release, against its
-own installed one; never another major version). It runs on the machine as a systemd unit of its
+own installed one; never another major version), then upgrade.extra's rules for the packages of
+them the machine has (every update of those from their repository, snapd from a COPR, say). It runs on the machine as a systemd unit of its
 own (hb-machines-upgrade, a transient one), so neither the pod nor hb ending can stop an RPM
 transaction halfway; the unit keeps its exit code and log in /var/lib/hb/upgrade on the machine.
 hb waits for it (UPGRADE_WAIT at most; a later run collects one that took longer), lists what
@@ -99,6 +100,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import sys
 import time
 
@@ -665,16 +667,20 @@ def do_plan(cfg, apply=False, yes=False):
 
 # --- the upgrade ------------------------------------------------------------------------------
 
-# Run on the machine by its unit: started (the run's id), then the command, its output in log and
-# its exit code in rc (written last, in one step: an rc file means the command ended).
+# Run on the machine by its unit: started (the run's id), then each command (one argument each,
+# shell-quoted by hb) in turn until one fails, their output in log and the exit code in rc
+# (written last, in one step: an rc file means the commands ended).
 UPGRADE = """# hb: upgrade
 d=%s
 mkdir -p "$d" && chmod 700 "$d" || exit 1
 rm -f "$d/rc" "$d/log"
 echo "$1" > "$d/started"
 shift
-"$@" > "$d/log" 2>&1
-echo $? > "$d/rc.new" && mv "$d/rc.new" "$d/rc"
+rc=0
+for c in "$@"; do
+  sh -c "$c" >> "$d/log" 2>&1 || { rc=$?; break; }
+done
+echo $rc > "$d/rc.new" && mv "$d/rc.new" "$d/rc"
 """ % UPGRADE_DIR
 UPGRADE_STATE = """# hb: upgrade-state
 d=%s
@@ -785,14 +791,16 @@ def upgrade_one(cfg, node, pod, up, save):
         up.update(state="failed", finished=now, why=why)
         return
     before = packages(pod)
-    cmd = dnfrelease.upgrade_command(cfg, release)
+    names = [n for rule in cfg["upgrade"]["extra"] for n in rule["packages"]]
+    have = dnfrelease.installed(names, run=machine_runner(pod))
+    cmds = [dnfrelease.upgrade_command(cfg, release)] + [c for _, c in dnfrelease.extra_commands(cfg, release, have)]
     rc, _, err = on_machine(pod, "systemd-run", f"--unit={UPGRADE_UNIT}", "--collect", "--quiet",
                             "--description=hb machines: the nightly upgrade", "-p", "Nice=10",
-                            "--", "sh", "-c", UPGRADE, "sh", run_id, *cmd, read=False)
+                            "--", "sh", "-c", UPGRADE, "sh", run_id, *(shlex.join(c) for c in cmds), read=False)
     if rc:
         up.update(state="failed", finished=int(time.time()), why=f"systemd-run: {why_not(rc, err)}")
         return
-    up.update(state="running", command=" ".join(cmd))
+    up.update(state="running", command="; ".join(shlex.join(c) for c in cmds))
     up["before"] = before                    # for a later run, should this one stop waiting
     save()
     deadline = time.time() + UPGRADE_WAIT

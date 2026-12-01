@@ -44,7 +44,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-ssh` | who may log in and how: root-owned keys from `hb.toml`, one allowed group, key plus code from the internet and key only over WireGuard; applied with a revert timer, and checked against what sshd itself says it would do (`sshd -T`) |
 | `hb-totp` | the code behind the key: RFC 6238 codes from an authenticator app and single-use recovery codes, checked by PAM through `pam_exec` |
 | `hb-webshell` | your shell (tmux) in a browser: over WireGuard always, from the internet only for a window you open (`hb webshell open 2h`); own password and code, rate limits, stdlib daemon, pinned xterm.js |
-| `hb-upgrade` | nightly dnf upgrade and held snap refresh, a pre-upgrade snapshot, a reboot only when needed and nobody is working (`busy.d`) |
+| `hb-upgrade` | nightly dnf upgrade (security only and one repository if you like, plus named packages from another, such as snapd from a COPR) and held snap refresh, a pre-upgrade snapshot, a reboot only when needed and nobody is working (`busy.d`) |
 | `hb-digest` | the morning summary: last night's upgrade, backup and cleanup, what changed on the box, warnings, dated reminders; one line in the banner |
 | `hb-share` | Windows drive letters over WireGuard: Samba on the tunnel interface only, SMB 3.1.1 with signing, one user |
 | `hb-breakglass` | a rescue account and a printable kit for one trusted person: passphrase-protected key, recovery codes, console password, its own restic key; logging in to it sends an SMS |
