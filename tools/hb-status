@@ -14,7 +14,12 @@ other tool counts as one line. What gets passed to hb-notify:
   warn  when a check that was ok starts warning (banner only)
   info  when a check that warned or failed is ok again
 The banner lives in /run/motd.d/hb, which sshd shows at login (pam_motd).
+
+Each day's checks are tallied in /var/lib/hb/status/days/<date>.json (35 days kept): how many
+refreshes ran, and for each check how often it was ok, warned or failed, its worst detail and its
+last one. hb audit keeps them for its monthly evidence.
 """
+import datetime
 import os
 import sys
 import time
@@ -28,6 +33,8 @@ LEVEL_OF = {"ok": "ok", "warn": "warn", "fail": "fail", "FAIL": "fail", "skip": 
 STALE_MINUTES = 60
 EVENT_HOURS = 72
 DIGEST_HOURS = 36
+DAYS_KEPT = 35
+RANK = {"skip": 0, "ok": 1, "warn": 2, "fail": 3}
 
 
 def cache_path():
@@ -74,6 +81,37 @@ def collect():
     return results
 
 
+def days_dir():
+    return os.path.join(util.state_dir("status"), "days")
+
+
+def tally_day(checks, now):
+    """Add one refresh's results to today's tally; old days go after DAYS_KEPT."""
+    d = days_dir()
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    today = datetime.date.fromtimestamp(now)
+    path = os.path.join(d, f"{today.isoformat()}.json")
+    day = util.read_json(path, None)
+    if not isinstance(day, dict) or not isinstance(day.get("checks"), dict):
+        day = {"day": today.isoformat(), "runs": 0, "first": now, "checks": {}}
+    day["runs"] = day.get("runs", 0) + 1
+    day["last"] = now
+    for key, (level, detail) in checks.items():
+        c = day["checks"].setdefault(key, {"ok": 0, "warn": 0, "fail": 0, "skip": 0, "worst": "skip", "worst_detail": ""})
+        c[level] = c.get(level, 0) + 1
+        if RANK.get(level, 0) > RANK.get(c["worst"], 0):
+            c["worst"], c["worst_detail"], c["worst_at"] = level, detail, now
+        c["last"], c["last_detail"] = level, detail
+    util.write_json(path, day)
+    oldest = (today - datetime.timedelta(days=DAYS_KEPT)).isoformat()
+    for name in os.listdir(d):
+        if name.endswith(".json") and name[:10] < oldest:
+            try:
+                os.unlink(os.path.join(d, name))
+            except OSError:
+                pass
+
+
 def notify(level, key, text):
     util.run(util.HB, "notify", "send", level, key, text, timeout=120)
 
@@ -82,7 +120,12 @@ def refresh():
     now = int(time.time())
     old = util.read_json(cache_path(), {}).get("checks", {})
     new = {}
-    for key, (level, detail) in collect().items():
+    results = collect()
+    try:
+        tally_day(results, now)
+    except OSError as e:
+        print(f"warning: today's tally: {e}", file=sys.stderr)
+    for key, (level, detail) in results.items():
         prev = old.get(key, {"level": "ok", "since": now, "notified": False})
         same = prev["level"] == level
         entry = {"level": level, "detail": detail, "since": prev["since"] if same else now,

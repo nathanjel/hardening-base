@@ -57,6 +57,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-status` | runs every check every 15 minutes, writes the login banner, passes changes to hb-notify |
 | `hb-notify` | events for the banner; failures also as SMS through any command you name (rate-limited), with a second route for when the first is down (`hooks/sms-supervoip`) |
 | `hb-alerts` | mdadm and smartd report through hb-notify, no mail server needed |
+| `hb-audit` | monthly evidence for an auditor: logins, sudo, refused access, bans, boots, every hb job's result and each check's day noted every 6 hours (the journal doesn't keep a month), then sealed on the 1st into a report by area with ISO/IEC 27001:2022 Annex A controls named; each report holds the hash of the one before |
 | `hb-backup` | restic from a read-only btrfs snapshot, plus a state dump for rebuilding; each run notes what it covered (missing paths, live reads, mounts and subvolumes left out) |
 | `hb-dump` | the cluster's databases dumped by their own tools before each backup: every running container from the images `backup.dumps` names, on any node, and with `each` every database in it, one file each; a dump that fails shows in the check, and so does a database container no rule covers |
 | `hb-restore` | files back from the backup (into a folder, or over the live ones after a yes), and a quarterly drill that restores a random sample and compares it byte for byte with the live files, and loads the Postgres dumps `restore.dumps` names into a throwaway Postgres; every drill's result is kept |

@@ -228,6 +228,12 @@ DEFAULTS = {
         "crl_max_age_hours": 0,  # a CRL signed longer ago than this warns (its signer stopped); 0: off
         "cert_manager": False,  # cert-manager's Certificates in the cluster (microk8s)
     },
+    "audit": {
+        "enabled": False,
+        "controls": "iso27001",  # name ISO/IEC 27001:2022 Annex A controls in the report; "" leaves them out
+        "keep_days": 400,        # day records kept (a month's report needs its days; a year and a bit)
+        "title": "",             # the report's heading; empty: the host name
+    },
     "integrity": {
         "enabled": False,
         "allow": ["/boot/efi", "/boot/efi/*"],   # globs: files known to differ (vfat keeps no modes)

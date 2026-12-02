@@ -73,6 +73,15 @@ crl_warn_days = 3             # less than this to a CRL's next update warns; les
 crl_max_age_hours = 0         # a CRL signed longer ago than this warns (whatever signs it stopped); 0: off
 cert_manager = false          # cert-manager's Certificates in the cluster (microk8s): not Ready, or expiring
 
+[audit]
+# hb audit: evidence for an auditor. Every 6 hours (hb-audit.timer) it notes the day's facts (logins,
+# sudo, refused access, bans, boots, hb's jobs, each check's day); on the 1st it seals last month's
+# report in /var/lib/hb/audit/<YYYY-MM>.md. hb audit report shows this month so far.
+enabled = false
+controls = "iso27001"         # name ISO/IEC 27001:2022 Annex A controls; "" leaves them out
+keep_days = 400               # day records kept
+title = ""                    # the report's heading; empty: the host name
+
 [integrity]
 # hb integrity: every installed program and library checked against its package (rpm -Va, or dpkg
 # --verify), nightly (hb-integrity.timer, 02:30). A changed one fails, a missing one warns.

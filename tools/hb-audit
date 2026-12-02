@@ -1,0 +1,881 @@
+#!/usr/bin/python3 -IB
+"""hb-audit — evidence, month by month: what hb did and saw on this box, written for an auditor.
+
+  hb audit [show] [YYYY-MM]   a sealed month's report (default: the latest)
+  hb audit report [YYYY-MM]   a month's report as it stands now (default: this month so far);
+                              writes nothing
+  hb audit run                note the facts of yesterday and of today so far, then seal last
+                              month's report if it isn't yet (hb-audit.timer, every 6 hours)
+  hb audit check              one-line verdict: days noted, months sealed, the chain intact
+
+Why every day: the sources don't keep a month. The journal is capped by size, and a busy box
+fills it in weeks; backups prune their daily snapshots; fail2ban forgets a ban after a day; hb's
+tools keep their last result. So each run notes, per day, in /var/lib/hb/audit/days/<date>.json:
+
+  logins       every accepted SSH login: account, method, address, the key's fingerprint
+  sudo         every sudo use by a person (root's own are programs'): as whom, the command,
+               and refusals
+  refused      SSH attempts refused: per kind, the addresses, and existing accounts tried
+  bans         addresses fail2ban banned (its database)
+  boots        when the box started
+  jobs         every run of an hb-* service and its result (the journal's record of it)
+  checks       hb-status's tally: how often each check was ok, warned or failed, its worst
+  events       what hb notify recorded (alerts sent)
+  upgrade      the night's upgrade: packages changed, a failure, a reboot (hb upgrade's state)
+  machines     the worker machines' upgrades and reboots (hb machines' state)
+
+A run merges what it finds with what the day already holds, so a source that has since lost
+lines never shrinks a day. Days are kept audit.keep_days.
+
+On the 1st the run seals the month before: /var/lib/hb/audit/<YYYY-MM>.md, written once. Its
+sections follow the areas an ISO/IEC 27001:2022 audit asks about, with the Annex A controls
+named (audit.controls = "" leaves them out): patching, worker machines, backups and restore
+drills, monitoring, logins, privileged use, refused access, configuration changes (hb inventory's
+drift), package integrity, readable secrets, certificates, and the state at the end of the month
+(accounts, SSH keys, TOTP, sshd's authentication settings, listening sockets). Each report
+names the sha256 of the one before; check fails when a sealed report no longer matches the next
+one's record of it. The reports are facts, counted from these sources; what they mean is for
+the reader.
+
+Config ([audit] in hb.toml): enabled, controls ("iso27001" or ""), keep_days, title.
+"""
+import collections
+import datetime
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import config, util  # noqa: E402
+
+JOB_DONE = "39f53479d3a045ac8e11786248231fbf"       # systemd: a start job finished (JOB_RESULT done)
+JOB_FAILED = "be02cf6855d2428ba40df7e9d022f03d"     # systemd: a start job failed
+STARTUP = "b07a249cd024414a82dd00cd181378ff"        # systemd: the system finished starting
+SSHD = ("sshd", "sshd-session")                     # OpenSSH 9.8+ logs as sshd-session
+F2B_DB = "/var/lib/fail2ban/fail2ban.sqlite3"
+JOURNAL_SECONDS = 600
+MISSING_DAYS_WARN = 2
+SEAL_GRACE_DAYS = 2
+
+# Areas of the report, and the ISO/IEC 27001:2022 Annex A controls each speaks to.
+CONTROLS = {
+    "patching": "8.8", "machines": "8.8", "backups": "8.13, 5.30", "monitoring": "8.15, 8.16",
+    "logins": "5.17, 8.5", "privileged": "8.2", "refused": "8.20, 8.16", "changes": "8.9, 8.32",
+    "integrity": "8.7, 8.19", "secrets": "5.17, 8.3", "certificates": "8.24", "state": "5.15, 5.18, 8.5",
+}
+TITLES = {
+    "patching": "Patching", "machines": "Worker machines", "backups": "Backups and restore drills",
+    "monitoring": "Monitoring", "logins": "Logins", "privileged": "Privileged use", "refused": "Refused access",
+    "changes": "Configuration changes", "integrity": "Package integrity", "secrets": "Readable secrets",
+    "certificates": "Certificates", "state": "State at the end of the month",
+}
+LOGIN = re.compile(r"^Accepted (\S+) for (\S+) from (\S+) port \d+ \S+(?:: (.+))?$")
+REFUSED = [
+    ("invalid user", re.compile(r"^Invalid user (\S*) from (\S+)")),
+    ("not allowed", re.compile(r"^User (\S+) from (\S+) not allowed because")),
+    ("failed", re.compile(r"^Failed \S+ for (?:invalid user )?(\S+) from (\S+) port")),
+    ("too many tries", re.compile(r"^error: maximum authentication attempts exceeded for (?:invalid user )?(\S+) from (\S+)")),
+]
+SUDO = re.compile(r"^\s*(\S+) : (?:(.*?) ; )?TTY=.*? ; (?:PWD=.*? ; )?USER=(\S+) ; (?:.*? ; )?COMMAND=(.*)$")
+
+
+# --- settings, paths, days --------------------------------------------------------------------
+
+def settings_problem(cfg):
+    a = cfg["audit"]
+    if not isinstance(a["enabled"], bool):
+        return f"audit.enabled {a['enabled']!r} must be true or false"
+    if a["controls"] not in ("iso27001", ""):
+        return f'audit.controls {a["controls"]!r} must be "iso27001" or ""'
+    if not isinstance(a["keep_days"], int) or isinstance(a["keep_days"], bool) or a["keep_days"] < 62:
+        return "audit.keep_days must be a whole number, 62 or more (a month's report needs its days)"
+    if not isinstance(a["title"], str):
+        return "audit.title must be text"
+    return None
+
+
+def adir():
+    return util.state_dir("audit")
+
+
+def days_dir():
+    d = os.path.join(adir(), "days")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def day_path(day):
+    return os.path.join(days_dir(), f"{day.isoformat()}.json")
+
+
+def report_path(month):
+    return os.path.join(adir(), f"{month}.md")
+
+
+def bounds(day):
+    """(start, end) of a local calendar day, as epoch seconds."""
+    start = datetime.datetime.combine(day, datetime.time())
+    return int(start.timestamp()), int((start + datetime.timedelta(days=1)).timestamp())
+
+
+def month_days(month):
+    y, m = map(int, month.split("-"))
+    d = datetime.date(y, m, 1)
+    out = []
+    while d.month == m:
+        out.append(d)
+        d += datetime.timedelta(days=1)
+    return out
+
+
+def prev_month(month):
+    y, m = map(int, month.split("-"))
+    return f"{y - 1}-12" if m == 1 else f"{y}-{m - 1:02d}"
+
+
+def valid_month(text):
+    return bool(re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", text or ""))
+
+
+# --- sources ------------------------------------------------------------------------------------
+
+def journal(since, until, *matches, fields=("MESSAGE",)):
+    """Journal entries between two epoch times matching journalctl's field matches (the same
+    field given twice is either), as dicts with "ts" (seconds) and the fields asked for."""
+    cmd = ["journalctl", "-q", "--no-pager", "-o", "json", "--output-fields=" + ",".join(fields),
+           f"--since=@{since}", f"--until=@{until}", *matches]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=JOURNAL_SECONDS)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode not in (0, 1):
+        return None
+    out = []
+    for raw in p.stdout.splitlines():
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        for k, v in list(e.items()):
+            if isinstance(v, list):                         # binary fields come as byte lists
+                e[k] = bytes(x for x in v if isinstance(x, int)).decode("utf-8", "replace")
+        try:
+            e["ts"] = int(e.get("__REALTIME_TIMESTAMP", "0")) // 1_000_000
+        except ValueError:
+            continue
+        out.append(e)
+    return out
+
+
+def logins_and_refused(entries):
+    logins, refused, addresses, accounts = [], collections.Counter(), set(), collections.Counter()
+    known = known_accounts()
+    for e in entries:
+        msg = e.get("MESSAGE", "")
+        m = LOGIN.match(msg)
+        if m:
+            method, user, addr, key = m.groups()
+            item = {"ts": e["ts"], "user": user, "method": method, "from": addr}
+            if key and method == "publickey":
+                item["key"] = key.strip()
+            logins.append(item)
+            continue
+        for kind, rx in REFUSED:
+            m = rx.match(msg)
+            if m:
+                user, addr = m.groups()
+                refused[kind] += 1
+                addresses.add(addr)
+                if user in known:
+                    accounts[user] += 1
+                break
+    return logins, {"kinds": dict(refused), "addresses": sorted(addresses), "accounts": dict(accounts)}
+
+
+def known_accounts():
+    try:
+        with open("/etc/passwd") as f:
+            return {line.split(":", 1)[0] for line in f if ":" in line}
+    except OSError:
+        return set()
+
+
+def sudo_uses(entries):
+    out = []
+    for e in entries:
+        msg = e.get("MESSAGE", "")
+        if "(command continued)" in msg:
+            continue
+        m = SUDO.match(msg)
+        if not m:
+            continue
+        user, reason, as_user, command = m.groups()
+        if user == "root":                                  # root's own sudo: programs (snap, ...)
+            continue
+        out.append({"ts": e["ts"], "user": user, "as": as_user, "command": command[:200], "refused": reason or ""})
+    return out
+
+
+def bans(start, end):
+    """Addresses fail2ban banned in [start, end), from its database; None if it can't be read."""
+    if not os.path.exists(F2B_DB):
+        return None
+    try:
+        import sqlite3
+        db = sqlite3.connect(f"file:{F2B_DB}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = db.execute("SELECT jail, ip, timeofban FROM bans WHERE timeofban >= ? AND timeofban < ?",
+                              (start, end)).fetchall()
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001  (sqlite3 missing, the database locked or of another shape)
+        return None
+    return [{"ts": int(t), "jail": j, "ip": ip} for j, ip, t in rows]
+
+
+def jobs(entries):
+    out = []
+    for e in entries:
+        unit = e.get("UNIT", "")
+        if unit.startswith("hb-") and unit.endswith(".service"):
+            out.append({"ts": e["ts"], "unit": unit[:-8], "result": e.get("JOB_RESULT", "?")})
+    return out
+
+
+def upgrade_facts(start, end):
+    st = util.read_json(os.path.join(util.STATE, "upgrade", "state.json"), {})
+    out = []
+    dnf = st.get("dnf") if isinstance(st, dict) else None
+    if isinstance(dnf, dict) and start <= dnf.get("at", 0) < end:
+        ch = dnf.get("changed") or []
+        out.append({"ts": dnf["at"], "what": "upgrade", "rc": dnf.get("rc"), "changed": len(ch) if isinstance(ch, list) else ch,
+                    "error": dnf.get("error") or ""})
+    rb = st.get("reboot") if isinstance(st, dict) else None
+    if isinstance(rb, dict) and start <= rb.get("rebooted_at", 0) < end:
+        out.append({"ts": rb["rebooted_at"], "what": "reboot", "from_kernel": rb.get("from_kernel", ""),
+                    "why": rb.get("why", "")})
+    return out
+
+
+def machine_facts(start, end):
+    st = util.read_json(os.path.join(util.STATE, "machines", "state.json"), {})
+    if not isinstance(st, dict):
+        return []
+    out = []
+    for name, up in (st.get("upgrades") or {}).items():
+        at = up.get("finished") or up.get("started") or 0
+        if start <= at < end and up.get("state") in ("done", "failed", "unfinished"):
+            out.append({"ts": at, "machine": name, "what": "upgrade", "state": up["state"],
+                        "changed": up.get("changed"), "why": up.get("why", "")})
+    for name, rb in (st.get("reboots") or {}).items():
+        if start <= rb.get("at", 0) < end and rb.get("state") in ("back", "not back", "failed"):
+            out.append({"ts": rb["at"], "machine": name, "what": "reboot", "state": rb["state"],
+                        "from_kernel": rb.get("from_kernel", ""), "to_kernel": rb.get("to_kernel", ""),
+                        "why": rb.get("why", "")})
+    return out
+
+
+def status_day(day):
+    return util.read_json(os.path.join(util.STATE, "status", "days", f"{day.isoformat()}.json"), None)
+
+
+def gather(day):
+    """What the sources say about one day now; a source that couldn't be read is named in
+    "unread" and left out."""
+    start, end = bounds(day)
+    end = min(end, int(time.time()))
+    rec, unread = {"day": day.isoformat()}, []
+    ssh = journal(start, end, *[f"SYSLOG_IDENTIFIER={n}" for n in SSHD])
+    if ssh is None:
+        unread.append("journal (sshd)")
+    else:
+        rec["logins"], rec["refused"] = logins_and_refused(ssh)
+    su = journal(start, end, "SYSLOG_IDENTIFIER=sudo")
+    if su is None:
+        unread.append("journal (sudo)")
+    else:
+        rec["sudo"] = sudo_uses(su)
+    sd = journal(start, end, "_PID=1", f"MESSAGE_ID={JOB_DONE}", f"MESSAGE_ID={JOB_FAILED}", f"MESSAGE_ID={STARTUP}",
+                 fields=("MESSAGE_ID", "UNIT", "JOB_RESULT"))
+    if sd is None:
+        unread.append("journal (systemd)")
+    else:
+        rec["jobs"] = jobs([e for e in sd if e.get("MESSAGE_ID") in (JOB_DONE, JOB_FAILED)])
+        rec["boots"] = sorted(e["ts"] for e in sd if e.get("MESSAGE_ID") == STARTUP)
+    b = bans(start, end)
+    if b is not None:
+        rec["bans"] = b
+    rec["events"] = [e for e in util.read_events() if start <= e.get("ts", 0) < end]
+    rec["upgrade"] = upgrade_facts(start, end)
+    rec["machines"] = machine_facts(start, end)
+    sd = status_day(day)
+    if isinstance(sd, dict):
+        rec["checks"] = sd
+    rec["unread"] = unread
+    return rec
+
+
+def _key(item):
+    return json.dumps(item, sort_keys=True)
+
+
+def merge(old, new):
+    """A day record from what it held and what the sources say now: lists are united, the refused
+    counts take the larger, hb-status's tally the newer (it only grows)."""
+    if not isinstance(old, dict):
+        old = {}
+    out = {"day": new["day"]}
+    for k in ("logins", "sudo", "jobs", "bans", "events", "upgrade", "machines"):
+        if k in old or k in new:
+            seen = {_key(i): i for i in (old.get(k) or []) + (new.get(k) or [])}
+            out[k] = sorted(seen.values(), key=lambda i: (i.get("ts", 0), _key(i)))
+    if "boots" in old or "boots" in new:
+        out["boots"] = sorted(set(old.get("boots") or []) | set(new.get("boots") or []))
+    if "refused" in old or "refused" in new:
+        o, n = old.get("refused") or {}, new.get("refused") or {}
+        kinds = {k: max((o.get("kinds") or {}).get(k, 0), (n.get("kinds") or {}).get(k, 0))
+                 for k in set(o.get("kinds") or {}) | set(n.get("kinds") or {})}
+        accts = {k: max((o.get("accounts") or {}).get(k, 0), (n.get("accounts") or {}).get(k, 0))
+                 for k in set(o.get("accounts") or {}) | set(n.get("accounts") or {})}
+        out["refused"] = {"kinds": kinds, "addresses": sorted(set(o.get("addresses") or []) | set(n.get("addresses") or [])),
+                          "accounts": accts}
+    oc, nc = old.get("checks"), new.get("checks")
+    out["checks"] = nc if isinstance(nc, dict) and (not isinstance(oc, dict) or nc.get("runs", 0) >= oc.get("runs", 0)) else oc
+    if out["checks"] is None:
+        del out["checks"]
+    out["unread"] = new.get("unread", [])
+    out["noted"] = int(time.time())
+    return out
+
+
+def note(day):
+    path = day_path(day)
+    rec = merge(util.read_json(path, None), gather(day))
+    util.write_json(path, rec)
+    return rec
+
+
+def prune(cfg, today):
+    oldest = (today - datetime.timedelta(days=cfg["audit"]["keep_days"])).isoformat()
+    for name in os.listdir(days_dir()):
+        if name.endswith(".json") and name[:10] < oldest:
+            try:
+                os.unlink(os.path.join(days_dir(), name))
+            except OSError:
+                pass
+
+
+# --- the report ---------------------------------------------------------------------------------
+
+def load_days(month):
+    days, missing = [], []
+    for d in month_days(month):
+        if d > datetime.date.today():
+            break
+        rec = util.read_json(day_path(d), None)
+        (days if isinstance(rec, dict) else missing).append(rec if isinstance(rec, dict) else d.isoformat())
+    return days, missing
+
+
+def n(count, word, plural=None):
+    return f"{count:,} {word if count == 1 else (plural or word + 's')}"
+
+
+def dt(ts, fmt="%d %b %H:%M"):
+    return datetime.datetime.fromtimestamp(ts).strftime(fmt)
+
+
+def heading(cfg, area):
+    c = CONTROLS[area] if cfg["audit"]["controls"] == "iso27001" else ""
+    return f"## {TITLES[area]}" + (f" (Annex A {c})" if c else "")
+
+
+def table(header, rows):
+    if not rows:
+        return []
+    out = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    for r in rows:
+        out.append("| " + " | ".join(str(x).replace("|", "\\|").replace("\n", " ") for x in r) + " |")
+    return out
+
+
+def check_days(days, key):
+    """For one hb check: (days seen, days not ok as [(day, level, detail)], its last detail)."""
+    seen, bad, last = 0, [], ""
+    for d in days:
+        c = ((d.get("checks") or {}).get("checks") or {}).get(key)
+        if not c:
+            continue
+        seen += 1
+        if c.get("worst") in ("warn", "fail"):
+            bad.append((d["day"], c["worst"], c.get("worst_detail", "")))
+        last = c.get("last_detail", last)
+    return seen, bad, last
+
+
+def check_summary(days, key):
+    seen, bad, last = check_days(days, key)
+    if not seen:
+        return "not checked (hb-status kept no tally)"
+    fails = [b for b in bad if b[1] == "fail"]
+    text = f"checked on {n(seen, 'day')}"
+    if fails:
+        text += f"; failed on {n(len(fails), 'day')}"
+    warns = [b for b in bad if b[1] == "warn"]
+    if warns:
+        text += f"; warned on {n(len(warns), 'day')}"
+    if not bad:
+        text += ", ok throughout"
+    return text + (f". At the end: {last}" if last else "")
+
+
+def drift_in(start, end):
+    out = []
+    try:
+        with open(os.path.join(util.STATE, "inventory", "drift.jsonl")) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if start <= e.get("ts", 0) < end:
+                    out.append(e)
+    except OSError:
+        return None
+    return out
+
+
+def drills_in(start, end):
+    out = []
+    try:
+        with open(os.path.join(util.STATE, "restore", "drills.jsonl")) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if start <= e.get("ts", 0) < end:
+                    out.append(e)
+    except OSError:
+        pass
+    return out
+
+
+def dump_text(name):
+    try:
+        with open(os.path.join(util.STATE, "state", name)) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def sshd_settings():
+    rc, out, _ = util.run("sshd", "-T", timeout=30)
+    if rc:
+        return None
+    want = ("authenticationmethods", "permitrootlogin", "passwordauthentication", "kbdinteractiveauthentication",
+            "pubkeyauthentication", "maxauthtries", "allowgroups", "allowusers")
+    return [line for line in out.splitlines() if line.split(" ", 1)[0] in want]
+
+
+def totp_users():
+    try:
+        return sorted(os.listdir("/etc/hb/secrets/totp"))
+    except OSError:
+        return None
+
+
+def code_fingerprint():
+    """A short sha256 over hb's own code (hb, tools, lib, busy.d, hooks, units): which code
+    wrote the report, without git (the installed copy has none)."""
+    h = hashlib.sha256()
+    root = util.HB_ROOT
+    files = [os.path.join(root, "hb")]
+    for sub in ("tools", "lib", "busy.d", "hooks", "units"):
+        for dirpath, dirnames, names in os.walk(os.path.join(root, sub)):
+            dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+            files += [os.path.join(dirpath, x) for x in sorted(names) if not x.endswith(".pyc")]
+    for path in files:
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        h.update(os.path.relpath(path, root).encode() + b"\0" + data + b"\0")
+    return h.hexdigest()[:12]
+
+
+def os_name():
+    try:
+        with open("/etc/os-release") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return "?"
+
+
+def compose(cfg, month, sealed_prev=None):
+    """The month's report as Markdown lines."""
+    days, missing = load_days(month)
+    first = month_days(month)[0]
+    start, _ = bounds(first)
+    _, end = bounds(month_days(month)[-1])
+    host = os.uname().nodename
+    title = cfg["audit"]["title"] or host
+    mname = first.strftime("%B %Y")
+    out = [f"# {title}: security evidence, {mname}", ""]
+    tz = time.strftime("%Z")
+    out += [f"- Box: {host}, {os_name()}, kernel {os.uname().release}",
+            f"- Period: {first:%d %b %Y} 00:00 to {month_days(month)[-1]:%d %b %Y} 24:00 ({tz})",
+            f"- Written: {dt(time.time(), '%d %b %Y %H:%M')} by hb audit (hardening-base code {code_fingerprint()})",
+            f"- Days noted: {len(days)} of {len(days) + len(missing)}" + (f" (missing: {', '.join(missing)})" if missing else "")]
+    if sealed_prev:
+        out.append(f"- The report before: {sealed_prev[0]}.md, sha256 {sealed_prev[1]}")
+    elif sealed_prev is not None:
+        out.append("- The report before: none (this is the first)")
+    out.append("")
+
+    def all_of(k):
+        return [i for d in days for i in (d.get(k) or [])]
+
+    jobs_ = all_of("jobs")
+    by_unit = collections.defaultdict(lambda: collections.Counter())
+    for j in jobs_:
+        by_unit[j["unit"]]["ok" if j["result"] == "done" else "failed"] += 1
+
+    def runs(unit):
+        c = by_unit.get(unit)
+        if not c:
+            return "no runs recorded"
+        return f"{n(c['ok'] + c['failed'], 'run')}, {c['ok']} ok" + (f", {c['failed']} FAILED" if c["failed"] else "")
+
+    ups = [u for u in all_of("upgrade") if u["what"] == "upgrade"]
+    reboots = [u for u in all_of("upgrade") if u["what"] == "reboot"]
+    boots = [b for d in days for b in (d.get("boots") or [])]
+    changed = sum(u.get("changed") or 0 for u in ups if isinstance(u.get("changed"), int))
+    logins = all_of("logins")
+    sudo = all_of("sudo")
+    events = all_of("events")
+    bans_ = all_of("bans")
+    machines = all_of("machines")
+    refused_kinds, refused_addr, refused_acct = collections.Counter(), set(), collections.Counter()
+    for d in days:
+        r = d.get("refused") or {}
+        refused_kinds.update(r.get("kinds") or {})
+        refused_addr.update(r.get("addresses") or [])
+        refused_acct.update(r.get("accounts") or {})
+    drift = drift_in(start, end)
+    drills = drills_in(start, end)
+    check_keys = sorted({k for d in days for k in ((d.get("checks") or {}).get("checks") or {})})
+    runs_total = sum((d.get("checks") or {}).get("runs", 0) for d in days)
+
+    # summary
+    ctl = cfg["audit"]["controls"] == "iso27001"
+    rows = []
+
+    def row(area, text):
+        rows.append([TITLES[area]] + ([CONTROLS[area]] if ctl else []) + [text])
+
+    row("patching", f"hb-upgrade: {runs('hb-upgrade')}; {n(changed, 'package')} changed; {n(len(boots), 'boot')}"
+        f"; {check_summary(days, 'upgrade')}")
+    if machines or by_unit.get("hb-machines"):
+        mu = [m for m in machines if m["what"] == "upgrade"]
+        mr = [m for m in machines if m["what"] == "reboot"]
+        row("machines", f"{n(len(mu), 'upgrade')} ({sum(1 for m in mu if m['state'] == 'done')} done), "
+            f"{n(len(mr), 'reboot')} ({sum(1 for m in mr if m['state'] == 'back')} back); {check_summary(days, 'machines')}")
+    row("backups", f"hb-backup: {runs('hb-backup')}; restore drills: {len(drills)}"
+        + (f" ({sum(1 for x in drills if x.get('ok'))} ok)" if drills else "")
+        + f"; {check_summary(days, 'backup')}")
+    fail_checks = [k for k in check_keys if any(b[1] == "fail" for b in check_days(days, k)[1])]
+    row("monitoring", f"hb's checks ran {n(runs_total, 'time')} over {n(sum(1 for d in days if d.get('checks')), 'day')}; "
+        f"{n(len(fail_checks), 'check')} failed on some day; {n(sum(1 for e in events if e.get('level') == 'fail'), 'alert')} sent")
+    row("logins", f"{n(len(logins), 'login')} by {n(len({x['user'] for x in logins}), 'account')} from "
+        f"{n(len({x['from'] for x in logins}), 'address', 'addresses')}")
+    row("privileged", f"sudo: {n(sum(1 for s in sudo if not s['refused']), 'use')} by "
+        f"{n(len({s['user'] for s in sudo if not s['refused']}), 'account')}; {n(sum(1 for s in sudo if s['refused']), 'refusal')}")
+    row("refused", f"{n(sum(refused_kinds.values()), 'SSH attempt')} refused from {n(len(refused_addr), 'address', 'addresses')}"
+        + (f"; {n(len({b['ip'] for b in bans_}), 'address', 'addresses')} banned" if bans_ or any('bans' in d for d in days) else ""))
+    row("changes", "inventory drift not readable" if drift is None else f"{n(len(drift), 'change')} recorded")
+    row("integrity", check_summary(days, "integrity"))
+    row("secrets", check_summary(days, "secrets"))
+    row("certificates", check_summary(days, "certs"))
+    out += ["## Summary", ""] + table(["Area"] + (["Annex A"] if ctl else []) + ["This month"], rows) + [""]
+
+    # patching
+    out += [heading(cfg, "patching"), ""]
+    nights = [[dt(u["ts"], "%d %b %H:%M"), "ok" if u.get("rc") in (0, None) and not u.get("error") else f"FAILED: {u.get('error', '')}"[:120],
+               u.get("changed", "?")] for u in ups]
+    out += table(["Night", "Result", "Packages changed"], nights) or ["No upgrade recorded."]
+    if reboots or boots:
+        out += ["", "Reboots by hb upgrade: " + (", ".join(f"{dt(r['ts'])} (from {r.get('from_kernel', '?')}: {r.get('why', '')})"
+                                                        for r in reboots) or "none"),
+                "Boots: " + (", ".join(dt(b) for b in boots) or "none")]
+    out += ["", f"hb upgrade's check: {check_summary(days, 'upgrade')}", ""]
+
+    # machines
+    if machines or by_unit.get("hb-machines"):
+        out += [heading(cfg, "machines"), ""]
+        rows_ = [[dt(m["ts"]), m["machine"], m["what"], m["state"],
+                  (f"{m.get('changed')} packages" if m["what"] == "upgrade" and m.get("changed") is not None else
+                   f"{m.get('from_kernel', '')} → {m.get('to_kernel', '')}" if m["what"] == "reboot" else "")
+                  + (f"; {m['why']}" if m.get("why") and m["state"] not in ("done", "back") else "")] for m in machines]
+        out += table(["When", "Machine", "What", "Result", "Detail"], rows_) or ["Nothing recorded."]
+        out += ["", f"hb machines' check: {check_summary(days, 'machines')}", ""]
+
+    # backups
+    out += [heading(cfg, "backups"), ""]
+    for unit in ("hb-backup", "hb-backup-maintain", "hb-dump", "hb-restore"):
+        if by_unit.get(unit):
+            out.append(f"- {unit}: {runs(unit)}")
+    fails = [j for j in jobs_ if j["unit"] in ("hb-backup", "hb-backup-maintain", "hb-dump") and j["result"] != "done"]
+    for j in fails:
+        out.append(f"  - {dt(j['ts'])} {j['unit']}: {j['result']}")
+    for k in ("backup", "dump", "restore"):
+        if k in check_keys:
+            out.append(f"- hb {k}'s check: {check_summary(days, k)}")
+    if drills:
+        out += ["", "Restore drills (a snapshot restored to a scratch folder and compared with the box):"]
+        out += [f"- {dt(x['ts'])}: {'ok' if x.get('ok') else 'FAILED'}; {n(x.get('compared', 0), 'file')} compared"
+                + (f" in {x['seconds']}s" if x.get("seconds") is not None else "")
+                + (f"; {'; '.join(map(str, x['errors']))}" if x.get("errors") else "")[:300] for x in drills]
+    else:
+        out.append("- Restore drills this month: none")
+    out.append("")
+
+    # monitoring
+    out += [heading(cfg, "monitoring"), "",
+            f"hb-status ran every check {n(runs_total, 'time')} on {n(sum(1 for d in days if d.get('checks')), 'day')}. "
+            "A check that fails twice in a row sends an alert.", ""]
+    crow = []
+    for k in check_keys:
+        seen, bad, last = check_days(days, k)
+        f = sum(1 for b in bad if b[1] == "fail")
+        w = sum(1 for b in bad if b[1] == "warn")
+        crow.append([k, seen, seen - f - w, w, f])
+    out += table(["Check", "Days", "ok", "warned", "failed"], crow)
+    failed_days = [(k, b) for k in check_keys for b in check_days(days, k)[1] if b[1] == "fail"]
+    if failed_days:
+        out += ["", "Days a check failed:"] + [f"- {b[0]} {k}: {b[2]}"[:240] for k, b in failed_days]
+    sent = [e for e in events if e.get("level") in ("fail", "warn", "info")]
+    if sent:
+        out += ["", "Recorded by hb notify (fail: an alert sent; info: ok again):"]
+        out += [f"- {dt(e['ts'])} {e.get('level')} {e.get('key', '')}: {e.get('text', '')}"[:240] for e in sent]
+    out.append("")
+
+    # logins
+    out += [heading(cfg, "logins"), ""]
+    per = collections.defaultdict(lambda: {"n": 0, "methods": collections.Counter(), "from": set(), "keys": set()})
+    for x in logins:
+        p = per[x["user"]]
+        p["n"] += 1
+        p["methods"][x["method"]] += 1
+        p["from"].add(x["from"])
+        if x.get("key"):
+            p["keys"].add(x["key"])
+    out += table(["Account", "Logins", "Methods", "From", "Keys used"],
+                 [[u, p["n"], ", ".join(f"{m} {c}" for m, c in p["methods"].most_common()), ", ".join(sorted(p["from"])),
+                   ", ".join(sorted(p["keys"])) or "-"] for u, p in sorted(per.items())]) or ["No logins."]
+    st = sshd_settings()
+    if st:
+        out += ["", "sshd's authentication settings now (`sshd -T`):", "", "```"] + st + ["```"]
+    out.append("")
+
+    # privileged
+    out += [heading(cfg, "privileged"), ""]
+    used = [s for s in sudo if not s["refused"]]
+    pu = collections.defaultdict(collections.Counter)
+    for s in used:
+        prog = os.path.basename(s["command"].split()[0]) if s["command"].split() else "?"
+        pu[s["user"]][prog] += 1
+    out += table(["Account", "sudo uses", "Programs"],
+                 [[u, sum(c.values()), ", ".join(f"{p} {k}" for p, k in c.most_common(12))] for u, c in sorted(pu.items())]) \
+        or ["No sudo use by a person."]
+    refusals = [s for s in sudo if s["refused"]]
+    if refusals:
+        out += ["", "Refused:"] + [f"- {dt(s['ts'])} {s['user']} ({s['refused']}): {s['command']}"[:240] for s in refusals]
+    out.append("")
+
+    # refused
+    out += [heading(cfg, "refused"), ""]
+    out += [f"- SSH attempts refused: {n(sum(refused_kinds.values()), 'line')} in sshd's log from "
+            f"{n(len(refused_addr), 'address', 'addresses')}"
+            + (" (" + ", ".join(f"{k}: {v:,}" for k, v in refused_kinds.most_common()) + ")" if refused_kinds else "")]
+    if refused_acct:
+        out.append("- Existing accounts tried: " + ", ".join(f"{u} {c:,}" for u, c in refused_acct.most_common()))
+    if any("bans" in d for d in days):
+        jails = collections.Counter(b["jail"] for b in bans_)
+        out.append(f"- fail2ban: {n(len(bans_), 'ban')} of {n(len({b['ip'] for b in bans_}), 'address', 'addresses')}"
+                   + (" (" + ", ".join(f"{j} {c}" for j, c in jails.most_common()) + ")" if jails else ""))
+    for k in ("fw", "fail2ban"):
+        if k in check_keys:
+            out.append(f"- hb {k}'s check: {check_summary(days, k)}")
+    out.append("")
+
+    # changes
+    out += [heading(cfg, "changes"), ""]
+    if drift is None:
+        out.append("hb inventory's drift log couldn't be read.")
+    elif not drift:
+        out.append("No change recorded by hb inventory.")
+    else:
+        for e in drift:
+            for c in e.get("changes", [])[:40]:
+                text = c if isinstance(c, str) else json.dumps(c, sort_keys=True)
+                out.append(f"- {dt(e['ts'])} {text}"[:240])
+            if len(e.get("changes", [])) > 40:
+                out.append(f"- {dt(e['ts'])} ... and {len(e['changes']) - 40} more")
+    out.append("")
+
+    for area, key in (("integrity", "integrity"), ("secrets", "secrets"), ("certificates", "certs")):
+        out += [heading(cfg, area), "", check_summary(days, key)]
+        bad = [b for b in check_days(days, key)[1]]
+        out += [f"- {b[0]} {b[1]}: {b[2]}"[:240] for b in bad]
+        out.append("")
+
+    # state
+    out += [heading(cfg, "state"), "", "From hb inventory's latest dump (/var/lib/hb/state), and the box itself."]
+    for name, label in (("users.txt", "Accounts of people"), ("sudoers.txt", "sudo rules"),
+                        ("ssh-keys.txt", "SSH keys allowed (fingerprints)"), ("listening.txt", "Listening sockets")):
+        text = dump_text(name)
+        out += ["", f"{label}:", ""] + (["```"] + text.splitlines()[:200] + ["```"] if text else ["(not in the dump)"])
+    tu = totp_users()
+    out += ["", "Accounts with a TOTP code (hb totp): " + (", ".join(tu) if tu else "none" if tu is not None else "(not readable)")]
+    gaps = sorted({u for d in days for u in (d.get("unread") or [])})
+    out += ["", "## Gaps", ""]
+    out.append("- Days not noted: " + (", ".join(missing) if missing else "none"))
+    out.append("- Sources not read on some day: " + (", ".join(gaps) if gaps else "none"))
+    if not any("bans" in d for d in days):
+        out.append("- fail2ban's database: not on this box, or not readable")
+    out.append("")
+    return out
+
+
+# --- sealing ------------------------------------------------------------------------------------
+
+PREV = re.compile(r"^- The report before: (\d{4}-\d{2})\.md, sha256 ([0-9a-f]{64})$", re.M)
+
+
+def sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def sealed():
+    return sorted(os.path.basename(p)[:7] for p in glob.glob(os.path.join(adir(), "????-??.md")))
+
+
+def seal(cfg, month):
+    path = report_path(month)
+    if os.path.exists(path):
+        return False
+    before = [m for m in sealed() if m < month]
+    prev = (before[-1], sha256(report_path(before[-1]))) if before else ()
+    util.write_atomic(path, "\n".join(compose(cfg, month, prev)) + "\n", mode=0o600)
+    return True
+
+
+def chain_problem():
+    """A sealed report that doesn't match the next one's record of it, or None."""
+    months = sealed()
+    for a, b in zip(months, months[1:]):
+        try:
+            with open(report_path(b)) as f:
+                m = PREV.search(f.read())
+        except OSError:
+            return f"{b}.md can't be read"
+        if m and m.group(1) == a and m.group(2) != sha256(report_path(a)):
+            return f"{a}.md changed after it was sealed (it no longer matches {b}.md's record of it)"
+    return None
+
+
+# --- verbs --------------------------------------------------------------------------------------
+
+def do_run(cfg, now=None):
+    now = now or time.time()
+    today = datetime.date.fromtimestamp(now)
+    for day in (today - datetime.timedelta(days=1), today):
+        note(day)
+    prune(cfg, today)
+    month = prev_month(today.strftime("%Y-%m"))
+    noted = [d for d in month_days(month) if os.path.exists(day_path(d))]
+    if noted and seal(cfg, month):
+        print(f"sealed {report_path(month)}")
+    return 0
+
+
+def verdict(cfg, now=None):
+    problem = settings_problem(cfg)
+    if problem:
+        return 2, f"fail: {problem}"
+    if not cfg["audit"]["enabled"]:
+        return 0, "ok: not configured"
+    now = now or time.time()
+    today = datetime.date.fromtimestamp(now)
+    chain = chain_problem()
+    if chain:
+        return 2, f"fail: {chain}"
+    recent = [today - datetime.timedelta(days=i) for i in range(1, MISSING_DAYS_WARN + 1)]
+    if not os.path.exists(day_path(today)) and not any(os.path.exists(day_path(d)) for d in recent):
+        return 1, "warn: no day noted lately (sudo hb audit run; hb-audit.timer)"
+    month = prev_month(today.strftime("%Y-%m"))
+    had_days = any(os.path.exists(day_path(d)) for d in month_days(month))
+    if had_days and today.day > SEAL_GRACE_DAYS and not os.path.exists(report_path(month)):
+        return 1, f"warn: {month} isn't sealed (sudo hb audit run)"
+    s = sealed()
+    return 0, f"ok: days noted; {n(len(s), 'month')} sealed" + (f", the latest {s[-1]}" if s else "")
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else "show"
+    if verb in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if valid_month(verb):
+        argv, verb = [argv[0], "show", verb], "show"
+    if os.geteuid() != 0:
+        print("error: run with sudo", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    if verb == "check":
+        rc, line = verdict(cfg)
+        print(line)
+        return rc
+    if verb not in ("show", "report", "run"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    problem = settings_problem(cfg)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    if not cfg["audit"]["enabled"]:
+        print("not configured (audit.enabled is false)")
+        return 0
+    month = argv[2] if len(argv) > 2 else None
+    if month is not None and not valid_month(month):
+        print(f"error: {month!r}: a month is YYYY-MM", file=sys.stderr)
+        return 2
+    if verb == "run":
+        return do_run(cfg)
+    if verb == "report":
+        print("\n".join(compose(cfg, month or datetime.date.today().strftime("%Y-%m"))))
+        return 0
+    s = sealed()
+    month = month or (s[-1] if s else None)
+    if not month or not os.path.exists(report_path(month)):
+        print(f"no sealed report{' for ' + month if month else ' yet'}: sudo hb audit report [YYYY-MM] shows one as it stands")
+        return 1
+    with open(report_path(month)) as f:
+        sys.stdout.write(f.read())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
