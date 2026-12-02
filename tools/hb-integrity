@@ -20,7 +20,9 @@ which the installed packages changed is thrown away the same way; hb upgrade wai
 runs (busy.d/jobs). Each finding names its package; show marks the ones new since the scan before.
 
 The EFI system partition (/boot/efi) is vfat, which keeps no modes: its modes never match, so
-integrity.allow names it by default.
+integrity.allow names it by default. A mode tighter than the packaged one (no permission added: a
+daemon closing its own state folder, as docker and containerd do) is a note, not counted; one that
+adds a permission (write, setuid, ...) fails, with both modes. rpm keeps modes, dpkg doesn't.
 
 Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too).
 """
@@ -99,6 +101,38 @@ def installed(db):
     return sorted(out.split("\n")) if rc == 0 else None
 
 
+def packaged_mode(db, path):
+    """The permission bits path's package installed it with, or None."""
+    cmd = distro.modes_command(db, path)
+    if not cmd:
+        return None
+    rc, out, _ = util.run(*cmd, timeout=60)
+    for line in out.splitlines() if rc == 0 else []:
+        mode, _, name = line.partition(" ")
+        if name == path and mode.isdigit():
+            return int(mode) & 0o7777
+    return None
+
+
+def mode_now(path):
+    try:
+        return os.lstat(path).st_mode & 0o7777
+    except OSError:
+        return None
+
+
+def judge_mode(db, f):
+    """For a finding whose only change is its mode: both modes, and whether it only got tighter."""
+    if f["what"] != ["mode"]:
+        return
+    was, now = packaged_mode(db, f["path"]), mode_now(f["path"])
+    if was is None or now is None:
+        return
+    f["modes"] = [now, was]
+    if now & ~was == 0:
+        f["tighter"] = True
+
+
 def owner(db, path):
     rc, out, _ = util.run(*distro.owner_command(db, path), timeout=60)
     if rc:
@@ -140,6 +174,7 @@ def scan(cfg, wait=WAIT_SECONDS):
     found, other = parse(p.stdout, cfg)
     for f in found[:OWNERS_AT_MOST]:
         f["package"] = owner(db, f["path"])
+        judge_mode(db, f)
     packages = len([x for x in after if x.strip()]) if after is not None else None
     return {"ts": now, "db": db, "packages": packages, "findings": found, "other": other}
 
@@ -148,8 +183,26 @@ def state_path():
     return os.path.join(util.state_dir("integrity"), "last.json")
 
 
+def allowed(f, cfg):
+    return any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"]["allow"])
+
+
 def counted(r, cfg):
-    return [f for f in r.get("findings", []) if not any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"]["allow"])]
+    return [f for f in r.get("findings", []) if not allowed(f, cfg) and not f.get("tighter")]
+
+
+def tighter(r, cfg):
+    return [f for f in r.get("findings", []) if not allowed(f, cfg) and f.get("tighter")]
+
+
+def described(f):
+    if f["kind"] == "missing":
+        return "missing"
+    if f.get("modes"):
+        now, was = f["modes"]
+        rest = [w for w in f["what"] if w != "mode"]
+        return f"mode {now:04o}, packaged {was:04o}" + (f"; {', '.join(rest)} changed" if rest else "")
+    return f"{', '.join(f['what'])} changed"
 
 
 def when(ts, fmt="%d %b %H:%M"):
@@ -161,18 +214,17 @@ def report(r, prev, cfg):
         return [f"{when(r['ts'])}: not checked: {r['skipped']}"]
     before = {f["path"] for f in (prev or {}).get("findings", [])}
     lines = [f"checked {when(r['ts'])} with {r['db']}: {r.get('packages') or '?'} packages"]
-    shown = counted(r, cfg)
+    shown, notes = counted(r, cfg), tighter(r, cfg)
     if not shown:
         lines.append("every program and library as its package installed it")
-    for f in shown:
-        what = f"{', '.join(f['what'])} changed" if f["kind"] == "changed" else "missing"
-        lines.append(f"{'FAIL' if f['kind'] == 'changed' else 'warn':<5} {f['path']}"
-                     + ("  (new)" if prev and f["path"] not in before else ""))
-        lines.append(f"      {what}" + (f"; package {f['package']}" if f.get("package") else "")
+    for level, f in [("FAIL" if f["kind"] == "changed" else "warn", f) for f in shown] + [("note", f) for f in notes]:
+        lines.append(f"{level:<5} {f['path']}" + ("  (new)" if prev and f["path"] not in before else ""))
+        lines.append(f"      {described(f)}" + ("; tighter, not counted" if level == "note" else "")
+                     + (f"; package {f['package']}" if f.get("package") else "")
                      + ("; a config file" if f.get("config") else ""))
-    allowed = len(r.get("findings", [])) - len(shown)
-    if allowed:
-        lines.append(f"allowed (integrity.allow): {allowed}")
+    n_allowed = len([f for f in r.get("findings", []) if allowed(f, cfg)])
+    if n_allowed:
+        lines.append(f"allowed (integrity.allow): {n_allowed}")
     if r.get("other"):
         lines.append(f"not checked: {r['other']} (lines {r['db']} wrote that name no file, or a file it couldn't read)")
     return lines

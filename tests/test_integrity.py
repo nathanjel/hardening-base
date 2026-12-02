@@ -69,6 +69,9 @@ class ScanTest(unittest.TestCase):
     def setUp(self):
         temp_state(self)
         self.calls, self.busy_for, self.out, self.rc, self.lists, self.changes = [], 0, RPM, 1, 0, False
+        self.packaged, self.now = {}, {}
+        self.addCleanup(setattr, integ, "mode_now", integ.mode_now)
+        integ.mode_now = lambda path: self.now.get(path)
         for name, value in (("busy", lambda: "dnf" if self.consume() else None),):
             self.addCleanup(setattr, integ, name, getattr(integ, name))
             setattr(integ, name, value)
@@ -89,6 +92,8 @@ class ScanTest(unittest.TestCase):
         integ.subprocess.run = run
 
         def urun(*cmd, **kw):
+            if cmd[:4] == ("rpm", "-qf", "--qf", "[%{FILEMODES} %{FILENAMES}\n]"):
+                return 0, "".join(f"{0o40000 | m} {p}\n" for p, m in self.packaged.items()) + "16877 /other\n", ""
             if cmd[:2] == ("rpm", "-qf"):
                 return 0, {"/usr/bin/sudo": "sudo\n"}.get(cmd[-1], "libfoo\n"), ""
             if cmd[:2] == ("rpm", "-qa"):
@@ -154,6 +159,30 @@ class ScanTest(unittest.TestCase):
         rc, line = integ.verdict(c)
         self.assertEqual(rc, 1)
         self.assertIn("dnf was running all along", line)
+
+    def test_a_mode_is_judged_against_the_packaged_one(self):
+        # 2 Dec, the sandbox's first scan: docker, containerd and cloud-init set their own folders' modes
+        self.out = (".M.......    /var/lib/docker\n.M.......    /run/cloud-init\n.M.......    /usr/bin/newgrp\n"
+                    ".M....G..    /usr/bin/chage\n")
+        self.packaged = {"/var/lib/docker": 0o711, "/run/cloud-init": 0o700, "/usr/bin/newgrp": 0o4755,
+                         "/usr/bin/chage": 0o755}
+        self.now = {"/var/lib/docker": 0o710, "/run/cloud-init": 0o755, "/usr/bin/newgrp": 0o6755,
+                    "/usr/bin/chage": 0o750}
+        c = cfg()
+        integ.do_scan(c, quiet=True)
+        st = util.read_json(integ.state_path(), {})
+        self.assertEqual([f["path"] for f in integ.counted(st["good"], c)], ["/run/cloud-init", "/usr/bin/newgrp",
+                                                                            "/usr/bin/chage"])
+        self.assertEqual([f["path"] for f in integ.tighter(st["good"], c)], ["/var/lib/docker"])
+        lines = integ.report(st["good"], None, c)
+        self.assertIn("      mode 0755, packaged 0700; package libfoo", lines)
+        self.assertIn("      mode 6755, packaged 4755; package libfoo", lines)       # setgid added
+        self.assertIn("      mode, group changed; package libfoo", lines)         # not mode alone: as rpm says
+        self.assertIn("note  /var/lib/docker", lines)
+        self.assertIn("      mode 0710, packaged 0711; tighter, not counted; package libfoo", lines)
+        self.out = ".M.......    /var/lib/docker\n"
+        integ.do_scan(c, quiet=True)
+        self.assertEqual(integ.verdict(c)[0], 0)
 
     def test_packages_that_change_during_the_scan_void_it(self):
         self.changes = True

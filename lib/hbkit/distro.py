@@ -45,6 +45,12 @@ def owner_command(db, path):
     return {"rpm": ["rpm", "-qf", "--qf", "%{NAME}\n", path], "dpkg": ["dpkg", "-S", path]}.get(db)
 
 
+def modes_command(db, path):
+    """The command that lists, for the package(s) owning path, each file's packaged mode (decimal,
+    with its type bits) and name; None where the database keeps no modes (dpkg)."""
+    return {"rpm": ["rpm", "-qf", "--qf", "[%{FILEMODES} %{FILENAMES}\n]", path]}.get(db)
+
+
 def list_command(db):
     """The command that lists the installed packages with their versions, one per line."""
     return {"rpm": ["rpm", "-qa"], "dpkg": ["dpkg-query", "-W", "-f", "${Package} ${Version} ${Architecture}\n"]}.get(db)
