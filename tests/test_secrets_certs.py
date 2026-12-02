@@ -18,7 +18,8 @@ from hbkit import config  # noqa: E402
 
 secrets = load_tool("secrets")
 certs = load_tool("certs")
-KEY = b"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+BODY = b"b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"     # a key's base64 line
+KEY = b"-----BEGIN OPENSSH PRIVATE KEY-----\n" + BODY + b"\n-----END OPENSSH PRIVATE KEY-----\n"
 CERT = b"-----BEGIN CERTIFICATE-----\nMIIBsDCCAVagAwIBAgIU\n-----END CERTIFICATE-----\n"
 HAVE_OPENSSL = shutil.which("openssl") is not None
 
@@ -66,14 +67,28 @@ class SecretsTest(unittest.TestCase):
         self.put("app/client.p12", b"\x30\x82binary")
         self.put("app/.htpasswd", b"admin:$apr1$x$y\n")
         self.put("app/my.cnf", b"[client]\nuser=wp\npassword=pw\n")
-        self.put("app/kube.config", b"apiVersion: v1\nusers:\n- user:\n    client-key-data: LS0t\n")
-        self.put("app/aws", b"[default]\naws_secret_access_key = abc\n")
+        self.put("app/kube.config", b"apiVersion: v1\nusers:\n- user:\n    client-key-data: " + BODY + b"\n")
+        self.put("app/aws", b"[default]\naws_secret_access_key = " + BODY[:40] + b"\n")
         self.put("app/readme.txt", b"the password is in the vault\n")    # words, not a secret: no
         found, r = self.found()
         self.assertEqual(sorted(found), ["app/.env", "app/.htpasswd", "app/aws", "app/client.p12", "app/kube.config",
                                          "app/my.cnf", "etc/host.key", "www/wp-config.php"])
         self.assertEqual(found["www/wp-config.php"]["what"], "a database password (wp-config.php)")
         self.assertTrue(all(f["level"] == "fail" and f["who"] == "everyone" for f in found.values()))
+
+    def test_code_that_only_mentions_a_secret_is_none(self):
+        # 2 Dec, the first scans: hb's own code (its patterns, a test's sample key in one line of
+        # source) was taken for secrets. A real key has its line break and body; a value starts a line
+        repo = os.path.join(os.path.dirname(__file__), os.pardir)
+        for rel in ("tools/hb-secrets", "tests/test_secrets_certs.py"):
+            with open(os.path.join(repo, rel), "rb") as f:
+                self.put(os.path.basename(rel), f.read())
+        self.put("howto.md", b"Look for -----BEGIN RSA PRIVATE KEY----- and PuTTY-User-Key-File- in old backups.\n")
+        self.put("notes.py", b"key = '-----BEGIN PRIVATE KEY-----\\n...'  # aws_secret_access_key = os.environ[...]\n")
+        self.put("fixture.py", b'KEY = """-----BEGIN PRIVATE KEY-----\n' + BODY + b'\n-----END PRIVATE KEY-----\n"""\n')
+        self.cfg["secrets"]["max_kb"] = 1024
+        found, _ = self.found()
+        self.assertEqual(sorted(found), ["fixture.py"])                  # a real key in source is still a key
 
     def test_archives_by_what_they_hold(self):
         src = tempfile.mkdtemp()
@@ -95,8 +110,8 @@ class SecretsTest(unittest.TestCase):
         self.assertEqual(sorted(found), ["backup.tgz", "site.zip"])
         self.assertEqual(found["backup.tgz"]["what"], "an archive holding ./private/ca.key (a private key)")
         self.assertIn("html/wp-config.php", found["site.zip"]["what"])
-        self.cfg["secrets"]["archive_mb"] = 0                    # archives not opened: the gzip hides its key,
-        self.assertEqual(sorted(self.found()[0]), ["site.zip"])  # but a stored zip shows its password as it is
+        self.cfg["secrets"]["archive_mb"] = 0                    # archives not opened: their members unseen
+        self.assertEqual(self.found()[0], {})
 
     def test_who_can_read(self):
         self.put("only-me.key", KEY, 0o600)
