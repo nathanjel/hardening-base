@@ -73,6 +73,13 @@ crl_warn_days = 3             # less than this to a CRL's next update warns; les
 crl_max_age_hours = 0         # a CRL signed longer ago than this warns (whatever signs it stopped); 0: off
 cert_manager = false          # cert-manager's Certificates in the cluster (microk8s): not Ready, or expiring
 
+[integrity]
+# hb integrity: every installed program and library checked against its package (rpm -Va, or dpkg
+# --verify), nightly (hb-integrity.timer, 02:30). A changed one fails, a missing one warns.
+enabled = false
+allow = ["/boot/efi", "/boot/efi/*"]   # globs: files known to differ (the EFI partition is vfat: no modes)
+config_files = false          # true: changed config files count too (hb inventory notes them already)
+
 [secrets]
 # hb secrets: private keys, passwords and tokens someone besides their owner can read (nightly,
 # hb-secrets.timer; hb secrets shows the last scan). It never changes a file.

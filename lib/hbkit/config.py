@@ -228,6 +228,11 @@ DEFAULTS = {
         "crl_max_age_hours": 0,  # a CRL signed longer ago than this warns (its signer stopped); 0: off
         "cert_manager": False,  # cert-manager's Certificates in the cluster (microk8s)
     },
+    "integrity": {
+        "enabled": False,
+        "allow": ["/boot/efi", "/boot/efi/*"],   # globs: files known to differ (vfat keeps no modes)
+        "config_files": False,  # true: changed config files count too (hb inventory notes them already)
+    },
     "secrets": {
         "enabled": False,
         # walked, each on its own filesystem; a path listed here is walked even when skip covers it

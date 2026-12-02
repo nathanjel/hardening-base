@@ -1,0 +1,259 @@
+#!/usr/bin/python3 -IB
+"""hb-integrity — installed programs and libraries as their packages shipped them.
+
+  hb integrity [show]          the last check: files that differ from their package, and what changed
+  hb integrity scan [--quiet]  check every installed package's files now and keep the result
+                               (hb-integrity.timer, nightly 02:30; a minute or so, at the lowest priority)
+  hb integrity check           one-line verdict from the last check (exit 0 ok, 1 warn, 2 fail)
+
+The package database is the baseline: rpm -Va on rpm boxes (Fedora, Amazon Linux), dpkg --verify on
+dpkg ones (Debian, Ubuntu). A file whose content, size, owner, group, mode, capabilities or link
+target differs from what its package installed fails the check: a replaced binary or library is
+how a compromise hides. A file of a package that is missing warns. Not counted: config files (they
+are meant to change, and hb inventory notes it when they do), documentation, licences and ghost
+files, and a changed modification time alone. integrity.allow (globs) names files known to differ.
+rpm runs none of the packages' own verify scripts (a root job runs no package-supplied code).
+
+While a package transaction runs (dnf, rpm, apt, dpkg, ...), files are half-installed: the scan
+waits for it (WAIT_SECONDS at most), and otherwise keeps the last result and says why. A scan during
+which the installed packages changed is thrown away the same way; hb upgrade waits for a scan that
+runs (busy.d/jobs). Each finding names its package; show marks the ones new since the scan before.
+
+The EFI system partition (/boot/efi) is vfat, which keeps no modes: its modes never match, so
+integrity.allow names it by default.
+
+Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too).
+"""
+import datetime
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import config, distro, util  # noqa: E402
+
+# rpm's verify line, which dpkg --verify writes too: the flags (9 columns, or "missing"), the file's
+# kind when it has one (c config, d doc, g ghost, ...), the path, and maybe a note in parentheses
+# ("(Permission denied)"). rpm pads "missing" and the flags differently, dpkg with one space.
+LINE = re.compile(r"^(missing|[.?SM5DLUGTPF]{9})\s+(?:([a-z])\s+)?(/.*?)(?: \(([^()]*)\))?$")
+WHAT = {"S": "size", "M": "mode", "5": "content", "D": "device", "L": "link target", "U": "owner", "G": "group",
+        "P": "capabilities"}               # T (time) isn't counted; F is dpkg's rpm-style filler
+IGNORED_KINDS = set("dglra")               # documentation, ghost, licence, readme, build artifact
+CONFIG_KINDS = set("cn")                   # config, and config never replaced (noreplace)
+SCAN_SECONDS = 3 * 3600
+WAIT_SECONDS = 1800
+SCAN_WARN_DAYS = 2
+OWNERS_AT_MOST = 60                        # findings whose package is looked up
+
+
+def settings_problem(cfg):
+    i = cfg["integrity"]
+    for key in ("enabled", "config_files"):
+        if not isinstance(i[key], bool):
+            return f"integrity.{key} {i[key]!r} must be true or false"
+    if not isinstance(i["allow"], list) or not all(isinstance(g, str) and g.startswith("/") for g in i["allow"]):
+        return "integrity.allow must be a list of full paths (globs)"
+    return None
+
+
+def parse(out, cfg):
+    """[{"path", "kind": "changed" | "missing", "what": [...], "flags", "config"}] from verify output,
+    and the number of other lines: errors, and files that couldn't be checked (a note such as
+    "Permission denied", which root doesn't meet)."""
+    found, other = [], 0
+    for line in out.splitlines():
+        m = LINE.match(line.rstrip())
+        if not m or m.group(4):
+            if line.strip():
+                other += 1
+            continue
+        flags, kind, path = m.group(1), m.group(2) or "", m.group(3)
+        if kind in IGNORED_KINDS or (kind in CONFIG_KINDS and not cfg["integrity"]["config_files"]):
+            continue
+        config = kind in CONFIG_KINDS
+        if flags == "missing":
+            found.append({"path": path, "kind": "missing", "what": [], "flags": flags, "config": config})
+            continue
+        what = [WHAT[f] for f in flags if f in WHAT]          # "?" (couldn't check) and "." aren't changes
+        if what:
+            found.append({"path": path, "kind": "changed", "what": what, "flags": flags, "config": config})
+    return found, other
+
+
+def busy():
+    """The package tool that runs now, or None."""
+    for name in distro.PACKAGE_TOOLS:
+        rc, out, _ = util.run("pgrep", "-x", name)
+        if rc == 0 and out.strip():
+            return name
+    return None
+
+
+def installed(db):
+    """The installed packages with their versions, sorted, or None."""
+    rc, out, _ = util.run(*distro.list_command(db), timeout=300)
+    return sorted(out.split("\n")) if rc == 0 else None
+
+
+def owner(db, path):
+    rc, out, _ = util.run(*distro.owner_command(db, path), timeout=60)
+    if rc:
+        return ""
+    first = out.strip().splitlines()[0] if out.strip() else ""
+    return first.split(":")[0] if db == "dpkg" else first
+
+
+def scan(cfg, wait=WAIT_SECONDS):
+    """A result for the state file: {"ts", "db", "packages", "findings", "other"}, or {"ts",
+    "skipped": why} when it couldn't run."""
+    now = int(time.time())
+    db = distro.package_db()
+    if not db:
+        return {"ts": now, "skipped": "no package database (rpm or dpkg) on this box"}
+    deadline = time.time() + wait
+    while True:
+        tool = busy()
+        if not tool:
+            break
+        if time.time() > deadline:
+            return {"ts": now, "skipped": f"{tool} was running all along (a package transaction)"}
+        time.sleep(60)
+    before = installed(db)
+    cmd = ["ionice", "-c", "3", *distro.verify_command(db)]          # idle disk priority, and the lowest CPU one
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=SCAN_SECONDS, preexec_fn=lambda: os.nice(19))
+    except FileNotFoundError:
+        return {"ts": now, "skipped": f"{cmd[0]}: not found"}
+    except subprocess.TimeoutExpired:
+        return {"ts": now, "skipped": f"it took more than {SCAN_SECONDS // 3600} hours"}
+    if p.returncode not in (0, 1):                   # 1: some file differs
+        return {"ts": now, "skipped": f"{' '.join(distro.verify_command(db))}: exit {p.returncode}: "
+                                      + (p.stderr.strip().splitlines() or [''])[-1][:160]}
+    after = installed(db)
+    tool = busy()
+    if tool or before != after:
+        return {"ts": now, "skipped": f"{tool or 'a package transaction'} changed packages during the check"}
+    found, other = parse(p.stdout, cfg)
+    for f in found[:OWNERS_AT_MOST]:
+        f["package"] = owner(db, f["path"])
+    packages = len([x for x in after if x.strip()]) if after is not None else None
+    return {"ts": now, "db": db, "packages": packages, "findings": found, "other": other}
+
+
+def state_path():
+    return os.path.join(util.state_dir("integrity"), "last.json")
+
+
+def counted(r, cfg):
+    return [f for f in r.get("findings", []) if not any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"]["allow"])]
+
+
+def when(ts, fmt="%d %b %H:%M"):
+    return datetime.datetime.fromtimestamp(ts).strftime(fmt)
+
+
+def report(r, prev, cfg):
+    if "skipped" in r:
+        return [f"{when(r['ts'])}: not checked: {r['skipped']}"]
+    before = {f["path"] for f in (prev or {}).get("findings", [])}
+    lines = [f"checked {when(r['ts'])} with {r['db']}: {r.get('packages') or '?'} packages"]
+    shown = counted(r, cfg)
+    if not shown:
+        lines.append("every program and library as its package installed it")
+    for f in shown:
+        what = f"{', '.join(f['what'])} changed" if f["kind"] == "changed" else "missing"
+        lines.append(f"{'FAIL' if f['kind'] == 'changed' else 'warn':<5} {f['path']}"
+                     + ("  (new)" if prev and f["path"] not in before else ""))
+        lines.append(f"      {what}" + (f"; package {f['package']}" if f.get("package") else "")
+                     + ("; a config file" if f.get("config") else ""))
+    allowed = len(r.get("findings", [])) - len(shown)
+    if allowed:
+        lines.append(f"allowed (integrity.allow): {allowed}")
+    if r.get("other"):
+        lines.append(f"not checked: {r['other']} (lines {r['db']} wrote that name no file, or a file it couldn't read)")
+    return lines
+
+
+def verdict(cfg, now=None):
+    problem = settings_problem(cfg)
+    if problem:
+        return 2, f"fail: {problem}"
+    if not cfg["integrity"]["enabled"]:
+        return 0, "ok: not configured"
+    st = util.read_json(state_path(), None)
+    if not isinstance(st, dict) or not st.get("last"):
+        return 1, "warn: no check yet (sudo hb integrity scan; hb-integrity.timer)"
+    now = now or time.time()
+    r = st["last"]
+    good = st.get("good") or (r if "skipped" not in r else None)
+    if good is None or now - good["ts"] > SCAN_WARN_DAYS * 86400:
+        why = f": {r['skipped']}" if "skipped" in r else ""
+        return 1, f"warn: no check since {when(good['ts'], '%d %b') if good else 'ever'}{why}"
+    shown = counted(good, cfg)
+    changed = [f for f in shown if f["kind"] == "changed"]
+    missing = [f for f in shown if f["kind"] == "missing"]
+    text = f"checked {when(good['ts'], '%d %b')}, {good.get('packages') or '?'} packages"
+    if changed:
+        names = ", ".join(f"{f['path']}" + (f" ({f['package']})" if f.get("package") else "") for f in changed[:3])
+        return 2, f"fail: changed since installed: {names}" + (f" and {len(changed) - 3} more" if len(changed) > 3 else "") \
+            + f" ({text}; sudo hb integrity)"
+    if missing:
+        return 1, f"warn: {len(missing)} package file{'' if len(missing) == 1 else 's'} missing, e.g. {missing[0]['path']} ({text})"
+    return 0, f"ok: every program and library as installed ({text})"
+
+
+def do_scan(cfg, quiet=False):
+    st = util.read_json(state_path(), {}) or {}
+    r = scan(cfg)
+    if "skipped" in r:
+        st["last"] = r                                   # the last good result stays, as "good"
+    else:
+        st = {"prev": st.get("good"), "good": r, "last": r}
+    util.write_json(state_path(), st)
+    if not quiet:
+        print("\n".join(report(r, st.get("prev"), cfg)))
+    return verdict(cfg)[0]
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else "show"
+    if verb in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() != 0:
+        print("error: run with sudo", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    if verb == "check":
+        rc, line = verdict(cfg)
+        print(line)
+        return rc
+    if verb not in ("show", "scan"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    problem = settings_problem(cfg)
+    if problem:
+        print(f"error: {problem}", file=sys.stderr)
+        return 2
+    if not cfg["integrity"]["enabled"]:
+        print("not configured (integrity.enabled is false)")
+        return 0
+    if verb == "scan":
+        return do_scan(cfg, quiet="--quiet" in argv[2:])
+    st = util.read_json(state_path(), None)
+    if not isinstance(st, dict) or not st.get("last"):
+        print("no check yet: sudo hb integrity scan")
+        return 1
+    if "skipped" in st["last"]:
+        print("\n".join(report(st["last"], None, cfg)))
+    if st.get("good"):
+        print("\n".join(report(st["good"], st.get("prev"), cfg)))
+    return verdict(cfg)[0]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

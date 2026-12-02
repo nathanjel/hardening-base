@@ -1,0 +1,10 @@
+# Managed by hb install from units/; changes made here are overwritten.
+[Unit]
+Description=hb: the package files check, nightly at 02:30
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

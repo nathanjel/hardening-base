@@ -53,6 +53,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-secrets` | private keys, passwords and tokens someone besides their owner can read: by name and by content (PEM keys, kubeconfigs, `.env`, `wp-config.php`, `.htpasswd`, ...), inside archives too; who can read each (everyone fails, a group or ACL is a note); nightly, report only |
 | `hb-certs` | certificates (files, chains, cert-manager's) and CRLs (files or URLs) that run out, and a CRL whose signer stopped |
 | `hb-health` | reboot pending, RAID, NVMe wear, btrfs, disk, mounts, containers, k8s (a pod or node not Ready counts after a grace, a Job's pods by the Job), sites and certificates, registry, SIP trunk |
+| `hb-integrity` | every installed program and library checked against its package (`rpm -Va`, or `dpkg --verify` on Debian and Ubuntu): changed content, size, owner, mode or capabilities fails, a missing file warns; config files and docs aside; nightly |
 | `hb-status` | runs every check every 15 minutes, writes the login banner, passes changes to hb-notify |
 | `hb-notify` | events for the banner; failures also as SMS through any command you name (rate-limited), with a second route for when the first is down (`hooks/sms-supervoip`) |
 | `hb-alerts` | mdadm and smartd report through hb-notify, no mail server needed |
