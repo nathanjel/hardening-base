@@ -268,6 +268,19 @@ forwarding = true             # false: no agent, TCP, X11 or socket forwarding, 
                               # reviewed (a build machine); nobody can then ssh -J through this box
 revert_minutes = 5            # an unconfirmed change undoes itself after this
 
+[report]
+# Another box's hb watch reads this box's checks: hb ssh makes the account hb-report, whose shell prints
+# them and nothing else; its key is the watching box's, from its address only. No SMS route needed here.
+key = ""                      # the line `sudo hb watch key` prints on the watching box; empty: no account
+from = []                     # the watching box's own address(es), as this box sees them, e.g. ["198.51.100.10/32"]
+
+[watch]
+# Boxes whose checks this box reads (hb watch, every 15 minutes with hb status): one line each,
+# watch.<box>, the worst of its checks, texted through this box's route. Each box needs [report].
+boxes = []                    # e.g. [{ name = "build-1", address = "198.51.100.20",
+                              #         host_key = "ssh-ed25519 AAAA..." }]  (its /etc/ssh/ssh_host_ed25519_key.pub)
+stale_minutes = 45            # no answer this long, or its results this old: a fail (less: a warn)
+
 [totp]
 issuer = ""                   # the name the authenticator app shows; default: the short host name
 

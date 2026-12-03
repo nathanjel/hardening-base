@@ -131,12 +131,15 @@ def read_json(path, default):
         return default
 
 
-def write_atomic(path, text, mode=0o600):
+def write_atomic(path, text, mode=0o600, group=None):
     """Replace path with text in one step, so readers never see half a file. The temporary file
-    is new and randomly named, and a link at path is replaced, not written through."""
+    is new and randomly named, and a link at path is replaced, not written through. group: the
+    file's group (a gid), set before it takes path's place."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=f".{os.path.basename(path)}.")
     try:
         with os.fdopen(fd, "w") as f:
+            if group is not None:
+                os.fchown(f.fileno(), -1, group)
             os.fchmod(f.fileno(), mode)
             f.write(text)
         os.replace(tmp, path)

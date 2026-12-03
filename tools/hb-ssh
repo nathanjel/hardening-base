@@ -37,10 +37,11 @@ block outside hb's drop-in sets anything hb pins, wherever it applies.
 
 apply starts the revert timer before it changes anything, the group included:
 after ssh.revert_minutes the previous files and the group's previous members
-come back unless `hb ssh confirm` runs first (a key folder made root's and 755
-stays: it can't keep anyone out). Sessions already open stay open either way.
-apply refuses when the person running it has no key in ssh.keys, or, with
-ssh.codes, when someone listed isn't enrolled in hb totp.
+come back unless `hb ssh confirm` runs first (the report account, its shell, and
+a key folder made root's and 755 stay: none of them can keep anyone out).
+Sessions already open stay open either way. apply refuses when the person
+running it has no key in ssh.keys, or, with ssh.codes, when someone listed
+isn't enrolled in hb totp.
 
 With ssh.codes sshd runs hb-totp as root, which runs hb's libraries, the
 dispatcher and hb notify (hb.toml names its SMS command): plan, apply and check
@@ -48,7 +49,18 @@ fail unless hb's whole tree, the folders above it and hb.toml are root's alone
 (the copy in /opt/hb that hb install makes).
 
 Config ([ssh] in hb.toml): keys ("USER TYPE KEY [COMMENT]"), codes,
-key_only_from, forwarding, revert_minutes.
+key_only_from, forwarding, revert_minutes; [report]: key, from.
+
+A report account (report.key, report.from: hb watch on another box): the account hb-report,
+in the group, with no password. Its login shell is hb's hooks/report-shell, which prints this
+box's latest hb status results and ends, whatever it is asked to run: sshd runs every session
+through the login shell, so the account can do nothing else, whatever sshd's config says (hb
+status writes the results where only the account's group can read them). Its key file lets that
+one key in from report.from only, with no forwarding, terminal or ~/.ssh/rc (restrict), and the
+same one command; a Match block in the drop-in says the same again. What hb doesn't promise: that
+sshd lets the account in at all (an AllowUsers line elsewhere can shut it out; hb watch then says
+the box doesn't answer). Taking report.key out removes the key and the block; the account stays,
+unusable.
 
 ssh.forwarding = false is for a box that runs code nobody reviewed (a build machine): root there
 can't use the agent of someone logged in, nor reach through their connection. It also means no
@@ -71,7 +83,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, guard, sudocheck, sudopam, util  # noqa: E402
+from hbkit import config, guard, report, sudocheck, sudopam, util  # noqa: E402
 
 KEYDIR = "/etc/ssh/authorized_keys"
 SSHD_CONFIG = "/etc/ssh/sshd_config"
@@ -115,7 +127,10 @@ def pam_hb_lines():
 # --- keys --------------------------------------------------------------------------
 
 def key_fields(line):
-    """(type, blob, comment) of an authorized_keys line without options, or None."""
+    """(type, blob, comment) of an authorized_keys line without options, or None. One line only:
+    a line break would start another key in the file, one without the options hb gives it."""
+    if any(c in line for c in "\n\r\0"):
+        return None
     parts = line.split(None, 2)
     if len(parts) < 2 or parts[0] not in KEY_TYPES:
         return None
@@ -201,8 +216,47 @@ def home_keys(user):
 NO_FORWARDING = [("DisableForwarding", "yes"), ("AllowAgentForwarding", "no"), ("AllowTcpForwarding", "no"),
                  ("AllowStreamLocalForwarding", "no"), ("PermitTunnel", "no")]
 
+def report_settings(cfg, errors, keys):
+    """(key fields, [networks]) of [report], or None when there is no report account."""
+    r = cfg.get("report") or {}
+    if not r.get("key"):
+        return None
+    k = key_fields(str(r["key"]).strip())
+    if k is None:
+        errors.append("report.key: not a public key line (TYPE BASE64 [COMMENT]), as hb watch key prints it")
+        return None
+    if report.USER in keys:
+        errors.append(f"ssh.keys: {report.USER} is the report account; no one's own keys go there")
+    nets = []
+    for n in r.get("from") or []:
+        try:
+            nets.append(str(ipaddress.ip_network(str(n), strict=True)))
+        except ValueError:
+            errors.append(f"report.from: {n!r} is not a network")
+    if not nets:
+        errors.append('report.from: the watching box\'s address, e.g. ["198.51.100.10/32"]')
+        return None
+    return k, nets
 
-def render_dropin(codes, key_only_from, forwarding=True):
+
+def render_report_key(k, nets):
+    """The report account's key file: that key, from those networks, running the one command."""
+    opts = f'from="{",".join(nets)}",restrict,command="{report.COMMAND}"'
+    return ("# Managed by hb-ssh from hb.toml ([report]); changes made here are overwritten.\n"
+            + " ".join(x for x in (opts, *k) if x) + "\n")
+
+
+def report_block():
+    return ["# hb watch on another box reads this box's checks: one command, nothing else.",
+            f"Match User {report.USER}",
+            "    AuthenticationMethods publickey",
+            f"    ForceCommand {report.COMMAND}",
+            *[f"    {k} {v}" for k, v in NO_FORWARDING],
+            "    PermitTTY no",
+            "    PermitUserRC no"]
+
+
+def render_dropin(codes, key_only_from, forwarding=True, reporting=False):
     lines = [HEADER,
              "# sshd reads its drop-ins in name order and keeps the first value it sees.",
              f"AuthorizedKeysFile {KEYDIR}/%u",
@@ -228,7 +282,7 @@ def render_dropin(codes, key_only_from, forwarding=True):
     else:
         lines += ["KbdInteractiveAuthentication no", "AuthenticationMethods publickey"]
     # Match blocks last (each lasts to the next or the end); a keyword takes the first value that applies
-    return "\n".join(lines + tail) + "\n"
+    return "\n".join(lines + (report_block() if reporting else []) + tail) + "\n"
 
 
 def pam_want(text, codes):
@@ -271,11 +325,13 @@ def pam_want(text, codes):
     return "\n".join(lines) + "\n", None
 
 
-def describe_dropin(codes, key_only_from, forwarding=True):
+def describe_dropin(codes, key_only_from, forwarding=True, reporting=False):
     out = [f"keys only from {KEYDIR}/<user>, owned by root; no key command, principals, CAs or host-based login",
            f"only members of {GROUP}; no passwords, no GSSAPI, no X11 forwarding; 3 tries"]
     if not forwarding:
         out.append("no forwarding of any kind: agent, TCP (no ssh -J through this box), X11, sockets")
+    if reporting:
+        out.append(f"{report.USER}: its key only, running one command (this box's checks, for hb watch)")
     if codes:
         out.append("from the internet: the key, then a code from hb totp (the prompt says Password:)")
         if key_only_from:
@@ -314,6 +370,11 @@ def wanted(codes, key_only, forwarding=True):
     if not forwarding:
         w.update({k.lower(): v for k, v in NO_FORWARDING})
     return w
+
+
+def report_shell():
+    """The report account's login shell: hb's own, in the tree that runs (hb install's /opt/hb)."""
+    return os.path.join(util.HB_ROOT, "hooks", "report-shell")
 
 
 NO_ROUTE = "no route"
@@ -400,10 +461,12 @@ def set_in(key):
     return list(dict.fromkeys(p for p, _, k, _, _ in sshd_lines() if k == key and p != DROPIN))
 
 
-def overrides(pinned):
+def overrides(pinned, reporting):
     """Lines outside hb's drop-in that can undo what it pins for some connections, whatever sshd -T
     says for the ones hb asks about: a pinned keyword inside a Match block (a matching block's
-    value beats a global one, whichever file comes first)."""
+    value beats a global one, whichever file comes first), and with the report account, what would
+    make its session run something other than its shell from hb's tree: a ForceCommand
+    internal-sftp (sshd runs that itself) or a ChrootDirectory (the shell looked up inside it)."""
     out = []
     for path, n, key, value, in_match in sshd_lines():
         if path == DROPIN:
@@ -411,6 +474,13 @@ def overrides(pinned):
         if in_match and key in pinned:
             out.append(f"{path} line {n}: {key} inside a Match block can undo hb's for some connections "
                        "(hb pins it for everyone: set it outside Match blocks, or not at all)")
+        # what a session of the report account runs: its shell, from this box's hb tree, and nothing else
+        if reporting and key == "forcecommand" and re.match(r"internal-sftp(\s|$)", value):
+            out.append(f"{path} line {n}: ForceCommand internal-sftp: for {report.USER} it would run in sshd "
+                       "instead of the account's shell (scope its Match block to other users)")
+        if reporting and key == "chrootdirectory" and value.lower() != "none":
+            out.append(f"{path} line {n}: ChrootDirectory: for {report.USER}, sshd would look for its shell inside "
+                       "it, not in hb's tree (scope its Match block to other users)")
     return out
 
 
@@ -458,7 +528,7 @@ def sshd_mismatches(cfg, sv):
         out.append(f"{key} is {have!r} for {', '.join(who)}, hb wants {want!r}"
                    + (f" (see {', '.join(where)})" if where else ""))
     pinned = {*wanted(codes, False, forwarding), *wanted(codes, True, forwarding)}
-    return out + overrides(pinned)
+    return out + overrides(pinned, bool(sv.get("report")))
 
 
 # --- survey -------------------------------------------------------------------------
@@ -511,8 +581,10 @@ def survey(cfg):
     s = cfg["ssh"]
     out = {"errors": [], "notes": [], "files": [], "group": None, "managed": bool(s["keys"])}
     if not s["keys"]:
-        if s.get("forwarding", True) is not True:
-            out["errors"].append("ssh.forwarding = false needs ssh.keys: without them hb ssh manages nothing")
+        asked = [k for k, v in (("report.key", (cfg.get("report") or {}).get("key")),
+                                ("ssh.forwarding = false", s.get("forwarding", True) is not True)) if v]
+        if asked:
+            out["errors"].append(f"{' and '.join(asked)} need ssh.keys: without them hb ssh manages nothing")
         return out
     keys, out["errors"] = parse_keys(s["keys"])
     nets = []
@@ -522,6 +594,7 @@ def survey(cfg):
         except ValueError:
             out["errors"].append(f"ssh.key_only_from: {n!r} is not a network")
     rescue = cfg["breakglass"]["user"]
+    rep = report_settings(cfg, out["errors"], keys)
     # hb writes the key files itself: a link among them is someone else's, not hb's to replace or follow
     links = {n for n in (os.listdir(KEYDIR) if os.path.isdir(KEYDIR) and not os.path.islink(KEYDIR) else [])
              if os.path.islink(os.path.join(KEYDIR, n))}
@@ -545,13 +618,21 @@ def survey(cfg):
         if extra:
             out["notes"].append(f"{user}'s ~/.ssh/authorized_keys has {len(extra)} key(s) not in ssh.keys "
                                 f"({', '.join(key_label(k) for k in extra)}); sshd won't read that file")
+    if rep and report.USER not in links:
+        path = os.path.join(KEYDIR, report.USER)
+        have, want = read(path), render_report_key(*rep)
+        if have != want:
+            out["files"].append((path, have, want, 0o644, (["new"] if have is None else []) + [
+                f"{report.USER}: the key {key_label(rep[0])} from {', '.join(rep[1])}, running one command"]))
+        elif loose(path):
+            out["files"].append((path, have, want, 0o644, [f"{loose(path)}: rewritten as root's, 644"]))
     out["keydir"] = loose(KEYDIR, 0o755)
     if out["keydir"] == "a link":                     # where it leads isn't hb's to judge, nor to replace
         out["errors"].append(f"{KEYDIR} is a link: make it a folder of root's by hand")
         out["keydir"] = None
     if os.path.isdir(KEYDIR):
         for name in sorted(os.listdir(KEYDIR)):
-            if name not in keys and name != rescue and name not in links:
+            if name not in keys and name != rescue and not (rep and name == report.USER) and name not in links:
                 out["files"].append((os.path.join(KEYDIR, name), read(os.path.join(KEYDIR, name)), None,
                                      0o644, ["remove: not in ssh.keys"]))
 
@@ -559,11 +640,11 @@ def survey(cfg):
     if not isinstance(forwarding, bool):
         out["errors"].append(f"ssh.forwarding: {forwarding!r} is not true or false")
         forwarding = False
-    want = render_dropin(s["codes"], nets, forwarding)
+    want = render_dropin(s["codes"], nets, forwarding, reporting=bool(rep))
     have = read(DROPIN)
     if have != want:
         if have is None:
-            ch = ["new"] + describe_dropin(s["codes"], nets, forwarding)
+            ch = ["new"] + describe_dropin(s["codes"], nets, forwarding, reporting=bool(rep))
         else:
             ch = line_diff(have, want) or ["layout only"]
         out["files"].append((DROPIN, have, want, 0o600, ch))
@@ -579,16 +660,33 @@ def survey(cfg):
             ch = ["the code check takes the place of Fedora's password step" if s["codes"]
                   else "Fedora's password step comes back in place of the code check"]
             out["files"].append((PAM, pam_have, pam_new, 0o644, ch))
-    bad = unsafe_tree() if s["codes"] else None
-    if bad:
+    bad = unsafe_tree() if s["codes"] or rep else None
+    if bad and s["codes"]:
         live = pam_have is not None and pam_hb_lines()[1] in pam_have.splitlines()
         out["errors"].append(f"sshd {'runs' if live else 'would run'} {totp_path()} as root, but {bad}: "
                              "use the copy in /opt/hb that hb install makes (sudo hb ...)")
+    if bad and rep:
+        out["errors"].append(f"{report.USER}'s shell would be {report_shell()}, but {bad}: "
+                             "use the copy in /opt/hb that hb install makes (sudo hb ...)")
 
-    members = set(keys) | ({rescue} if rescue and user_exists(rescue) else set())
+    members = set(keys) | ({rescue} if rescue and user_exists(rescue) else set()) | ({report.USER} if rep else set())
     out["group"] = (group_members(), members)
     out["users"] = sorted(keys)
     out["nets"] = nets
+    out["report"] = rep[1] if rep else []
+    out["account"] = bool(rep) and not user_exists(report.USER)
+    out["shell"] = None                               # the report account's shell now, when hb sets its own
+    if rep and not out["account"]:                    # made by someone else: hb status writes for its group
+        pw = pwd.getpwnam(report.USER)
+        try:
+            own = grp.getgrgid(pw.pw_gid).gr_name
+        except KeyError:
+            own = "(none)"
+        if own != report.USER:
+            out["errors"].append(f"the account {report.USER} exists with primary group {own}: hb writes the report "
+                                 f"for a group of its own, {report.USER} (userdel it, and hb ssh apply makes it)")
+        if pw.pw_shell != report_shell():
+            out["shell"] = pw.pw_shell or "(none)"
     return out
 
 
@@ -632,6 +730,11 @@ def preflight(cfg, sv):
 def show_plan(sv):
     for e in sv["errors"]:
         print(f"cannot  {e}")
+    if sv.get("account"):
+        print(f"account {report.USER}: new, no password, shell {report_shell()} "
+              "(what hb watch on another box logs in as: it prints this box's checks, nothing else)")
+    if sv.get("shell"):
+        print(f"account {report.USER}: shell {sv['shell']} -> {report_shell()} (prints this box's checks, nothing else)")
     if sv.get("keydir"):
         print(f"{KEYDIR}: {sv['keydir']}: becomes root's, 755")
     ch = group_changes(sv["group"]) if sv["group"] else []
@@ -653,7 +756,8 @@ def show_plan(sv):
 
 
 def pending_changes(sv):
-    return bool(sv["files"]) or bool(sv["group"] and group_changes(sv["group"])) or bool(sv.get("keydir"))
+    return bool(sv["files"]) or bool(sv["group"] and group_changes(sv["group"])) or bool(sv.get("account")) \
+        or bool(sv.get("shell")) or bool(sv.get("keydir"))
 
 
 def do_plan(cfg):
@@ -668,6 +772,20 @@ def do_plan(cfg):
         print("nothing to change")
         return 0
     return 1
+
+
+def make_report_account():
+    """The report account: a system account with its own group, no password ("*": none matches; not
+    "!", which sshd without PAM takes for a locked account), hb's report shell, and no home of its
+    own (its folder, report.DIR, is root's; hb status makes it)."""
+    rc, _, err = util.run("useradd", "-r", "-U", "-M", "-d", report.DIR, "-s", report_shell(), "-p", "*",
+                          "-c", "hb: this box's checks, for hb watch", report.USER)
+    return None if rc == 0 else f"useradd {report.USER}: {err.strip()}"
+
+
+def set_report_shell():
+    rc, _, err = util.run("usermod", "-s", report_shell(), report.USER)
+    return None if rc == 0 else f"usermod -s {report_shell()} {report.USER}: {err.strip()}"
 
 
 def set_group(have, want):
@@ -742,7 +860,10 @@ def do_apply(cfg, yes):
     if err:
         print(f"{err}; nothing changed")
         return 2
-    err = set_group(have, want)
+    # not put back by the timer: these only narrow what hb-report can do, or let sshd read the keys
+    err = make_report_account() if sv.get("account") else set_report_shell() if sv.get("shell") else None
+    if not err:
+        err = set_group(have, want)
     if not err and (sv["files"] or sv.get("keydir")):
         if sv.get("keydir"):
             os.chown(KEYDIR, 0, 0)
@@ -810,7 +931,8 @@ def summary(cfg, sv):
         how = "key + code" + (f", key only from {', '.join(sv['nets'])}" if sv.get("nets") else "")
     else:
         how = "key only"
-    return f"{who}; {how}"
+    rep = f"; {report.USER} from {', '.join(sv['report'])}" if sv.get("report") else ""
+    return f"{who}; {how}{rep}"
 
 
 def verdict(cfg):
@@ -823,7 +945,8 @@ def verdict(cfg):
     if pend is not None:
         return 1, f"warn: waiting for hb ssh confirm (reverts at {guard.until_text(pend)})"
     if pending_changes(sv):
-        what = ([f"group {GROUP}"] if group_changes(sv["group"]) else []) + ([KEYDIR] if sv.get("keydir") else []) \
+        what = ([f"account {report.USER}"] if sv.get("account") or sv.get("shell") else []) \
+            + ([f"group {GROUP}"] if group_changes(sv["group"]) else []) + ([KEYDIR] if sv.get("keydir") else []) \
             + [f[0] for f in sv["files"]]
         return 1, "pending: " + ", ".join(what)
     bad = sshd_mismatches(cfg, sv)

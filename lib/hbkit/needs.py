@@ -232,6 +232,7 @@ TABLE = [
     Need(["useradd", "usermod", "userdel", "groupadd", "groupdel", "gpasswd", "chpasswd"], "shadow-utils", [
         Use("harden", setting("harden.admins", "harden.remove_accounts"), why="admin accounts, removing accounts"),
         Use("ssh", setting("ssh.keys"), why="the hb-ssh group"),
+        Use("ssh", setting("report.key"), why="the report account (hb watch on another box reads it)"),
         Use("breakglass", setting("breakglass.user"), why="the rescue account"),
         Use("rebuild", setting("backup.repo"), why="accounts on a rebuilt box")]),
     Need(["hostname"], "hostname", [Use("backup", setting("backup.repo"), why="the host name the backups go under")]),
@@ -250,8 +251,10 @@ TABLE = [
         Use("fail2ban", setting("fail2ban.enabled"), why="the jail's ports, and whether a key comes before the code"),
         Use("harden", setting("harden.permit_root_login", "harden.x11_forwarding"), why="sshd's settings"),
         Use("breakglass", setting("breakglass.user"), why="the rescue login")]),
+    Need(["ssh"], "openssh-clients", [Use("watch", setting("watch.boxes"), why="asks the watched boxes")]),
     Need(["ssh-keygen"], "openssh", [
         Use("breakglass", setting("breakglass.user"), why="the kit's key"),
+        Use("watch", setting("watch.boxes"), why="its key (hb watch key)"),
         Use("inventory", either(setting("backup.repo"), timer("hb-inventory")),
             why="the authorized keys' fingerprints in the state dump; without it they read \"(no keys)\"")]),
     Need(["pam_exec.so"], "pam", find=pam_module, uses=[

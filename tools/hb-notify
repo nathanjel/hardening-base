@@ -38,6 +38,7 @@ from hbkit import config, util  # noqa: E402
 LEVELS = ("info", "warn", "fail")
 KEEP_EVENTS = 500
 SMS_CHARS = 160  # one GSM-7 segment
+GSM_EXTENDED = set("^{}\\[~]|")   # two septets each in GSM-7; the backquote has none (it would force UCS-2)
 
 
 def paths():
@@ -73,8 +74,16 @@ def sms_text(level, key, text, name=""):
     """One SMS: the box's name (notify.name, else the short hostname), the level, the key, the text."""
     host = name or socket.gethostname().split(".")[0]
     line = f"{host} {level.upper()} {key}: {' '.join(text.split())}"
-    line = line.encode("ascii", "replace").decode()
-    return line if len(line) <= SMS_CHARS else line[:SMS_CHARS - 3] + "..."
+    line = line.encode("ascii", "replace").decode().replace("`", "'")
+    if sum(2 if c in GSM_EXTENDED else 1 for c in line) <= SMS_CHARS:
+        return line
+    out, used = "", 3                                  # room for "..."
+    for c in line:
+        used += 2 if c in GSM_EXTENDED else 1
+        if used > SMS_CHARS:
+            break
+        out += c
+    return out + "..."
 
 
 def record(level, key, text):

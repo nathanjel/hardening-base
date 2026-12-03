@@ -1,0 +1,365 @@
+#!/usr/bin/python3 -IB
+"""hb-watch — other boxes' checks, read from them, one line per box here.
+
+  hb watch status       one line per box: "LEVEL watch.BOX DETAIL"
+                        (hb status reads these every 15 minutes, as it reads hb health's)
+  hb watch check        one-line verdict (exit 0 ok, 1 warn, 2 fail)
+  hb watch key          make this box's key for it if there is none; print what each watched
+                        box's hb.toml needs ([report])
+
+Each watched box runs hb with a report account (hb ssh, report.key and report.from in its
+hb.toml): this box's public key, accepted from this box's address only. The account's shell
+prints that box's latest hb status results and nothing else, whatever it is asked to run; no
+forwarding, and the key opens nothing on any other box. A watched box holds no credential for
+anything; it never connects out. This box asks over SSH (port 22 by default) with its own key,
+the box's host key pinned in [watch] (never learnt on first use), and no agent, config file or
+forwarding.
+
+What a box answers is untrusted: a box broken into could say anything. Only the report's form is
+taken (check names, ok/warn/fail/skip, plain text, all bounded). So this catches what goes wrong
+on a box (an upgrade failing, a full disk, a certificate running out, hb itself stopped, the box
+gone), not an intruder who controls it.
+
+  watch.BOX    the worst of that box's checks, and those that fail or warn, with what each says
+               (fails first, as many as fit). warn: no answer (a reboot, say), or its clock ahead
+               of this box's. fail: no answer for watch.stale_minutes, or an answer whose results
+               are that old (hb status stopped there)
+
+hb status passes these to hb notify like its own checks: a box failing on two refreshes in a row
+is a text, through this box's route. A check that starts failing on a box that already fails
+sends nothing new (hb watch status, or the banner, shows them all).
+
+Config ([watch] in hb.toml): boxes (name, address, host_key: the box's own public host key, as
+in its /etc/ssh/ssh_host_ed25519_key.pub; port), stale_minutes. The key: /etc/hb/secrets/watch-key.
+"""
+import base64
+import binascii
+import ipaddress
+import os
+import re
+import selectors
+import socket
+import struct
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import config, report, util  # noqa: E402
+
+KEY = "/etc/hb/secrets/watch-key"
+SSH = "/usr/bin/ssh"            # the client by its full path: nothing earlier on PATH stands in for it
+TIMEOUT = 40                    # seconds for one box: connect, log in, answer
+PARALLEL = 8                    # boxes asked at once
+ERR_MAX = 4096
+NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,30}")           # matched whole (fullmatch)
+HOST = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}")
+HOST_KEYS = {"ssh-ed25519": "ssh-ed25519", "ecdsa-sha2-nistp256": "ecdsa-sha2-nistp256",
+             "ecdsa-sha2-nistp384": "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521": "ecdsa-sha2-nistp521",
+             "ssh-rsa": "rsa-sha2-512,rsa-sha2-256"}        # the type, and what ssh then accepts
+RANK = {"skip": 0, "ok": 1, "warn": 2, "fail": 3}
+LINE_MAX = 300                  # a box's line: its checks that need attention, as many as fit
+
+
+# --- settings -------------------------------------------------------------------------
+
+def host_key_problem(text):
+    parts = str(text).split()
+    if len(parts) < 2 or parts[0] not in HOST_KEYS:
+        return f"not a host key line ({', '.join(HOST_KEYS)} BASE64)"
+    try:
+        blob = base64.b64decode(parts[1], validate=True)
+        n = struct.unpack(">I", blob[:4])[0]
+        if blob[4:4 + n].decode() != parts[0]:
+            return "its type and its key don't agree"
+    except (binascii.Error, ValueError, struct.error, UnicodeDecodeError):
+        return "not a host key (its base64 doesn't decode)"
+    return None
+
+
+def boxes(cfg):
+    """([{name, address, port, host_key}], [problems])."""
+    w = cfg["watch"]
+    out, problems, names = [], [], set()
+    if isinstance(w["stale_minutes"], bool) or not isinstance(w["stale_minutes"], int) or w["stale_minutes"] < 20:
+        problems.append(f"watch.stale_minutes {w['stale_minutes']!r}: a whole number, 20 or more")
+    if not isinstance(w["boxes"], list):
+        return [], problems + ["watch.boxes: a list of tables (name, address, host_key)"]
+    for i, b in enumerate(w["boxes"], 1):
+        where = f"watch.boxes[{i}]"
+        if not isinstance(b, dict):
+            problems.append(f"{where}: a table (name, address, host_key)")
+            continue
+        unknown = set(b) - {"name", "address", "host_key", "port"}
+        if unknown:
+            problems.append(f"{where}: unknown {', '.join(sorted(unknown))}")
+            continue
+        name, addr, hk, port = b.get("name"), b.get("address"), b.get("host_key"), b.get("port", 22)
+        if not isinstance(name, str) or not NAME.fullmatch(name):
+            problems.append(f"{where}: name {name!r}: lower-case letters, digits and -, at most 31")
+            continue
+        where = f"watch.boxes {name}"
+        if name in names:
+            problems.append(f"{where}: listed twice")
+            continue
+        names.add(name)
+        try:
+            addr = str(ipaddress.ip_address(addr))
+        except ValueError:
+            if not isinstance(addr, str) or not HOST.fullmatch(addr):
+                problems.append(f"{where}: address {addr!r}: an IP address or a host name")
+                continue
+        why = host_key_problem(hk)
+        if why:
+            problems.append(f"{where}: host_key: {why}")
+            continue
+        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+            problems.append(f"{where}: port {port!r}")
+            continue
+        out.append({"name": name, "address": addr, "port": port, "host_key": " ".join(hk.split()[:2])})
+    return out, problems
+
+
+# --- asking a box ---------------------------------------------------------------------
+
+def known_hosts_line(box):
+    host = box["address"] if box["port"] == 22 else f"[{box['address']}]:{box['port']}"
+    return f"{host} {box['host_key']}\n"
+
+
+def ssh_command(box, known):
+    o = ["-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none", "-o", "BatchMode=yes",
+         "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known}", "-o", "GlobalKnownHostsFile=/dev/null",
+         "-o", "UpdateHostKeys=no", "-o", f"HostKeyAlgorithms={HOST_KEYS[box['host_key'].split()[0]]}",
+         "-o", "CheckHostIP=no", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2",
+         "-o", "PasswordAuthentication=no", "-o", "KbdInteractiveAuthentication=no", "-o", "PubkeyAuthentication=yes",
+         "-o", "ForwardAgent=no", "-o", "ForwardX11=no", "-o", "ClearAllForwardings=yes", "-o", "RequestTTY=no",
+         "-o", "ControlMaster=no", "-o", "ControlPath=none", "-o", "PermitLocalCommand=no", "-o", "LogLevel=ERROR"]
+    return [SSH, "-F", "/dev/null", "-T", "-i", KEY, *o, "-p", str(box["port"]), "-l", report.USER,
+            "--", box["address"], "report"]
+
+
+def fetch(cmd, timeout=TIMEOUT):
+    """(stdout bytes, None), or (None, why). Never more than report.MAX_BYTES read, never longer
+    than timeout."""
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        return None, f"{cmd[0]}: {e.strerror}"
+    out, err = b"", b""
+    deadline = time.monotonic() + timeout
+    sel = selectors.DefaultSelector()
+    sel.register(p.stdout, selectors.EVENT_READ)
+    sel.register(p.stderr, selectors.EVENT_READ)
+    why = None
+    try:
+        while sel.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                why = f"no answer in {timeout} s"
+                break
+            for key, _ in sel.select(left):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                elif key.fileobj is p.stdout:
+                    out += chunk
+                elif len(err) < ERR_MAX:
+                    err += chunk[:ERR_MAX - len(err)]
+            if len(out) > report.MAX_BYTES:
+                why = f"more than {report.MAX_BYTES // 1024} KB"
+                break
+    finally:
+        sel.close()
+        if why:
+            p.kill()
+        try:
+            rc = p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            rc = p.wait()
+        p.stdout.close()
+        p.stderr.close()
+    if why:
+        return None, why
+    if rc != 0:
+        lines = [report.clean(l, 160) for l in err.decode(errors="replace").splitlines() if l.strip()]
+        return None, lines[-1] if lines else f"ssh exit {rc}"
+    return out, None
+
+
+def state_path():
+    return os.path.join(util.state_dir("watch"), "state.json")
+
+
+def minutes_ago(now, ts):
+    m = int(max(0, now - ts) // 60)
+    return f"{m} min ago" if m < 120 else f"{m // 60} h ago"
+
+
+def hhmm(ts):
+    return time.strftime("%d %b %H:%M", time.localtime(ts))
+
+
+def look(cfg, now=None):
+    """[(level, "watch.BOX", detail)], one per box, and the problems with the settings."""
+    now = now or time.time()
+    bs, problems = boxes(cfg)
+    if not bs:
+        return [], problems
+    stale = cfg["watch"]["stale_minutes"] * 60
+    st = util.read_json(state_path(), {}) or {}
+    lines = []
+    # all at once (a few at a time): one slow box mustn't use up hb status's time for the rest
+    with ThreadPoolExecutor(max_workers=min(PARALLEL, len(bs))) as pool:
+        asked = [(b, pool.submit(look_at, b, st.setdefault(b["name"], {}), now, stale)) for b in bs]
+    for b, answer in asked:
+        try:
+            lines.append(answer.result())
+        except Exception as e:                         # one box's answer never stops the others
+            lines.append(("fail", f"watch.{b['name']}", f"couldn't judge its answer: {report.clean(repr(e), 120)}"))
+    for name in [n for n in st if n not in {b["name"] for b in bs}]:
+        del st[name]                                   # a box no longer watched, and its pin
+        try:
+            os.unlink(os.path.join(util.state_dir("watch"), f"known_hosts.{name}"))
+        except OSError:
+            pass
+    util.write_json(state_path(), st)
+    return lines, problems
+
+
+def look_at(b, mine, now, stale):
+    """The line for one box; mine is its state (when it last answered, since when it doesn't)."""
+    if not os.path.isfile(KEY):
+        data, why = None, "no key here: sudo hb watch key"
+    else:
+        known = os.path.join(util.state_dir("watch"), f"known_hosts.{b['name']}")   # one pin per box
+        util.write_atomic(known, known_hosts_line(b), mode=0o600)
+        raw, why = fetch(ssh_command(b, known))
+        data, why = report.parse(raw) if raw is not None else (None, why)
+    key = f"watch.{b['name']}"
+    if data is None:
+        since = mine.get("ok") or mine.setdefault("trying", now)
+        level = "fail" if now - since >= stale else "warn"
+        text = (f"no answer since {hhmm(since)}" if mine.get("ok") else f"never answered (since {hhmm(since)})")
+        return level, key, f"{text}: {why}"
+    mine.pop("trying", None)
+    mine["ok"] = now
+    level, text = judged(data["checks"])
+    age = now - data["ts"]
+    if age >= stale:
+        return "fail", key, f"its hb status last ran {hhmm(data['ts'])} (is hb-status.timer running there?); {text}"
+    if age < -300:
+        return max(level, "warn", key=RANK.get), key, f"its clock is {round(-age / 60)} min ahead of this box's; {text}"
+    return level, key, f"{text} (checked {minutes_ago(now, data['ts'])})"
+
+
+def judged(checks, budget=LINE_MAX):
+    """(the worst level, the text) of a box's checks: the names of those that fail, then of those
+    that warn, then what each says, as much as fits in budget (an SMS shows the start); else how
+    many there are, all ok."""
+    bad = sorted(((lv, n, d) for n, (lv, d) in checks.items() if lv in ("warn", "fail")),
+                 key=lambda x: (-RANK[x[0]], x[1]))
+    n = f"{len(checks)} check{'' if len(checks) == 1 else 's'}"
+    if not bad:
+        return "ok", f"{n}, all ok"
+    names = fit([name for _, name, _ in bad], ", ", budget // 2)
+    text = f"{names} ({len(bad)} of {n})"
+    details = fit([f"{name}: {d}" for _, name, d in bad if d], "; ", budget - len(text) - 2)
+    return bad[0][0], text + (f": {details}" if details else "")
+
+
+def fit(parts, sep, room):
+    """parts joined by sep, as many as fit in room, and how many more there are (the first one cut
+    short if it alone is too long)."""
+    out = []
+    for i, p in enumerate(parts):
+        more = f"{sep}and {len(parts) - i - 1} more" if i < len(parts) - 1 else ""
+        if len(sep.join(out + [p])) + len(more) > room:
+            if out:
+                return sep.join(out) + f"{sep}and {len(parts) - i} more"
+            p = p[:max(0, room - len(more) - 3)] + "..."
+        out.append(p)
+    return sep.join(out)
+
+
+def verdict(lines, problems):
+    if problems:
+        return 2, "fail: " + problems[0]
+    if not lines:
+        return 0, "ok: not configured"
+    worst = max(lines, key=lambda x: RANK[x[0]])
+    if RANK[worst[0]] >= RANK["warn"]:
+        n = len([x for x in lines if x[0] == worst[0]])
+        return (2 if worst[0] == "fail" else 1), f"{worst[0]}: {worst[1][6:]}: {worst[2]}" + \
+            (f" (and {n - 1} more)" if n > 1 else "")
+    return 0, f"ok: {len(lines)} box{'' if len(lines) == 1 else 'es'}, all ok"
+
+
+# --- the key --------------------------------------------------------------------------
+
+def my_addresses():
+    """This box's addresses that other boxes would see (no loopback, no link-local)."""
+    rc, out, _ = util.run("ip", "-o", "addr", "show", "scope", "global")
+    found = re.findall(r"\binet6? ([0-9a-fA-F.:]+)/\d+", out) if rc == 0 else []
+    return [a for a in found if not ipaddress.ip_address(a).is_loopback]
+
+
+def do_key(cfg):
+    if not os.path.isfile(KEY):
+        os.makedirs(os.path.dirname(KEY), mode=0o700, exist_ok=True)
+        host = socket.gethostname().split(".")[0]
+        rc, _, err = util.run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"hb-watch@{host}", "-f", KEY)
+        if rc != 0:
+            print(f"ssh-keygen: {err.strip()}", file=sys.stderr)
+            return 2
+        print(f"made {KEY}")
+    try:
+        with open(KEY + ".pub") as f:
+            pub = " ".join(f.read().split()[:3])
+    except OSError as e:
+        print(f"{KEY}.pub: {e.strerror}", file=sys.stderr)
+        return 2
+    addrs = my_addresses()
+    print("\nIn each watched box's hb.toml, with the address it sees this box connect from"
+          + (f" (this box's: {', '.join(addrs)})" if addrs else "") + ":\n")
+    print("[report]")
+    print(f'key = "{pub}"')
+    print(f'from = ["{addrs[0] if addrs else "ADDRESS"}/{128 if addrs and ":" in addrs[0] else 32}"]')
+    print("\nthen on that box: sudo hb ssh plan; sudo hb ssh apply (and confirm), and here, in [watch]:")
+    print('boxes = [{ name = "...", address = "...", host_key = "<its /etc/ssh/ssh_host_ed25519_key.pub>" }]')
+    return 0
+
+
+def main(argv):
+    verb = argv[1] if len(argv) > 1 else "status"
+    if verb in ("help", "-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if os.geteuid() != 0:
+        print("error: run with sudo", file=sys.stderr)
+        return 2
+    cfg = config.load()
+    if verb == "key":
+        return do_key(cfg)
+    if verb not in ("status", "check"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    with util.Lock(os.path.join(util.state_dir("watch"), "lock")):
+        lines, problems = look(cfg)
+    rc, line = verdict(lines, problems)
+    if verb == "check":
+        print(line)
+        return rc
+    for p in problems:
+        print(f"fail  watch  {p}")
+    width = max([len(n) for _, n, _ in lines] + [0])
+    for level, name, detail in lines:
+        print(f"{level:<5} {name:<{width}}  {detail}")
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

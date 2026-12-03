@@ -162,6 +162,14 @@ DEFAULTS = {
         "forwarding": True,     # false: no agent, TCP, X11 or socket forwarding (a box running unreviewed code)
         "revert_minutes": 5,
     },
+    "report": {
+        "key": "",              # the watching box's public key (hb watch key there): it may read this box's checks
+        "from": [],             # the networks it connects from, e.g. ["198.51.100.10/32"]
+    },
+    "watch": {
+        "boxes": [],            # [{name, address, host_key[, port]}]: boxes whose checks this box reads
+        "stale_minutes": 45,    # no answer, or results this old: a fail (a reboot is a warn)
+    },
     "totp": {
         "issuer": "",
     },

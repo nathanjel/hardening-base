@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from tools import load_tool, temp_state  # noqa: E402
 
 ssh = load_tool("ssh")
+real_getpwnam = ssh.pwd.getpwnam
 SSHD = shutil.which("sshd") or "/usr/sbin/sshd"
 ME = getpass.getuser()
 
@@ -250,15 +251,17 @@ class SshdTest(unittest.TestCase):
                              capture_output=True, text=True, check=True).stdout
         return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
 
-    def mismatches(self, codes=True, dropin=None, files=None, forwarding=True, main=""):
-        self.write("10-hb-ssh.conf", dropin or ssh.render_dropin(codes, ["10.77.0.0/24"], forwarding))
+    def mismatches(self, codes=True, dropin=None, files=None, forwarding=True, reporting=False, main=""):
+        self.write("10-hb-ssh.conf", dropin or ssh.render_dropin(codes, ["10.77.0.0/24"], forwarding,
+                                                                  reporting=reporting))
         for name, text in (files or {}).items():
             self.write(name, text)
         if main:
             with open(f"{self.d}/main", "a") as f:
                 f.write(main)
         cfg = {"ssh": {"codes": codes, "forwarding": forwarding}, "breakglass": {"user": ""}}
-        sv = {"users": [ME], "nets": ["10.77.0.0/24"], "group": (None, {ME})}
+        sv = {"users": [ME], "nets": ["10.77.0.0/24"], "group": (None, {ME}),
+              "report": ["198.51.100.10/32"] if reporting else []}
         return ssh.sshd_mismatches(cfg, sv)
 
     def test_the_dropin_holds(self):
@@ -381,6 +384,22 @@ class SshdTest(unittest.TestCase):
         self.assertEqual(len(bad), 2, bad)
         self.assertIn("60-later.conf", bad[0])
 
+    def test_the_report_account(self):
+        dropin = ssh.render_dropin(True, ["10.77.0.0/24"], reporting=True)
+        self.assertEqual(self.mismatches(reporting=True), [])                  # the block changes no one else
+        self.write("10-hb-ssh.conf", dropin)
+        out = subprocess.run([SSHD, "-T", "-f", f"{self.d}/main", "-h", f"{self.d}/hostkey", "-C",
+                              "user=hb-report,host=x,addr=198.51.100.10,laddr=192.0.2.1,lport=22"],
+                             capture_output=True, text=True, check=True).stdout
+        eff = dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
+        self.assertEqual(eff["forcecommand"], "/usr/bin/cat /var/lib/hb-report/status.json")
+        self.assertEqual((eff["authenticationmethods"], eff["permittty"], eff["disableforwarding"]),
+                         ("publickey", "no", "yes"))
+        # everyone else: as before, no forced command, the code from the internet
+        mine = self.effective(dropin, "203.0.113.9")
+        self.assertEqual(mine["forcecommand"], "none")
+        self.assertEqual(mine["authenticationmethods"], "publickey,keyboard-interactive:pam")
+
     def test_a_match_block_sshd_t_isn_t_asked_about_is_caught_from_its_text(self):
         # another port or local address than the ones asked about: sshd -T can't see it, the text can
         block = "Match LocalAddress 10.77.0.9 LocalPort 2222\n    AllowAgentForwarding yes\n"
@@ -409,6 +428,20 @@ class SshdTest(unittest.TestCase):
         bad = self.mismatches(main=f'Include "{self.d}/extra dir/*.conf"\n')
         self.assertTrue(any(f"{self.d}/extra dir/x.conf line 2: authenticationmethods inside a Match block" in b
                             for b in bad), bad)
+
+    def test_a_chroot_would_look_for_the_report_shell_inside_it(self):
+        files = {"60-x.conf": "Match Group hb-ssh\n    ChrootDirectory /srv/jail\n"}
+        bad = self.mismatches(reporting=True, files=files)
+        self.assertTrue(any("60-x.conf line 2: ChrootDirectory: for hb-report" in b for b in bad), bad)
+        self.assertFalse(self.mismatches(reporting=False, files=files))
+        self.assertFalse(self.mismatches(reporting=True, files={"60-x.conf": "Match Group x\n    ChrootDirectory none\n"}))
+
+    def test_sftp_forced_by_another_block_would_bypass_the_report_shell(self):
+        files = {"05-early.conf": "Match Group hb-*\n    ForceCommand internal-sftp -d /tmp\n"}
+        bad = self.mismatches(reporting=True, files=files)
+        self.assertTrue(any("05-early.conf line 2: ForceCommand internal-sftp: for hb-report" in b for b in bad), bad)
+        self.assertFalse(self.mismatches(reporting=False, files=files))     # no report account: not hb's business
+        self.assertFalse(self.mismatches(reporting=True, files={"05-early.conf": "Match Group x\n    ForceCommand /bin/menu\n"}))
 
     def test_key_only(self):
         eff = self.effective(ssh.render_dropin(False, ["10.77.0.0/24"]), "203.0.113.9")
@@ -508,6 +541,51 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(ssh.do_revert(by_timer=True), 0)                # too late: nothing to revert
         self.assertIn("hb-totp verify", self.read(self.pam))
 
+    def test_report_account(self):
+        watch = make_key(tempfile.mkdtemp(), "hb-watch@hub")
+        self.cfg["report"] = {"key": watch, "from": ["198.51.100.10/32", "2001:db8::/64"]}
+        sv = ssh.survey(self.cfg)
+        self.assertEqual(sv["errors"], [])
+        self.assertTrue(sv["account"])
+        self.assertIn("hb-report", sv["group"][1])
+        files = {f[0]: f for f in sv["files"]}
+        keyfile = files[os.path.join(ssh.KEYDIR, "hb-report")]
+        self.assertTrue(keyfile[2].splitlines()[1].startswith(
+            'from="198.51.100.10/32,2001:db8::/64",restrict,command="/usr/bin/cat /var/lib/hb-report/status.json" '
+            'ssh-ed25519 '))
+        self.assertIn("Match User hb-report\n    AuthenticationMethods publickey\n", files[ssh.DROPIN][2])
+        self.assertTrue(files[ssh.DROPIN][2].index("Match User hb-report") < files[ssh.DROPIN][2].index("Match Address"))
+        # apply makes the account first, with hb's shell, then the group with it
+        p = os.path.join(os.path.dirname(self.log), "bin", "useradd")
+        with open(p, "w") as f:
+            f.write(FAKE.format(log=self.log, fail=self.flag))
+        os.chmod(p, stat.S_IRWXU)
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        calls = self.calls()
+        self.assertLess(calls.index(f"useradd -r -U -M -d /var/lib/hb-report -s {ssh.report_shell()} -p *"),
+                        calls.index("gpasswd -M"))
+        self.assertIn("hb-report", calls[calls.index("gpasswd -M"):].splitlines()[0])
+        # the key file and the block go with report.key; the account stays
+        self.group = sorted(sv["group"][1])                            # as apply left it
+        del self.cfg["report"]
+        sv = ssh.survey(self.cfg)
+        files = {f[0]: f for f in sv["files"]}
+        self.assertEqual(files[os.path.join(ssh.KEYDIR, "hb-report")][4], ["remove: not in ssh.keys"])
+        self.assertNotIn("hb-report", files[ssh.DROPIN][2])
+        self.assertNotIn("hb-report", sv["group"][1])
+
+    def test_the_report_shell_prints_the_checks_whatever_it_is_asked(self):
+        shell = ssh.report_shell()
+        self.assertEqual(os.path.dirname(os.path.dirname(shell)), ssh.util.HB_ROOT)
+        with open(shell) as f:
+            self.assertIn(f'"{ssh.report.FILE}"', f.read())
+        for args in (["-c", "echo asked"], ["-c", "/usr/bin/cat /var/lib/hb-report/status.json"], []):
+            r = subprocess.run([shell, *args], capture_output=True, text=True,
+                               env={"PYTHONSTARTUP": "/nonexistent", "PYTHONPATH": "/tmp", "PATH": "/usr/bin"})
+            self.assertNotIn("asked", r.stdout + r.stderr)
+            if not os.path.exists(ssh.report.FILE):                   # not on a test box: cat says which file
+                self.assertIn(ssh.report.FILE, r.stderr)
+
     def test_a_key_file_that_isn_t_root_s_alone_is_rewritten(self):
         self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
         self.group = [ME]                                         # as the (faked) gpasswd would have left it
@@ -542,10 +620,64 @@ class ApplyTest(unittest.TestCase):
     def test_new_options_without_ssh_keys_are_an_error_not_a_no_op(self):
         self.cfg["ssh"]["keys"] = []
         self.cfg["ssh"]["forwarding"] = False
+        self.cfg["report"] = {"key": self.pub, "from": ["198.51.100.10/32"]}
         rc, line = ssh.verdict(self.cfg)
-        self.assertEqual((rc, line), (2, "fail: ssh.forwarding = false needs ssh.keys: "
+        self.assertEqual((rc, line), (2, "fail: report.key and ssh.forwarding = false need ssh.keys: "
                                          "without them hb ssh manages nothing"))
         self.assertEqual(ssh.do_apply(self.cfg, yes=True), 2)
+
+    def test_an_account_made_by_someone_else(self):
+        self.cfg["report"] = {"key": self.pub, "from": ["198.51.100.10/32"]}
+        real = ssh.user_exists
+        self.addCleanup(setattr, ssh, "user_exists", real)
+        ssh.user_exists = lambda name: True if name == "hb-report" else real(name)
+        Pw = type("Pw", (), {"pw_gid": 65534, "pw_shell": "/bin/bash"})
+        Gr = type("Gr", (), {"gr_name": "nogroup"})
+        with mock.patch.object(ssh.pwd, "getpwnam", lambda n: Pw() if n == "hb-report" else real_getpwnam(n)), \
+                mock.patch.object(ssh.grp, "getgrgid", lambda g: Gr()):
+            sv = ssh.survey(self.cfg)
+        self.assertTrue(any(e.startswith("the account hb-report exists with primary group nogroup")
+                            for e in sv["errors"]), sv["errors"])
+        # a shell other than hb's: apply sets hb's
+        self.assertEqual(sv["shell"], "/bin/bash")
+        self.assertTrue(ssh.pending_changes(sv))
+        Gr.gr_name = "hb-report"
+        with mock.patch.object(ssh.pwd, "getpwnam", lambda n: Pw() if n == "hb-report" else real_getpwnam(n)), \
+                mock.patch.object(ssh.grp, "getgrgid", lambda g: Gr()):
+            self.assertTrue(ssh.verdict(self.cfg)[1].startswith("pending: account hb-report"), ssh.verdict(self.cfg))
+        Pw.pw_shell, Gr.gr_name = ssh.report_shell(), "hb-report"
+        p = os.path.join(os.path.dirname(self.log), "bin", "usermod")
+        with open(p, "w") as f:
+            f.write(FAKE.format(log=self.log, fail=self.flag))
+        os.chmod(p, stat.S_IRWXU)
+        with mock.patch.object(ssh.pwd, "getpwnam", lambda n: Pw() if n == "hb-report" else real_getpwnam(n)), \
+                mock.patch.object(ssh.grp, "getgrgid", lambda g: Gr()):
+            sv = ssh.survey(self.cfg)
+            self.assertEqual((sv["errors"], sv["shell"]), ([], None))
+            Pw.pw_shell = "/bin/sh"
+            self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.assertIn(f"usermod -s {ssh.report_shell()} hb-report", self.calls())
+
+    def test_the_report_shell_needs_a_tree_of_root_s(self):
+        self.cfg["report"] = {"key": self.pub, "from": ["198.51.100.10/32"]}
+        ssh.unsafe_tree = lambda: "the folder /home/x is the user x's"
+        errors = ssh.survey(self.cfg)["errors"]
+        self.assertIn(f"hb-report's shell would be {ssh.report_shell()}, but the folder /home/x is the user x's: "
+                      "use the copy in /opt/hb that hb install makes (sudo hb ...)", errors)
+
+    def test_a_key_line_is_one_line(self):
+        second = make_key(tempfile.mkdtemp(), "second")
+        self.cfg["report"] = {"key": f"{self.pub}\n{second}", "from": ["198.51.100.10/32"]}
+        self.assertTrue(any(e.startswith("report.key: not a public key line") for e in ssh.survey(self.cfg)["errors"]))
+        _, errors = ssh.parse_keys([f"{ME} {self.pub}\n{second}"])
+        self.assertEqual(len(errors), 1, errors)
+
+    def test_report_settings(self):
+        for rep, want in (({"key": "ssh-ed25519 nope", "from": ["1.2.3.4/32"]}, "report.key: not a public key line"),
+                          ({"key": f"{self.pub}", "from": []}, "report.from: the watching box's address"),
+                          ({"key": f"{self.pub}", "from": ["1.2.3.4/24"]}, "report.from: '1.2.3.4/24' is not a network")):
+            self.cfg["report"] = rep
+            self.assertTrue(any(e.startswith(want) for e in ssh.survey(self.cfg)["errors"]), (rep, want))
 
     def test_forwarding_setting(self):
         self.cfg["ssh"]["forwarding"] = "no"

@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -IBS
+"""The report account's login shell (hb ssh sets it; hb watch on another box logs in as the account).
+
+sshd runs every session through the login shell, as SHELL -c COMMAND: this one ignores what it is
+asked to run and prints this box's latest hb status results (lib/hbkit/report.py's FILE), so the
+account can do nothing else, whatever sshd's config or the client asks. -I: no PYTHON* variables
+and no user site; -S: no site packages; stdlib only, nothing from hb's tree."""
+import os
+
+os.execv("/usr/bin/cat", ["cat", "/var/lib/hb-report/status.json"])

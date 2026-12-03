@@ -7,7 +7,8 @@
   hb status banner     rewrite the banner from the cache (root)
   hb status check      one-line verdict: is the cache recent?
 
-hb-health's checks count one by one (health.raid, health.disk, ...); every
+hb-health's checks count one by one (health.raid, health.disk, ...), and so do
+the boxes hb watch reads (watch.<box>: the worst of that box's checks); every
 other tool counts as one line. What gets passed to hb-notify:
   fail  when a check fails on two refreshes in a row (so a pod restarting during
         a deploy doesn't page anyone); hb-notify turns it into an SMS
@@ -15,18 +16,22 @@ other tool counts as one line. What gets passed to hb-notify:
   info  when a check that warned or failed is ok again
 The banner lives in /run/motd.d/hb, which sshd shows at login (pam_motd).
 
+With report.key set (hb ssh's report account), each refresh also writes the results where that
+account reads them, for hb watch on the watching box (lib/hbkit/report.py); without it, they go.
+
 Each day's checks are tallied in /var/lib/hb/status/days/<date>.json (35 days kept): how many
 refreshes ran, and for each check how often it was ok, warned or failed, its worst detail and its
 last one. hb audit keeps them for its monthly evidence.
 """
 import datetime
 import os
+import re
 import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import util  # noqa: E402
+from hbkit import config, report, util  # noqa: E402
 
 BANNER = os.environ.get("HB_BANNER", "/run/motd.d/hb")
 LEVEL_OF = {"ok": "ok", "warn": "warn", "fail": "fail", "FAIL": "fail", "skip": "skip"}
@@ -35,6 +40,8 @@ EVENT_HOURS = 72
 DIGEST_HOURS = 36
 DAYS_KEPT = 35
 RANK = {"skip": 0, "ok": 1, "warn": 2, "fail": 3}
+WATCH_KEY = re.compile(r"watch(\.[a-z0-9][a-z0-9-]{0,30})?")    # hb watch's names: watch.BOX, nothing else
+ROW = 79                           # a watched box's banner row at most (no wrap on an 80-column terminal)
 
 
 def cache_path():
@@ -44,7 +51,7 @@ def cache_path():
 def tools():
     d = os.path.join(util.HB_ROOT, "tools")
     names = sorted(n[3:] for n in os.listdir(d) if n.startswith("hb-") and os.access(os.path.join(d, n), os.X_OK))
-    return [n for n in names if n not in ("status", "health")]
+    return [n for n in names if n not in ("status", "health", "watch")]
 
 
 def strip_word(line):
@@ -58,16 +65,25 @@ def minutes(n):
     return f"{n:.0f} minute" + ("" if round(n) == 1 else "s")
 
 
-def collect():
-    """{key: (level, detail)} from hb-health's lines and every other tool's check."""
-    results = {}
-    rc, out, err = util.run(util.HB, "health", "status", timeout=300)
+def lines_of(tool, prefix, results, timeout=300, names=None):
+    """Add a tool's status lines ("LEVEL NAME DETAIL") to results as prefix + NAME, only names that
+    fullmatch names when given; a tool that printed none and failed counts as one failed line."""
+    rc, out, err = util.run(util.HB, tool, "status", timeout=timeout)
+    seen = False
     for line in out.splitlines():
         parts = line.split(None, 2)
-        if len(parts) >= 2 and parts[0] in LEVEL_OF:
-            results[f"health.{parts[1]}"] = (LEVEL_OF[parts[0]], parts[2] if len(parts) > 2 else "")
-    if not results:
-        results["health"] = ("fail", (err.strip().splitlines() or [f"exit {rc}"])[-1])
+        if len(parts) >= 2 and parts[0] in LEVEL_OF and (names is None or names.fullmatch(parts[1])):
+            results[prefix + parts[1]] = (LEVEL_OF[parts[0]], parts[2] if len(parts) > 2 else "")
+            seen = True
+    if not seen and (rc != 0 or tool == "health"):
+        results[tool] = ("fail", (err.strip().splitlines() or [f"exit {rc}"])[-1])
+
+
+def collect():
+    """{key: (level, detail)} from hb-health's lines, hb watch's, and every other tool's check."""
+    results = {}
+    lines_of("health", "health.", results)
+    lines_of("watch", "", results, timeout=600, names=WATCH_KEY)
     for t in tools():
         rc, out, err = util.run(util.HB, t, "check", timeout=300)
         lines = (out.strip() or err.strip()).splitlines()
@@ -139,6 +155,15 @@ def refresh():
             notify("info", key, f"ok again: {detail}" if detail else "ok again")
         new[key] = entry
     util.write_json(cache_path(), {"ts": now, "checks": new})
+    try:
+        if config.load()["report"]["key"]:
+            # its own checks only: two boxes watching each other would otherwise echo a failure for ever
+            report.publish(os.uname().nodename.split(".")[0], now,
+                           {k: v for k, v in new.items() if not k.startswith("watch.")})
+        else:
+            report.withdraw()                           # report.key taken out: nothing left to read
+    except OSError as e:
+        print(f"warning: the report for hb watch: {e}", file=sys.stderr)
     util.run(util.HB, "notify", "flush", timeout=300)
     write_banner()
     return 0
@@ -155,7 +180,10 @@ def render(cache, events, digest=None):
         lines.append(f"hb on {host}, checked {when}: {len(bad)} of {counted} need attention")
         for key in sorted(bad, key=lambda k: (bad[k]["level"] != "fail", k)):
             v = bad[key]
-            lines.append(f"  {v['level'].upper():4}  {key:18} {v['detail']}")
+            line = f"  {v['level'].upper():4}  {key:18} {v['detail']}"
+            if key.startswith("watch.") and len(line) > ROW:
+                line = line[:ROW - 3] + "..."             # a box's text never wraps into a row of its own
+            lines.append(line)
     else:
         extra = [checks[k]["detail"] for k in ("backup", "health.disk") if k in checks and checks[k]["detail"]]
         lines.append(" · ".join([f"hb on {host}, checked {when}: all {counted} checks ok"] + extra))
@@ -168,7 +196,10 @@ def render(cache, events, digest=None):
         lines.append("recent events (hb notify events for more):")
         for e in recent:
             stamp = time.strftime("%d %b %H:%M", time.localtime(e["ts"]))
-            lines.append(f"  {stamp}  {e['level']:4}  {e['key']}: {e['text']}")
+            line = f"  {stamp}  {e['level']:4}  {e['key']}: {e['text']}"
+            if str(e.get("key", "")).startswith("watch.") and len(line) > ROW:
+                line = line[:ROW - 3] + "..."             # a box's text never wraps into a row of its own
+            lines.append(line)
     return "\n".join(lines) + "\n"
 
 

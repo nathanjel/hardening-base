@@ -1,6 +1,7 @@
 """hb-notify (SMS dedupe, daily cap, retries, the fallback route) and hb-status (when to notify, banner)."""
 import contextlib
 import io
+import datetime
 import os
 import sys
 import time
@@ -15,7 +16,8 @@ status = load_tool("status")
 
 
 def cfg(**over):
-    c = {"name": "", "sms_command": [], "sms_fallback": [], "sms_per_day": 5, "repeat_hours": 24, "retry_minutes": 60}
+    c = {"name": "", "sms_command": [], "sms_fallback": [], "sms_per_day": 5,
+         "repeat_hours": 24, "retry_minutes": 60}
     c.update(over)
     return c
 
@@ -33,6 +35,12 @@ class NotifyTest(unittest.TestCase):
                 return f.read().splitlines()
         except OSError:
             return []
+
+    def test_one_segment_as_gsm_7_counts_it(self):
+        t = notify.sms_text("fail", "watch.b1", "{}" * 200, "hub")
+        self.assertLessEqual(sum(2 if c in notify.GSM_EXTENDED else 1 for c in t), notify.SMS_CHARS)
+        self.assertTrue(t.endswith("..."))
+        self.assertNotIn("`", notify.sms_text("fail", "k", "run `x`", "hub"))   # no GSM-7 septet: UCS-2 for all
 
     def test_sms_text_is_short_ascii(self):
         t = notify.sms_text("fail", "health.raid", "degraded: md2 – ó " + "x" * 300)
@@ -230,6 +238,49 @@ class StatusTest(unittest.TestCase):
         self.assertIn("mdadm.Fail: Fail on /dev/md2", text)
         self.assertNotIn("too old", text)
 
+    def test_a_watched_box_is_one_check(self):
+        sent = []
+        status.notify = lambda level, key, text: sent.append((level, key, text))
+
+        def poll(level, detail):
+            self.results = {"watch.b1": (level, detail), "health.disk": ("ok", "")}
+            sent.clear()
+            status.refresh()
+            return list(sent)
+
+        self.assertEqual(poll("fail", "c0: bad (1 of 5 checks)"), [])
+        self.assertEqual(poll("fail", "c0: bad; c1: bad (2 of 5 checks)"),
+                         [("fail", "watch.b1", "c0: bad; c1: bad (2 of 5 checks)")])
+        self.assertEqual(poll("fail", "c0: bad; c1: bad; c2: bad (3 of 5 checks)"), [])   # still the same failure
+        self.assertEqual(poll("ok", "5 checks, all ok (checked 1 min ago)"),
+                         [("info", "watch.b1", "ok again: 5 checks, all ok (checked 1 min ago)")])
+
+    def test_the_report_only_while_report_key_is_set(self):
+        done = []
+        for name in ("publish", "withdraw"):
+            self.addCleanup(setattr, status.report, name, getattr(status.report, name))
+            setattr(status.report, name, lambda *a, n=name: done.append(n if n == "withdraw" else (n, sorted(a[2]))))
+        self.results = {"watch.b1": ("fail", "its disk"), "health.disk": ("ok", ""), "watch": ("ok", "")}
+        self.addCleanup(setattr, status.config, "load", status.config.load)
+        c = status.config.load()
+        status.config.load = lambda: c
+        c["report"]["key"] = ""
+        status.refresh()
+        c["report"]["key"] = "ssh-ed25519 AAAA hub"
+        status.refresh()
+        # its own checks only: a box it watches, watching it back, would echo a failure for ever
+        self.assertEqual(done, ["withdraw", ("publish", ["health.disk", "watch"])])
+
+    def test_a_box_s_text_never_wraps_into_a_row_of_its_own(self):
+        forged = "x" * 50 + "FAIL  health.disk        / 99% used" + " " * 40
+        cache = {"ts": int(time.time()), "checks": {"watch.b1": {"level": "warn", "detail": forged},
+                                                     "backup": {"level": "warn", "detail": "y" * 120}}}
+        events = [{"ts": int(time.time()), "level": "warn", "key": "watch.b1", "text": forged}]
+        rows = status.render(cache, events).splitlines()
+        self.assertTrue(all(len(r) <= 79 for r in rows if "watch.b1" in r))
+        self.assertEqual(len([r for r in rows if "watch.b1" in r]), 2)
+        self.assertTrue(any(len(r) > 79 for r in rows if "backup" in r))      # this box's own: as before
+
     def test_strip_word(self):
         self.assertEqual(status.strip_word("ok: last backup 6 h ago"), "last backup 6 h ago")
         self.assertEqual(status.strip_word("warn: pending code"), "pending code")
@@ -245,6 +296,7 @@ class CollectTest(unittest.TestCase):
             "gamma": (1, "reading the state\n",                                  # a Python crash: exit 1,
                       "Traceback (most recent call last):\nKeyError: 'dnf'\n"),  # the traceback on stderr
             "delta": (1, "", "line 9: x: unbound variable\n"),
+            "watch": (0, "", ""),                                                   # no boxes to watch
         }
         old_run, old_tools = status.util.run, status.tools
         self.addCleanup(setattr, status.util, "run", old_run)
@@ -256,6 +308,29 @@ class CollectTest(unittest.TestCase):
         self.assertEqual(got["beta"], ("warn", "a group change"))
         self.assertEqual(got["gamma"], ("fail", "the check broke: KeyError: 'dnf'"))
         self.assertEqual(got["delta"], ("fail", "the check broke: line 9: x: unbound variable"))
+        self.assertFalse([k for k in got if k.startswith("watch")])
+
+    def test_watched_boxes_count_one_line_each(self):
+        answers = {"health": (0, "ok    disk        / 30% used\n", ""),
+                   "watch": (2, "fail  watch.build-1  no answer since 10:15 (Connection timed out)\n"
+                                "warn  watch.build-2  health.disk: / 85% used (1 of 24 checks) (checked 3 min ago)\n", "")}
+        old_run, old_tools = status.util.run, status.tools
+        self.addCleanup(setattr, status.util, "run", old_run)
+        self.addCleanup(setattr, status, "tools", old_tools)
+        status.util.run = lambda *cmd, timeout=30, **kw: answers[cmd[1]]
+        status.tools = lambda: []
+        got = status.collect()
+        self.assertEqual(got["watch.build-1"], ("fail", "no answer since 10:15 (Connection timed out)"))
+        self.assertEqual(got["watch.build-2"], ("warn", "health.disk: / 85% used (1 of 24 checks) (checked 3 min ago)"))
+        self.assertNotIn("watch", got)
+        # only hb watch's own names: watch.BOX, never one of this box's checks
+        answers["watch"] = (2, "fail  health.disk   forged\nfail  watch.B1   bad name\nok    watch.b1  fine\n"
+                               "fail  watch.b1.x  deeper\n", "")
+        got = status.collect()
+        self.assertEqual(got["health.disk"], ("ok", "/ 30% used"))
+        self.assertEqual(sorted(k for k in got if k.startswith("watch")), ["watch.b1"])
+        answers["watch"] = (1, "", "Traceback (most recent call last):\nKeyError: 'boxes'\n")
+        self.assertEqual(status.collect()["watch"], ("fail", "KeyError: 'boxes'"))
 
 
 if __name__ == "__main__":
