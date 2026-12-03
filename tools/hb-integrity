@@ -24,19 +24,31 @@ integrity.allow names it by default. A mode tighter than the packaged one (no pe
 daemon closing its own state folder, as docker and containerd do) is a note, not counted; one that
 adds a permission (write, setuid, ...) fails, with both modes. rpm keeps modes, dpkg doesn't.
 
-Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too).
+Programs that come from no package (an upstream release unpacked into /opt, say) can be checked
+against a list of their SHA-256 hashes, in sha256sum's format with full paths, as `sha256sum
+/opt/x/bin/*` writes it: integrity.sums names such lists. Each listed file must match its hash
+(a changed one fails, a missing one warns), every entry in a listed file's folder must be listed
+(another file, folder or link there fails), and the lists, the files, their folders and every
+folder above them must be root's alone (whoever else can write there could change a program and
+its hash together). hb reads only through paths that are: a list, file or folder someone else
+could change fails, and isn't read. A list that changed since the check before warns once: the
+programs were upgraded, or someone rewrote it.
+
+Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too), sums.
 """
 import datetime
 import fnmatch
+import hashlib
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, distro, util  # noqa: E402
+from hbkit import config, distro, sudocheck, util  # noqa: E402
 
 # rpm's verify line, which dpkg --verify writes too: the flags (9 columns, or "missing"), the file's
 # kind when it has one (c config, d doc, g ghost, ...), the path, and maybe a note in parentheses
@@ -50,6 +62,8 @@ SCAN_SECONDS = 3 * 3600
 WAIT_SECONDS = 1800
 SCAN_WARN_DAYS = 2
 OWNERS_AT_MOST = 60                        # findings whose package is looked up
+SUM_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](/.+)$")      # sha256sum's: the hash, a space, " " or "*", the path
+FAILS = ("changed", "unlisted", "unsafe", "bad list")         # the kinds of finding that fail; the others warn
 
 
 def settings_problem(cfg):
@@ -57,8 +71,9 @@ def settings_problem(cfg):
     for key in ("enabled", "config_files"):
         if not isinstance(i[key], bool):
             return f"integrity.{key} {i[key]!r} must be true or false"
-    if not isinstance(i["allow"], list) or not all(isinstance(g, str) and g.startswith("/") for g in i["allow"]):
-        return "integrity.allow must be a list of full paths (globs)"
+    for key in ("allow", "sums"):
+        if not isinstance(i[key], list) or not all(isinstance(g, str) and g.startswith("/") for g in i[key]):
+            return f"integrity.{key} must be a list of full paths" + (" (globs)" if key == "allow" else "")
     return None
 
 
@@ -141,7 +156,139 @@ def owner(db, path):
     return first.split(":")[0] if db == "dpkg" else first
 
 
-def scan(cfg, wait=WAIT_SECONDS):
+LIST_MAX = 1 << 20                          # a hash list's size at most
+
+
+def open_regular(path):
+    """(an open binary file, None), or (None, why): a file, never a link, FIFO, device or folder
+    (opening a FIFO would wait forever)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        return None, "a link, not a file" if os.path.islink(path) else e.strerror.lower()
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        return None, "not a regular file"
+    return os.fdopen(fd, "rb"), None
+
+
+def sha256(path):
+    """The file's SHA-256 (hex), or (None, why)."""
+    f, why = open_regular(path)
+    if f is None:
+        return None, why
+    h = hashlib.sha256()
+    with f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest(), None
+
+
+def finding(path, kind, what, lst):
+    return {"path": path, "kind": kind, "what": what, "flags": "", "config": False, "list": lst}
+
+
+SUBJECT = re.compile(r"^(/.*?)(?: is | can be | has | \(a link\) is )(.*)$")
+
+
+def unsafe(problem, lst):
+    """A finding for one of sudocheck.root_only's problems, under the file or folder it names."""
+    m = SUBJECT.match(problem)
+    return finding(m.group(1), "unsafe", [problem[len(m.group(1)) + 1:]], lst) if m else \
+        finding(lst, "unsafe", [problem], lst)
+
+
+def check_sums(cfg, prev=None):
+    """(findings, {list: its own SHA-256}, files listed) for integrity.sums. A list that can't be
+    checked is a finding, never an end to the scan (its result has to be kept)."""
+    found, digests, listed = [], {}, 0
+    for lst in cfg["integrity"]["sums"]:
+        try:
+            f, d, n = check_list(lst, prev)
+        except Exception as e:                        # one list's trouble never ends the scan
+            f, d, n = [finding(lst, "bad list", [f"couldn't be checked: {repr(e)[:120]}"], lst)], {}, 0
+        found += f
+        digests.update(d)
+        listed += n
+    seen, unique = set(), []                              # a folder above two files is judged once
+    for f in found:
+        key = (f["path"], f["kind"], tuple(f["what"]))
+        if key not in seen:
+            seen.add(key)
+            unique.append(f)
+    return unique, digests, listed
+
+
+def check_list(lst, prev):
+    """check_sums for one list. Read only through paths that are root's alone: a list, file or
+    folder someone else could change is a finding, and isn't read (its content would be theirs)."""
+    found, digests = [], {}
+    before = (prev or {}).get("sums") or {}
+    found += [unsafe(p, lst) for p in sudocheck.root_only(lst)]
+    if found:
+        return found, digests, 0
+    f, why = open_regular(lst)
+    if f is None:
+        return [finding(lst, "bad list", [f"can't be read: {why}"], lst)], digests, 0
+    with f:
+        raw = f.read(LIST_MAX + 1)
+    if len(raw) > LIST_MAX:
+        return [finding(lst, "bad list", [f"more than {LIST_MAX // 1024} KB"], lst)], digests, 0
+    digests[lst] = hashlib.sha256(raw).hexdigest()
+    if lst in before and before[lst] != digests[lst]:
+        found.append(finding(lst, "relisted", [f"the list changed since {when(prev['ts'], '%d %b')}"], lst))
+    want = {}
+    for n, line in enumerate(raw.decode(errors="replace").splitlines(), 1):
+        if not line.strip() or line.startswith("#"):
+            continue
+        m = SUM_LINE.fullmatch(line.rstrip("\r\n"))
+        # a plain full path only: the kernel resolves "a/link/../b" through the link, a tidied
+        # path wouldn't, and hb would hash another file than the list names
+        if not m or os.path.normpath(m.group(2)) != m.group(2) or "\0" in m.group(2):
+            found.append(finding(lst, "bad list", [f"line {n} isn't 'SHA256  /full/path': {line[:60]!r}"], lst))
+            continue
+        want[m.group(2)] = m.group(1).lower()
+    for path, digest in sorted(want.items()):
+        # one walk decides: missing, someone else's, or root's alone (and only then read)
+        problems = sudocheck.root_only(path)
+        bad = [p for p in problems if not p.endswith(": no such file or directory")]
+        if bad:
+            found += [unsafe(p, lst) for p in bad]
+            continue
+        if problems:
+            found.append(finding(path, "missing", [], lst))
+            continue
+        have, why = sha256(path)
+        if have is None:
+            found.append(finding(path, "changed", [why], lst))
+        elif have != digest:
+            found.append(finding(path, "changed", ["content"], lst))
+    folders = {}                                      # one look per real folder, however many ways lead to it
+    for p in want:
+        folders.setdefault(os.path.realpath(os.path.dirname(p)), os.path.dirname(p))
+    names = {(os.path.realpath(os.path.dirname(p)), os.path.basename(p)) for p in want}
+    for real, folder in sorted(folders.items()):
+        if sudocheck.root_only(folder):
+            continue                                  # missing, or someone else's: said above, not read
+        try:                                          # closed too: a sticky folder takes anyone's new files
+            open_to = sudocheck.node_problems(folder, os.stat(folder), sticky_ok=False)
+        except OSError:
+            continue
+        if open_to:
+            found += [unsafe(p, lst) for p in open_to]
+            continue
+        try:
+            entries = sorted(os.scandir(folder), key=lambda e: e.name)
+        except OSError:
+            continue                                  # not a folder: its files are said above
+        for e in entries:
+            if (real, e.name) not in names:
+                what = "a link" if e.is_symlink() else "a folder" if e.is_dir() else "a file"
+                found.append(finding(e.path, "unlisted", [what], lst))
+    return found, digests, len(want)
+
+
+def scan(cfg, wait=WAIT_SECONDS, prev=None):
     """A result for the state file: {"ts", "db", "packages", "findings", "other"}, or {"ts",
     "skipped": why} when it couldn't run."""
     now = int(time.time())
@@ -176,7 +323,11 @@ def scan(cfg, wait=WAIT_SECONDS):
         f["package"] = owner(db, f["path"])
         judge_mode(db, f)
     packages = len([x for x in after if x.strip()]) if after is not None else None
-    return {"ts": now, "db": db, "packages": packages, "findings": found, "other": other}
+    r = {"ts": now, "db": db, "packages": packages, "findings": found, "other": other}
+    if cfg["integrity"]["sums"]:
+        sums_found, r["sums"], r["listed"] = check_sums(cfg, prev)
+        found += sums_found
+    return r
 
 
 def state_path():
@@ -184,7 +335,8 @@ def state_path():
 
 
 def allowed(f, cfg):
-    return any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"]["allow"])
+    """integrity.allow quiets package files known to differ; a hash list's findings, never."""
+    return not f.get("list") and any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"]["allow"])
 
 
 def counted(r, cfg):
@@ -197,7 +349,14 @@ def tighter(r, cfg):
 
 def described(f):
     if f["kind"] == "missing":
-        return "missing"
+        return "missing" + (f"; listed in {f['list']}" if f.get("list") else "")
+    if f.get("list"):
+        what = {"changed": "content changed" if f["what"] == ["content"] else f["what"][0],
+                "unlisted": f"{f['what'][0]}, not in the list",
+                "unsafe": f["what"][0], "bad list": f["what"][0], "relisted": f["what"][0]}[f["kind"]]
+        where = ("" if f["path"] == f["list"] else f"; checked for {f['list']}" if f["kind"] == "unsafe"
+                 else f"; {f['list']}" if f["kind"] == "unlisted" else f"; listed in {f['list']}")
+        return what + where
     if f.get("modes"):
         now, was = f["modes"]
         rest = [w for w in f["what"] if w != "mode"]
@@ -213,11 +372,13 @@ def report(r, prev, cfg):
     if "skipped" in r:
         return [f"{when(r['ts'])}: not checked: {r['skipped']}"]
     before = {f["path"] for f in (prev or {}).get("findings", [])}
-    lines = [f"checked {when(r['ts'])} with {r['db']}: {r.get('packages') or '?'} packages"]
+    lines = [f"checked {when(r['ts'])} with {r['db']}: {r.get('packages') or '?'} packages"
+             + (f", and {r['listed']} files in {len(r.get('sums') or {})} list(s)" if "listed" in r else "")]
     shown, notes = counted(r, cfg), tighter(r, cfg)
     if not shown:
-        lines.append("every program and library as its package installed it")
-    for level, f in [("FAIL" if f["kind"] == "changed" else "warn", f) for f in shown] + [("note", f) for f in notes]:
+        lines.append("every program and library as its package installed it"
+                     + (", and every listed file as its list says" if "listed" in r else ""))
+    for level, f in [("FAIL" if f["kind"] in FAILS else "warn", f) for f in shown] + [("note", f) for f in notes]:
         lines.append(f"{level:<5} {f['path']}" + ("  (new)" if prev and f["path"] not in before else ""))
         lines.append(f"      {described(f)}" + ("; tighter, not counted" if level == "note" else "")
                      + (f"; package {f['package']}" if f.get("package") else "")
@@ -246,21 +407,29 @@ def verdict(cfg, now=None):
         why = f": {r['skipped']}" if "skipped" in r else ""
         return 1, f"warn: no check since {when(good['ts'], '%d %b') if good else 'ever'}{why}"
     shown = counted(good, cfg)
-    changed = [f for f in shown if f["kind"] == "changed"]
+    changed = [f for f in shown if f["kind"] in FAILS]
     missing = [f for f in shown if f["kind"] == "missing"]
-    text = f"checked {when(good['ts'], '%d %b')}, {good.get('packages') or '?'} packages"
+    relisted = [f for f in shown if f["kind"] == "relisted"]
+    text = f"checked {when(good['ts'], '%d %b')}, {good.get('packages') or '?'} packages" \
+        + (f", {good['listed']} listed files" if "listed" in good else "")
     if changed:
-        names = ", ".join(f"{f['path']}" + (f" ({f['package']})" if f.get("package") else "") for f in changed[:3])
-        return 2, f"fail: changed since installed: {names}" + (f" and {len(changed) - 3} more" if len(changed) > 3 else "") \
+        first = changed[:3]
+        pkg = [f"{f['path']}" + (f" ({f['package']})" if f.get("package") else "") for f in first if not f.get("list")]
+        listed = [f"{f['path']} ({described(f)})" for f in first if f.get("list")]
+        parts = ([f"changed since installed: {', '.join(pkg)}"] if pkg else []) + listed
+        return 2, "fail: " + "; ".join(parts) + (f" and {len(changed) - 3} more" if len(changed) > 3 else "") \
             + f" ({text}; sudo hb integrity)"
     if missing:
-        return 1, f"warn: {len(missing)} package file{'' if len(missing) == 1 else 's'} missing, e.g. {missing[0]['path']} ({text})"
+        noun = "file" if any(f.get("list") for f in missing) else "package file"
+        return 1, f"warn: {len(missing)} {noun}{'' if len(missing) == 1 else 's'} missing, e.g. {missing[0]['path']} ({text})"
+    if relisted:
+        return 1, f"warn: {relisted[0]['path']}: {relisted[0]['what'][0]}, its files match it ({text})"
     return 0, f"ok: every program and library as installed ({text})"
 
 
 def do_scan(cfg, quiet=False):
     st = util.read_json(state_path(), {}) or {}
-    r = scan(cfg)
+    r = scan(cfg, prev=st.get("good"))
     if "skipped" in r:
         st["last"] = r                                   # the last good result stays, as "good"
     else:

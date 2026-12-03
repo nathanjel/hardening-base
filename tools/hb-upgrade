@@ -5,8 +5,8 @@
   hb upgrade plan             what apply would change (changes nothing)
   hb upgrade apply [--yes]    make the changes, asking before each item
   hb upgrade check            one-line verdict (exit 0 ok, 1 attention, 2 broken)
-  hb upgrade run              the nightly job (hb-upgrade.timer: 04:30, then every 30
-                              minutes until upgrade.window_end)
+  hb upgrade run              the nightly job (hb-upgrade.timer: upgrade.start, 04:30,
+                              then every 30 minutes until upgrade.window_end, 07:00)
   hb upgrade now              the same at once, outside the window; asks before a reboot
   hb upgrade hold [8h|off]    no reboots or snap refreshes for a while (busy.d/hold)
   hb upgrade forget UNIT      an upgrade.after step that failed and you took care of yourself
@@ -51,9 +51,12 @@ web shell, no calls, low load, no builds, no tmux pane running anything but a
 shell, no backup, no hold). Busy: the next run tries again, until
 upgrade.window_end, then the next night. A reboot waiting 7 days shows in
 hb check and the digest; with upgrade.force_after_days set it then happens even
-when busy. Fedora release upgrades stay manual.
+when busy. Each step that changes the box (the dnf transaction, each upgrade.extra
+one, the snap refresh, the reboot) starts only inside [upgrade.start,
+upgrade.window_end), asked just before it starts; one that has started finishes.
+Fedora release upgrades stay manual.
 
-Config ([upgrade] in hb.toml): enabled, window_end, snaps, refresh_snaps,
+Config ([upgrade] in hb.toml): enabled, start, window_end, snaps, refresh_snaps,
 snapshot_days, force_after_days, release, security_only, repos, after, extra, reboot.
 The busy checks read [busy]. With enabled false and snaps
 listed, only the hold is managed: no nightly run, and the snaps refresh when you
@@ -145,11 +148,14 @@ def settings_problem(cfg):
     for key in ("snapshot_days", "force_after_days"):
         if isinstance(u[key], bool) or not isinstance(u[key], int) or u[key] < 0:
             return f"upgrade.{key}: a whole number, 0 or more, not {u[key]!r}"
-    for key in ("release", "reboot", "window_end"):
+    for key in ("release", "reboot", "start", "window_end"):
         if not isinstance(u[key], str):
             return f"upgrade.{key}: a string, not {u[key]!r}"
-    if not re.fullmatch(r"([01]?[0-9]|2[0-3]):[0-5][0-9]", u["window_end"]):
-        return f"upgrade.window_end {u['window_end']!r}: HH:MM"
+    for key in ("start", "window_end"):
+        if not re.fullmatch(r"([01]?[0-9]|2[0-3]):[0-5][0-9]", u[key]):
+            return f"upgrade.{key} {u[key]!r}: HH:MM"
+    if hhmm(u["start"]) >= hhmm(u["window_end"]):
+        return f"upgrade.start {u['start']} must come before upgrade.window_end {u['window_end']}, on the same day"
     bad = [s for s in u["snaps"] if not isinstance(s, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", s)]
     if bad:
         return f"upgrade.snaps: {bad[0]!r} is not a snap name"
@@ -330,7 +336,10 @@ def snapshot(cfg):
             log(f"removed old snapshot {name}" if rc == 0 else f"couldn't remove {name}: {err.strip()}")
 
 
-def dnf_upgrade(cfg, st):
+def dnf_upgrade(cfg, st, late=lambda: ""):
+    """The night's dnf transaction, then upgrade.extra's. late() says why the window no longer
+    allows one ("" while it does): asked just before each, after the slow lookups. False when the
+    window ended before the first: nothing ran, and the next night tries again."""
     release, why = resolve_release(cfg)
     if release is None:
         st["dnf"] = {"at": int(time.time()), "rc": 2, "changed": [], "error": why}
@@ -340,6 +349,10 @@ def dnf_upgrade(cfg, st):
     cmd = nightly_command(cfg, release)
     was_active = {rule["unit"]: unit_active(rule["unit"]) for rule in cfg["upgrade"]["after"]}
     before = packages()
+    why = late()
+    if why:
+        log(f"dnf upgrade waits for the next night: {why}")
+        return False
     # Until it ends: a run that finds this left over knows the transaction stopped halfway, and what
     # was installed and running before it, so the after steps of what it changed still happen.
     st["dnf_started"] = {"at": int(time.time()), "before": {k: sorted(v) for k, v in before.items()},
@@ -350,6 +363,10 @@ def dnf_upgrade(cfg, st):
     if rc == 0:                                         # then upgrade.extra: every update of its packages
         names = [n for rule in cfg["upgrade"]["extra"] for n in rule["packages"]]
         for repo, extra in dnfrelease.extra_commands(cfg, release, dnfrelease.installed(names)):
+            why = late()
+            if why:
+                log(f"upgrade.extra from {repo} waits for the next night: {why}")
+                break
             rc, out, err = util.run(*extra, timeout=None)
             if rc:
                 failed_in = f"from {repo}: "
@@ -411,11 +428,18 @@ def reboot_reason():
     return None, "; ".join(unknown) or None
 
 
-def reboot(st, why):
+def reboot(st, why, late=lambda: ""):
+    util.notify("info", "upgrade.reboot", f"rebooting: {why}")
+    wait = late()                                      # asked after the notice: it can wait for an SMS
+    if wait:                                           # another notice is sending (hb notify's lock)
+        st["reboot"] = {**st.get("reboot", {}), "busy": wait}
+        save_state(st)
+        log(f"reboot waits ({why}): {wait}")
+        util.notify("info", "upgrade.reboot", f"no reboot after all: {wait}")
+        return 0
     st["reboot"] = {**st.get("reboot", {}), "rebooted_at": int(time.time()), "from_kernel": os.uname().release,
                     "why": why}
     save_state(st)
-    util.notify("info", "upgrade.reboot", f"rebooting: {why}")
     log(f"rebooting: {why}")
     rc, _, err = util.run("systemctl", "reboot")
     if rc:
@@ -423,10 +447,14 @@ def reboot(st, why):
     return rc
 
 
+def hhmm(text):
+    h, m = (int(x) for x in text.split(":"))
+    return datetime.time(h, m)
+
+
 def in_window(cfg, now=None):
     now = now or datetime.datetime.now()
-    h, m = (int(x) for x in cfg["upgrade"]["window_end"].split(":"))
-    return now.time() < datetime.time(h, m)
+    return hhmm(cfg["upgrade"]["start"]) <= now.time() < hhmm(cfg["upgrade"]["window_end"])
 
 
 def do_run(cfg, manual=False, now=None):
@@ -437,7 +465,7 @@ def do_run(cfg, manual=False, now=None):
         log(f"not run: {problem}")
         return 2
     if not manual and not in_window(cfg, now):
-        log(f"outside the window (before {cfg['upgrade']['window_end']}): nothing to do")
+        log(f"outside the window ({cfg['upgrade']['start']}-{cfg['upgrade']['window_end']}): nothing to do")
         return 0
     st, night = load_state(), datetime.date.today().isoformat()
     if st.get("night") != night:                       # a new night; what is still open comes along
@@ -451,18 +479,24 @@ def do_run(cfg, manual=False, now=None):
     if st.get("after_pending"):
         retry_pending(cfg, st)
         save_state(st)
+    # each step that changes the box asks the window just before it starts
+    late = (lambda: "") if manual else \
+        (lambda: "" if in_window(cfg, now) else f"the window ended at {cfg['upgrade']['window_end']}")
     if "dnf" not in st:
         snapshot(cfg)
-        dnf_upgrade(cfg, st)
+        if dnf_upgrade(cfg, st, late) is False:
+            save_state(st)
+            return 0
         save_state(st)
     failed = night_failed(st)
     if failed:
         log(f"no snap refresh or reboot tonight: {failed}")
     busy = util.busy()
     if cfg["upgrade"]["snaps"] and cfg["upgrade"]["refresh_snaps"] and "snaps" not in st and not failed:
-        if busy and not (manual and util.ask(f"busy ({busy[0]}); refresh snaps anyway?")):
-            st["snaps_busy"] = busy[0]
-            log(f"snap refresh waits: {busy[0]}")
+        wait = late() or (busy[0] if busy and not (manual and util.ask(f"busy ({busy[0]}); refresh snaps anyway?")) else "")
+        if wait:
+            st["snaps_busy"] = wait
+            log(f"snap refresh waits: {wait}")
         else:
             snap_refresh(cfg, st)
         save_state(st)
@@ -498,6 +532,12 @@ def do_run(cfg, manual=False, now=None):
         log(f"a reboot is needed ({why}); upgrade.reboot = never: it waits for you")
         return 0
     waited = (time.time() - r["needed_since"]) / 86400
+    wait = late()
+    if wait:
+        r["busy"] = wait
+        save_state(st)
+        log(f"reboot waits ({why}): {wait}")
+        return 0
     busy = util.busy()
     force = cfg["upgrade"]["force_after_days"]
     if manual:
@@ -515,7 +555,7 @@ def do_run(cfg, manual=False, now=None):
         return 0
     if busy:
         util.notify("warn", "upgrade.reboot", f"rebooting although busy ({busy[0]}): waited {waited:.0f} days")
-    return reboot(st, why)
+    return reboot(st, why, late)                       # which asks the window once more, last thing
 
 
 def night_failed(st):

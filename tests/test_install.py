@@ -73,6 +73,50 @@ class UnitsTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(out, "will install: hb-status.timer; will remove: hb-old.timer")
 
+    def window(self, toml):
+        write(self.cfg, "[install]\ntimers = []\n" + toml)
+        for name in ("hb-status.service", "hb-status.timer"):
+            write(os.path.join(self.unitdir, name), self.ours)
+        return self.run_fn("window_conf")
+
+    def test_the_upgrade_window(self):
+        # the unit's own window: no drop-in, and a stale one goes
+        self.assertEqual(self.window(""), (0, "", ""))
+        self.assertEqual(self.window('[upgrade]\nstart = "4:30"\nwindow_end = "07:00"\n'), (0, "", ""))
+        self.assertEqual(self.run_fn("chk_units")[:2], (0, "2 units installed"))
+        rc, out, _ = self.window('[upgrade]\nstart = "01:45"\nwindow_end = "03:45"\n')
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.splitlines()[2:], [
+            "Description=hb: nightly upgrade at 01:45, retried every 30 minutes until 03:45 while the box is busy",
+            "[Timer]", "OnCalendar=", "OnCalendar=*-*-* 01:45:00", "OnCalendar=*-*-* 02:15:00",
+            "OnCalendar=*-*-* 02:45:00", "OnCalendar=*-*-* 03:15:00"])
+        self.assertTrue(out.startswith(MARK))
+        rc, out, _ = self.run_fn("chk_units")
+        self.assertEqual((rc, out), (1, "will install: hb-upgrade.timer.d/50-hb-window.conf; will remove: none"))
+        fake_bin = tempfile.mkdtemp()
+        write(os.path.join(fake_bin, "systemctl"), "#!/bin/sh\nexit 0\n")
+        os.chmod(os.path.join(fake_bin, "systemctl"), 0o755)
+        rc, _, err = self.run_fn(f'PATH="{fake_bin}:$PATH" fix_units')
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.run_fn("chk_units")[:2], (0, "2 units installed; the upgrade from 01:45 to 03:45"))
+        # back to the unit's own times: the drop-in and its folder go
+        write(self.cfg, "[install]\ntimers = []\n")
+        self.assertEqual(self.run_fn("chk_units")[:2], (1, "will install: hb-upgrade.timer.d/50-hb-window.conf; "
+                                                           "will remove: none"))
+        self.run_fn(f'PATH="{fake_bin}:$PATH" fix_units')
+        self.assertFalse(os.path.exists(os.path.join(self.unitdir, "hb-upgrade.timer.d")))
+        # a wrong setting writes nothing
+        for bad in ('start = "03:45"\nwindow_end = "01:45"', 'start = "1:75"'):
+            self.window(f"[upgrade]\n{bad}\n")
+            self.assertEqual(self.run_fn("chk_units")[:2], (1, "upgrade.start and upgrade.window_end: HH:MM each, "
+                                                               "the start before the end, on the same day"))
+
+    def test_the_units_own_window_is_04_30_to_07_00(self):
+        with open(os.path.join(REPO, "units", "hb-upgrade.timer")) as f:
+            text = f.read()
+        self.assertIn("OnCalendar=*-*-* 04:30:00\nOnCalendar=*-*-* 05,06:00,30:00\n", text)
+        self.assertEqual(self.window('[upgrade]\nstart = "04:30"\n'), (0, "", ""))
+
     def test_timers_are_read_when_checked_not_at_start(self):
         # apply copies the checkout's hb.toml in its config item; the timers item must see the new list
         script = f'source "$1"; printf \'[install]\\ntimers = ["hb-new"]\\n\' > "{self.cfg}"; load_timers; echo "${{TIMERS[*]}}"'

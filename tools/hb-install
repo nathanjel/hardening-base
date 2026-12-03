@@ -28,6 +28,8 @@
 #   units   units/* are installed in /etc/systemd/system. A unit that leaves
 #           units/ is removed only if it carries units/' first line ("# Managed
 #           by hb install"); units other tools write (hb-webshell.service) stay.
+#           hb-upgrade.timer runs at 04:30 and every 30 minutes until 07:00; another
+#           upgrade.start or upgrade.window_end gets a drop-in with those times instead
 #   timers  the timers in install.timers are enabled, other hb timers are not
 #
 # Run apply from the checkout: sudo ./hb install apply. Run it again after
@@ -208,18 +210,48 @@ stale_units() {
   done
   return 0
 }
+# The upgrade's window: hb-upgrade.timer's own times are those of 04:30-07:00. Another window
+# gets them from a drop-in: the start, then every 30 minutes before the end.
+WINDOW_CONF=hb-upgrade.timer.d/50-hb-window.conf
+hhmm() { [[ $1 =~ ^([01]?[0-9]|2[0-3]):([0-5][0-9])$ ]] && echo $((10#${BASH_REMATCH[1]} * 60 + 10#${BASH_REMATCH[2]})); }
+window_conf() {   # the drop-in's text; nothing for the unit's own window; exit 1 for a wrong setting
+  local start end s e t
+  start="$(cfg upgrade.start)" && end="$(cfg upgrade.window_end)" || return 1
+  s="$(hhmm "$start")" && e="$(hhmm "$end")" && [ "$s" -lt "$e" ] || return 1
+  [ "$s-$e" = "270-420" ] && return 0
+  echo "$MARK from hb.toml (upgrade.start, upgrade.window_end); changes made here are overwritten."
+  echo "[Unit]"
+  echo "Description=hb: nightly upgrade at $start, retried every 30 minutes until $end while the box is busy"
+  echo "[Timer]"
+  echo "OnCalendar="
+  for ((t = s; t < e; t += 30)); do printf 'OnCalendar=*-*-* %02d:%02d:00\n' $((t / 60)) $((t % 60)); done
+}
+WINDOW_BAD="upgrade.start and upgrade.window_end: HH:MM each, the start before the end, on the same day"
 chk_units() {
   [ -d "$PREFIX/units" ] || { echo "install code first"; return 1; }
-  local f differ=() stale
+  local f differ=() stale want
   for f in $(unit_files); do cmp -s "$f" "$UNITDIR/${f##*/}" || differ+=("${f##*/}"); done
+  want="$(window_conf)" || { echo "$WINDOW_BAD"; return 1; }
+  [ "$want" = "$(cat "$UNITDIR/$WINDOW_CONF" 2>/dev/null)" ] || differ+=("$WINDOW_CONF")
   stale="$(stale_units | xargs -r -n1 basename | tr '\n' ' ')"
-  [ ${#differ[@]} -eq 0 ] && [ -z "$stale" ] && { echo "$(unit_files | wc -l) units installed"; return 0; }
+  [ ${#differ[@]} -eq 0 ] && [ -z "$stale" ] && {
+    echo "$(unit_files | wc -l) units installed${want:+; the upgrade from $(cfg upgrade.start) to $(cfg upgrade.window_end)}"
+    return 0
+  }
   echo "will install: ${differ[*]:-none}; will remove: ${stale:-none}"; return 1
 }
 fix_units() {
-  local f
+  local f want
+  want="$(window_conf)" || { echo "$WINDOW_BAD" >&2; return 1; }
   for f in $(stale_units); do systemctl disable --now -q "${f##*/}" 2>/dev/null; rm -f "$f"; done
   for f in $(unit_files); do install -m 644 "$f" "$UNITDIR/${f##*/}"; done
+  if [ -n "$want" ]; then
+    mkdir -p "$UNITDIR/${WINDOW_CONF%/*}" && printf '%s\n' "$want" > "$UNITDIR/$WINDOW_CONF" &&
+      chmod 644 "$UNITDIR/$WINDOW_CONF" || return 1
+  else
+    rm -f "$UNITDIR/$WINDOW_CONF"
+    rmdir "$UNITDIR/${WINDOW_CONF%/*}" 2>/dev/null
+  fi
   systemctl daemon-reload
 }
 

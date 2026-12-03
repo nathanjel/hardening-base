@@ -1,6 +1,7 @@
 """hb-integrity: rpm's and dpkg's verify reports read, judged and kept (the commands faked), and
 hbkit.distro's choice of package database (a folder standing in for /)."""
 import copy
+import hashlib
 import os
 import shutil
 import sys
@@ -148,8 +149,8 @@ class ScanTest(unittest.TestCase):
         self.addCleanup(setattr, integ, "WAIT_SECONDS", integ.WAIT_SECONDS)
         integ.WAIT_SECONDS = 0
         self.busy_for = 10 ** 6
-        integ.scan.__defaults__ = (0,)
-        self.addCleanup(setattr, integ.scan, "__defaults__", (integ.WAIT_SECONDS,))
+        integ.scan.__defaults__ = (0, None)
+        self.addCleanup(setattr, integ.scan, "__defaults__", (integ.WAIT_SECONDS, None))
         integ.do_scan(c, quiet=True)
         st = util.read_json(integ.state_path(), {})
         self.assertIn("dnf was running all along", st["last"]["skipped"])
@@ -214,6 +215,172 @@ class ScanTest(unittest.TestCase):
         self.assertIn("allow", integ.settings_problem(cfg(allow=["usr/bin/*"])))
         self.assertIn("config_files", integ.settings_problem(cfg(config_files="yes")))
         self.assertIsNone(integ.settings_problem(cfg()))
+
+
+class SumsTest(unittest.TestCase):
+    """integrity.sums: files no package has, against a list of their hashes (rpm faked as clean)."""
+    consume = ScanTest.consume
+
+    def setUp(self):
+        ScanTest.setUp(self)
+        self.out, self.rc = "", 0
+        saved = integ.sudocheck.ROOT_UIDS
+        integ.sudocheck.ROOT_UIDS = frozenset({0, os.getuid()})
+        self.addCleanup(setattr, integ.sudocheck, "ROOT_UIDS", saved)
+        self.d = tempfile.mkdtemp()
+        self.bin = os.path.join(self.d, "opt", "buildkit", "bin")
+        os.makedirs(self.bin)
+        os.makedirs(os.path.join(self.d, "etc", "buildkit"))
+        self.list = os.path.join(self.d, "etc", "buildkit", "bin.sha256")
+        for name, body in (("buildkitd", b"daemon\n"), ("buildctl", b"client\n")):
+            self.put(name, body)
+        self.write_list()
+
+    def put(self, name, body):
+        with open(os.path.join(self.bin, name), "wb") as f:
+            f.write(body)
+
+    def write_list(self, extra=""):
+        def digest(n):
+            with open(os.path.join(self.bin, n), "rb") as f:
+                return hashlib.sha256(f.read()).hexdigest()
+        lines = [f"{digest(n)}  {os.path.join(self.bin, n)}"
+                 for n in sorted(os.listdir(self.bin)) if os.path.isfile(os.path.join(self.bin, n))]
+        with open(self.list, "w") as f:
+            f.write("\n".join(lines) + "\n" + extra)
+
+    def scan(self):
+        c = cfg(sums=[self.list])
+        rc = integ.do_scan(c, quiet=True)
+        st = util.read_json(integ.state_path(), {})
+        return rc, integ.verdict(c)[1], st["good"], integ.report(st["good"], st.get("prev"), c)
+
+    def test_all_as_listed(self):
+        rc, line, r, rep = self.scan()
+        self.assertEqual(rc, 0, line)
+        self.assertEqual((r["listed"], list(r["sums"])), (2, [self.list]))
+        self.assertIn("2 listed files", line)
+        self.assertIn("and every listed file as its list says", "\n".join(rep))
+
+    def test_a_changed_program_fails(self):
+        self.put("buildctl", b"something else\n")
+        rc, line, _, rep = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertIn(f"fail: {self.bin}/buildctl (content changed; listed in {self.list})", line)
+        self.assertIn(f"FAIL  {self.bin}/buildctl", rep)
+
+    def test_a_file_not_in_the_list_fails_a_missing_one_warns(self):
+        self.put("extra", b"x\n")
+        self.assertIn(f"{self.bin}/extra (a file, not in the list; {self.list})", self.scan()[1])
+        os.unlink(os.path.join(self.bin, "extra"))
+        os.unlink(os.path.join(self.bin, "buildkitd"))
+        rc, line, _, _ = self.scan()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"warn: 1 file missing, e.g. {self.bin}/buildkitd", line)
+        os.symlink("/bin/true", os.path.join(self.bin, "buildkitd"))      # a link where the file was
+        self.assertIn(f"{self.bin}/buildkitd (a link, not a file; listed in {self.list})", self.scan()[1])
+
+    def test_a_folder_others_can_write_fails(self):
+        os.chmod(self.bin, 0o777)
+        rc, line, _, _ = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertIn(f"fail: {self.bin} (can be written by anyone; checked for {self.list})", line)
+        os.chmod(self.bin, 0o755)
+        os.chmod(self.list, 0o666)
+        rc, line, r, _ = self.scan()
+        self.assertIn(f"{self.list} (can be written by anyone)", line)
+        self.assertEqual({f["kind"] for f in r["findings"]}, {"unsafe"})   # what it names isn't even read
+        self.assertEqual(r["listed"], 0)
+
+    def test_a_rewritten_list_warns_once(self):
+        self.assertEqual(self.scan()[0], 0)
+        self.put("buildkitd", b"daemon 0.36\n")
+        self.write_list()
+        rc, line, _, _ = self.scan()
+        self.assertEqual(rc, 1)
+        self.assertIn(f"warn: {self.list}: the list changed since", line)
+        self.assertEqual(self.scan()[0], 0)
+
+    def test_a_line_hb_cant_read_fails(self):
+        self.write_list(extra=f"{'0' * 64}  relative/path\nnot a hash line\n")
+        rc, line, r, _ = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertIn("line 3 isn't 'SHA256  /full/path'", line)
+        self.assertEqual(len([f for f in r["findings"] if f["kind"] == "bad list"]), 2)
+
+    def test_a_fifo_or_a_folder_is_never_read(self):
+        os.unlink(os.path.join(self.bin, "buildctl"))
+        os.mkfifo(os.path.join(self.bin, "buildctl"))                     # would block an open() forever
+        rc, line, _, _ = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertIn(f"{self.bin}/buildctl (not a regular file; listed in {self.list})", line)
+        os.unlink(self.list)
+        os.mkfifo(self.list)
+        self.assertIn(f"{self.list} (can't be read: not a regular file)", self.scan()[1])
+
+    def test_only_plain_full_paths(self):
+        os.makedirs(os.path.join(self.d, "x"))
+        h = "0" * 64
+        self.write_list(extra=f"{h}  {self.d}/x/../opt/buildkit/bin/buildctl\n{h}  {self.bin}//buildkitd\n"
+                              f"{h}  {self.bin}/./buildctl\n")
+        rc, line, r, _ = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertEqual(len([f for f in r["findings"] if f["kind"] == "bad list"]), 3)
+
+    def test_a_list_that_breaks_the_check_is_a_finding_not_a_crash(self):
+        self.write_list(extra=f"{'0' * 64}  {self.bin}/a\0b\n")         # a NUL in a path
+        rc, line, r, _ = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertIn("line 3 isn't 'SHA256  /full/path'", line)
+        self.addCleanup(setattr, integ, "check_list", integ.check_list)
+        integ.check_list = lambda lst, prev: 1 / 0
+        rc, line, r, _ = self.scan()                                       # kept, and judged
+        self.assertEqual(rc, 2)
+        self.assertIn("couldn't be checked: ZeroDivisionError", line)
+
+    def test_allow_never_quiets_a_list(self):
+        self.put("buildctl", b"changed\n")
+        c = cfg(sums=[self.list], allow=[self.bin + "/*"])
+        integ.do_scan(c, quiet=True)
+        self.assertEqual(integ.verdict(c)[0], 2)
+
+    def test_nothing_is_read_through_a_path_someone_else_could_change(self):
+        calls = []
+        real = integ.sha256
+        self.addCleanup(setattr, integ, "sha256", real)
+        integ.sha256 = lambda path: calls.append(path) or real(path)
+        os.chmod(self.bin, 0o777)
+        self.put("stray", b"x")
+        rc, line, r, _ = self.scan()
+        self.assertEqual((rc, calls), (2, []))                            # no file hashed, the folder not listed
+        self.assertEqual({f["kind"] for f in r["findings"]}, {"unsafe"})
+        os.chmod(self.bin, 0o755)
+        os.chmod(os.path.join(self.bin, "buildctl"), 0o666)                # one file: that one isn't read
+        rc, line, r, _ = self.scan()
+        self.assertEqual(calls, [os.path.join(self.bin, "buildkitd")])
+        self.assertIn(f"{self.bin}/buildctl (can be written by anyone", line)
+        self.assertIn(f"{self.bin}/stray", [f["path"] for f in r["findings"] if f["kind"] == "unlisted"])
+
+    def test_a_folder_anyone_can_add_to_fails_sticky_or_not(self):
+        os.chmod(self.bin, 0o1757)                                         # root's, but open to new files
+        rc, line, r, _ = self.scan()
+        self.assertEqual(rc, 2, line)
+        self.assertIn(f"{self.bin} (can be written by anyone", line)
+        self.assertFalse([f for f in r["findings"] if f["kind"] == "unlisted"])   # not read
+        os.chmod(self.bin, 0o755)
+
+    def test_many_ways_to_one_folder_are_one_look(self):
+        for i in range(30):                                                # links to the same folder
+            os.symlink(self.bin, os.path.join(self.d, f"alias{i}"))
+        h = "0" * 64
+        self.write_list(extra="".join(f"{h}  {self.d}/alias{i}/buildctl\n" for i in range(30)))
+        self.put("stray", b"x")
+        r = self.scan()[2]
+        self.assertEqual(len([f for f in r["findings"] if f["kind"] == "unlisted"]), 1)
+
+    def test_settings(self):
+        self.assertIn("integrity.sums must be a list of full paths", integ.settings_problem(cfg(sums=["bin.sha256"])))
+        self.assertIsNone(integ.settings_problem(cfg(sums=[self.list])))
 
 
 class DistroTest(unittest.TestCase):

@@ -206,7 +206,7 @@ def hb(why):
 
 
 COREUTILS = ("base32 basename cat chgrp chmod chown cp cut date df dirname du env fold head id install ln mkdir mktemp mv paste "
-             "readlink realpath rm seq sha256sum sleep sort stat tail tee timeout touch tr uname wc").split()
+             "readlink realpath rm rmdir seq sha256sum sleep sort stat tail tee timeout touch tr uname wc").split()
 
 TABLE = [
     Need(["python 3.11+"], {"fedora": "python3", "amzn": "python3.13", "": "python3"}, find=python_found,

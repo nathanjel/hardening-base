@@ -169,6 +169,56 @@ class UpgradeTest(unittest.TestCase):
     def test_window(self):
         self.assertTrue(up.in_window(cfg(), datetime.datetime(2026, 11, 2, 4, 30)))
         self.assertFalse(up.in_window(cfg(), datetime.datetime(2026, 11, 2, 7, 0)))
+        self.assertFalse(up.in_window(cfg(), datetime.datetime(2026, 11, 2, 4, 29)))
+        early = cfg(start="01:45", window_end="03:45")
+        self.assertTrue(up.in_window(early, datetime.datetime(2026, 11, 2, 1, 45)))
+        self.assertTrue(up.in_window(early, datetime.datetime(2026, 11, 2, 3, 44)))
+        self.assertFalse(up.in_window(early, datetime.datetime(2026, 11, 2, 4, 30)))
+        self.assertFalse(up.in_window(early, datetime.datetime(2026, 11, 2, 1, 30)))
+        self.assertEqual(up.do_run(early, now=NIGHT), 0)                 # 05:00: outside, nothing done
+        self.assertFalse(self.fake.did("dnf", "upgrade"))
+
+    def test_a_night_that_runs_past_the_window_disrupts_nothing(self):
+        c = cfg(snaps=["microk8s"])
+        answers = iter([True, True, False, False])           # in at the start and before dnf; dnf ends after window_end
+        self.addCleanup(setattr, up, "in_window", up.in_window)
+        up.in_window = lambda cfg, now=None: next(answers)
+        self.assertEqual(up.do_run(c), 0)
+        st = up.load_state()
+        self.assertTrue(self.fake.did("dnf", "upgrade"))
+        self.assertFalse(self.fake.did("snap", "refresh"))
+        self.assertFalse(self.fake.did("systemctl", "reboot"))
+        self.assertEqual((st["snaps_busy"], st["reboot"]["busy"]), ("the window ended at 07:00",) * 2)
+
+    def test_the_window_is_asked_again_right_before_dnf_and_the_reboot(self):
+        self.addCleanup(setattr, up, "in_window", up.in_window)
+        answers = iter([True, False])                       # the snapshot took the rest of the window
+        up.in_window = lambda cfg, now=None: next(answers)
+        self.assertEqual(up.do_run(cfg()), 0)
+        self.assertFalse(self.fake.did("dnf", "upgrade"))
+        up.save_state({})
+        answers = iter([True, True, True, False])           # in at the start, snaps, reboot gate; out by the end
+        up.in_window = lambda cfg, now=None: next(answers)
+        self.assertEqual(up.do_run(cfg()), 0)
+        self.assertTrue(self.fake.did("dnf", "upgrade"))
+        self.assertFalse(self.fake.did("systemctl", "reboot"))
+        self.assertEqual(up.load_state()["reboot"]["busy"], "the window ended at 07:00")
+
+    def test_the_reboot_asks_the_window_after_its_notice(self):
+        self.addCleanup(setattr, up, "in_window", up.in_window)
+        answers = iter([True, True, True, False])           # start, dnf, the reboot gate; out after the notice
+        up.in_window = lambda cfg, now=None: next(answers)
+        self.assertEqual(up.do_run(cfg()), 0)
+        self.assertFalse(self.fake.did("systemctl", "reboot"))
+        r = up.load_state()["reboot"]
+        self.assertEqual(r["busy"], "the window ended at 07:00")
+        self.assertNotIn("rebooted_at", r)
+
+    def test_window_settings(self):
+        self.assertIsNone(up.settings_problem(cfg(start="1:45", window_end="03:45")))
+        self.assertIn("must come before", up.settings_problem(cfg(start="03:45", window_end="01:45")))
+        self.assertIn("must come before", up.settings_problem(cfg(start="23:00", window_end="01:00")))
+        self.assertIn("upgrade.start '25:00': HH:MM", up.settings_problem(cfg(start="25:00")))
 
     def test_busy_night_then_idle(self):
         c = cfg()
@@ -212,7 +262,7 @@ class UpgradeTest(unittest.TestCase):
         self.assertEqual(up.verdict(cfg(snaps=["microk8s"]))[0], 2)
 
     def test_outside_the_window_does_nothing(self):
-        c = cfg(window_end="00:00")
+        c = cfg(window_end="04:45")                         # 05:00 is after it
         self.assertEqual(up.do_run(c, now=NIGHT), 0)
         self.assertEqual(self.fake.calls, [])
 
@@ -314,6 +364,16 @@ class AmazonLinuxUpgradeTest(unittest.TestCase):
         self.assertEqual(d["rc"], 1)
         self.assertEqual(d["error"], "from copr:example:al2023: Error: Failed to download metadata for repo 'copr:example:al2023'")
         self.assertEqual(up.verdict(cfg(**dict(self.AL, extra=extra)))[0], 2)
+
+    def test_an_extra_transaction_waits_when_the_main_one_ran_past_the_window(self):
+        self.fake.restart = 0
+        extra = [{"repo": "copr:example:al2023", "packages": ["snapd"]}]
+        self.addCleanup(setattr, up, "in_window", up.in_window)
+        answers = iter([True, True, False, False])          # start, before dnf; then out: before extra, reboot
+        up.in_window = lambda cfg, now=None: next(answers)
+        self.assertEqual(up.do_run(cfg(**dict(self.AL, extra=extra))), 0)
+        self.assertEqual(len([c for c in self.fake.calls if c[:2] == ("dnf", "upgrade")]), 1)
+        self.assertEqual(up.load_state()["dnf"]["rc"], 0)                 # waiting isn't failing
 
     def test_no_extra_after_a_failed_upgrade(self):
         self.fake.restart, self.fake.dnf_rc = 0, 1

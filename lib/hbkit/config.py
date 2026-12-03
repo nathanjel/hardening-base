@@ -199,6 +199,7 @@ DEFAULTS = {
     },
     "upgrade": {
         "enabled": False,
+        "start": "04:30",       # hb-upgrade.timer's first run; then every 30 minutes before window_end
         "window_end": "07:00",
         "snaps": [],
         "refresh_snaps": True,
@@ -240,6 +241,7 @@ DEFAULTS = {
         "enabled": False,
         "allow": ["/boot/efi", "/boot/efi/*"],   # globs: files known to differ (vfat keeps no modes)
         "config_files": False,  # true: changed config files count too (hb inventory notes them already)
+        "sums": [],             # lists of SHA-256 hashes (sha256sum's format, full paths) for files no package has
     },
     "secrets": {
         "enabled": False,
