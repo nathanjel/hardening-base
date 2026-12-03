@@ -130,6 +130,16 @@ def setting(*keys):
     return when
 
 
+def timer(name):
+    """In use when install.timers enables that hb timer."""
+    def when(cfg, _box):
+        if cfg is None:
+            return None
+        timers = (cfg.get("install") or {}).get("timers") or []
+        return f"install.timers has {name}" if name in timers else None
+    return when
+
+
 def both(a, b):
     def when(cfg, box):
         x, y = a(cfg, box), b(cfg, box)
@@ -242,8 +252,8 @@ TABLE = [
         Use("breakglass", setting("breakglass.user"), why="the rescue login")]),
     Need(["ssh-keygen"], "openssh", [
         Use("breakglass", setting("breakglass.user"), why="the kit's key"),
-        Use("inventory", setting("backup.repo"), why="the authorized keys' fingerprints in the state dump before "
-                                                       "each backup; without it they read \"(no keys)\"")]),
+        Use("inventory", either(setting("backup.repo"), timer("hb-inventory")),
+            why="the authorized keys' fingerprints in the state dump; without it they read \"(no keys)\"")]),
     Need(["pam_exec.so"], "pam", find=pam_module, uses=[
         Use("harden", setting("harden.admins"), why="sudo asks for the admins' code"),
         Use("ssh", setting("ssh.codes"), why="the code at login")]),

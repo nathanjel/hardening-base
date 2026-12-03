@@ -1,0 +1,80 @@
+#!/usr/bin/python3 -IB
+"""Busy while a client is connected to one of busy.ports: a TCP connection established to that
+local port (a build server's, say: between a build's steps no build process runs, but its client
+stays connected). Read from /proc/net/tcp and tcp6, this box's own network namespace: a server
+reached through a rootless port driver (rootlesskit, slirp4netns, pasta) shows there, one behind a
+NAT rule to a container doesn't (its connection lives in the container's namespace)."""
+import os
+import socket
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import config  # noqa: E402
+
+NET = os.environ.get("HB_PROC_NET", "/proc/net")
+ESTABLISHED = "01"
+
+
+def address(hexaddr):
+    """The text form of /proc/net/tcp's address: 32-bit words, each in the host's byte order."""
+    raw = b"".join(bytes.fromhex(hexaddr[i:i + 8])[::-1] for i in range(0, len(hexaddr), 8))
+    if len(raw) == 4:
+        return socket.inet_ntop(socket.AF_INET, raw)
+    if raw[:12] == b"\0" * 10 + b"\xff\xff":            # an IPv4 client on an IPv6 socket
+        return socket.inet_ntop(socket.AF_INET, raw[12:])
+    return socket.inet_ntop(socket.AF_INET6, raw)
+
+
+def connections(ports):
+    """({port: [client addresses]} for the connections established to those local ports, None), or
+    (None, why) when a table can't be read (tcp6 may be missing: a kernel without IPv6)."""
+    found = {}
+    for name in ("tcp", "tcp6"):
+        try:
+            with open(os.path.join(NET, name)) as f:
+                lines = f.readlines()[1:]
+        except FileNotFoundError:
+            if name == "tcp6":
+                continue
+            return None, f"{os.path.join(NET, name)} is missing"
+        except OSError as e:
+            return None, f"{os.path.join(NET, name)}: {e.strerror}"
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 4 or fields[3] != ESTABLISHED:
+                continue
+            try:
+                local, lport = fields[1].rsplit(":", 1)
+                remote, _ = fields[2].rsplit(":", 1)
+                port = int(lport, 16)
+                if port in ports:
+                    found.setdefault(port, []).append(address(remote))
+            except ValueError:
+                continue
+    return found, None
+
+
+# A setting or a table hb can't read keeps the box busy: never a reboot by mistake.
+ports, setting = set(), config.load()["busy"]["ports"]
+if not isinstance(setting, list):
+    print(f"busy.ports: {setting!r} is not a list of ports (busy until hb.toml says which)")
+    sys.exit(1)
+for p in setting:
+    if isinstance(p, bool) or not isinstance(p, int) or not 0 < p < 65536:
+        print(f"busy.ports: {p!r} is not a port (busy until hb.toml says which)")
+        sys.exit(1)
+    ports.add(p)
+if not ports:
+    sys.exit(0)
+found, why = connections(ports)
+if why:
+    print(f"can't tell who is connected to busy.ports: {why}")
+    sys.exit(1)
+if not found:
+    sys.exit(0)
+port, clients = sorted(found.items())[0]
+others = sorted(set(clients))
+print(f"{len(clients)} connection(s) to port {port}, from {', '.join(others[:3])}"
+      + (f" and {len(others) - 3} more" if len(others) > 3 else ""))
+sys.exit(1)

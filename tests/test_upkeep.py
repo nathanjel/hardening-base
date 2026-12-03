@@ -717,6 +717,48 @@ class BusyChecksTest(unittest.TestCase):
         task("13", "cargo", ["cargo", "test"])
         self.assertEqual(self.run_check("builds", HB_PROC=proc), (1, "cargo is running (pid 13)"))
 
+    def test_connections(self):
+        d = tempfile.mkdtemp()
+        net, conf = os.path.join(d, "net"), os.path.join(d, "hb.toml")
+        os.mkdir(net)
+        head = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        row = "   {n}: {l} {r} {st} 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0 20 4 30 10 -1\n"
+
+        def tables(tcp=(), tcp6=()):
+            for name, rows in (("tcp", tcp), ("tcp6", tcp6)):
+                with open(os.path.join(net, name), "w") as f:
+                    f.write(head + "".join(row.format(n=i, l=l, r=r, st=st) for i, (l, r, st) in enumerate(rows)))
+
+        def ports(text):
+            with open(conf, "w") as f:
+                f.write(f"[busy]\nports = {text}\n")
+            return self.run_check("connections", HB_PROC_NET=net, HB_CONFIG=conf)
+
+        listen = ("0100007F:04D2", "00000000:0000", "0A")              # 127.0.0.1:1234 listening: no client
+        client = ("146433C6:04D2", "0A6433C6:D431", "01")              # 198.51.100.20:1234 <- 198.51.100.10
+        outbound = ("146433C6:D431", "0A0B0C0D:04D2", "01")             # this box connected to someone's 1234
+        tables(tcp=[listen, outbound])
+        self.assertEqual(ports("[]"), (0, ""))
+        self.assertEqual(ports("[1234]"), (0, ""))
+        tables(tcp=[listen, client])
+        self.assertEqual(ports("[1234]"), (1, "1 connection(s) to port 1234, from 198.51.100.10"))
+        self.assertEqual(ports("[22]"), (0, ""))
+        # IPv6, and an IPv4 client on a socket listening on both
+        v6 = ("00000000000000000000000001000000:04D2", "B80D0120000000000000000001000000:9C40", "01")
+        mapped = ("0000000000000000FFFF0000146433C6:04D2", "0000000000000000FFFF00000A6433C6:9C41", "01")
+        tables(tcp6=[v6, mapped, ("00000000000000000000000001000000:04D2", "B80D0120000000000000000002000000:9C42", "06")])
+        self.assertEqual(ports("[1234]"), (1, "2 connection(s) to port 1234, from 198.51.100.10, 2001:db8::1"))
+        # a wrong setting keeps the box busy rather than let a reboot through
+        self.assertEqual(ports('["1234"]'), (1, "busy.ports: '1234' is not a port (busy until hb.toml says which)"))
+        self.assertEqual(ports('""')[0], 1)
+        self.assertEqual(ports("{}")[0], 1)
+        # so does a table it can't read; no tcp6 at all (no IPv6) is fine
+        os.unlink(os.path.join(net, "tcp6"))
+        self.assertEqual(ports("[1234]"), (0, ""))
+        os.unlink(os.path.join(net, "tcp"))
+        self.assertEqual(ports("[1234]"), (1, f"can't tell who is connected to busy.ports: {net}/tcp is missing"))
+        self.assertEqual(ports("[]"), (0, ""))                          # no ports: nothing to read
+
     def test_web_shell_input(self):
         state, pts = tempfile.mkdtemp(), tempfile.mkdtemp()
         with open(os.path.join(state, "activity"), "w") as f:

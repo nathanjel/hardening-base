@@ -41,7 +41,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-wg` | WireGuard endpoint for your PCs: config from `hb.toml`, each PC keeps its own private key |
 | `hb-fw` | firewalld zones from `hb.toml`, applied with a revert timer you cancel from a new session |
 | `hb-probe` | stdlib-only outside scan (TCP and a few UDP services) to run from another network |
-| `hb-ssh` | who may log in and how: root-owned keys from `hb.toml`, one allowed group, key plus code from the internet and key only over WireGuard; applied with a revert timer, and checked against what sshd itself says it would do (`sshd -T`) |
+| `hb-ssh` | who may log in and how: root-owned keys from `hb.toml`, one allowed group, key plus code from the internet and key only over WireGuard, no forwarding on a box that runs unreviewed code; applied with a revert timer, and checked against what sshd itself says it would do (`sshd -T`) |
 | `hb-totp` | the code behind the key: RFC 6238 codes from an authenticator app and single-use recovery codes, checked by PAM through `pam_exec` |
 | `hb-webshell` | your shell (tmux) in a browser: over WireGuard always, from the internet only for a window you open (`hb webshell open 2h`); own password and code, rate limits, stdlib daemon, pinned xterm.js |
 | `hb-upgrade` | nightly dnf upgrade (security only and one repository if you like, plus named packages from another, such as snapd from a COPR) and held snap refresh, a pre-upgrade snapshot, a reboot only when needed and nobody is working (`busy.d`) |
@@ -63,7 +63,7 @@ runs and the dnf package it comes in, sorted into three kinds:
 | `hb-restore` | files back from the backup (into a folder, or over the live ones after a yes), and a quarterly drill that restores a random sample and compares it byte for byte with the live files, and loads the Postgres dumps `restore.dumps` names into a throwaway Postgres; every drill's result is kept |
 | `hb-clean` | build output in idle projects, stale caches, Docker leftovers; dry-run first. Measures the image registry, never cleans it |
 | `hb-disk` | what's eating the disk: the biggest folders, what grew since last week, big folders nobody has touched in a month; reports only |
-| `hb-inventory` | the state dump a rebuild needs (packages, snaps, accounts, units, every Kubernetes object you made, ...), written before each backup, and what changed since the one before: new packages, accounts, listening ports, SSH keys, sudoers, firewall rules, Kubernetes objects (in the morning digest) |
+| `hb-inventory` | the state dump a rebuild needs (packages, snaps, accounts, units, every Kubernetes object you made, ...), written before each backup (or nightly by its own timer on a box without backups), and what changed since the one before: new packages, accounts, listening ports, SSH keys, sudoers, firewall rules, Kubernetes objects (in the morning digest) |
 | `hb-rebuild` | sets up a fresh box from the newest snapshot: files, packages, snaps, accounts, data, microk8s add-ons, Kubernetes objects, units; only ever adds. See [docs/RUNBOOK-rebuild.md](docs/RUNBOOK-rebuild.md) |
 | `hb-machines` | the cluster's worker machines, through the cluster and never SSH: `status` looks at each through a short-lived pod on its Node (release, kernels, a reboot due, the advisories waiting, its snaps' hold, accounts that should be gone); `plan`/`apply` remove those accounts as they went from the host (forced past container processes that share the uid, never past others; the uid reserved) and hold the snaps; `upgrade`/`run` (nightly) run hb upgrade's dnf upgrade on each as a systemd unit of its own there, wait for it and list what changed; `reboot` cordons (noting why), waits for work started before, deletes the pods, reboots, waits for a new boot and the pods, and lifts only its own cordon, by hand or in a nightly window when a machine is settled; each machine's night is in the digest; the Nodes come from a label |
 | `phase0/inventory.sh` | the read-only survey hb starts from on a new box (Fedora or AL2023, bare metal or EC2, any kubeconfig) |
@@ -77,8 +77,9 @@ runs and the dnf package it comes in, sorted into three kinds:
 - Changes that could lock you out (`fw`, `ssh`) undo themselves after a few minutes unless
   confirmed from a new session (`lib/hbkit/guard.py`).
 - `busy.d/` scripts say when now is a bad moment to disrupt things: a call in progress, recent typing
-  in a terminal or the web shell, load, builds, a tmux pane running more than a shell, hb's own jobs,
-  `hb upgrade hold`. Each prints why and exits 1 when busy; `hb upgrade` and `hb k8s` wait for all of them.
+  in a terminal or the web shell, load, builds, a client connected to a build server's port
+  (`busy.ports`), a tmux pane running more than a shell, hb's own jobs, `hb upgrade hold`. Each prints
+  why and exits 1 when busy; `hb upgrade` and `hb k8s` wait for all of them.
   Pod restarts consult them, and reboots will too.
 - Python tools run as `python3 -IB`: isolated mode, no bytecode written. They need Python 3.11 or newer;
   on an older `/usr/bin/python3` they re-run themselves on the newest `/usr/bin/python3.N` (`lib/hbkit/start.py`).

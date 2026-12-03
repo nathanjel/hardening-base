@@ -1,0 +1,10 @@
+# Managed by hb install from units/; changes made here are overwritten.
+[Unit]
+Description=hb: the state dump, nightly at 05:45 (hb backup writes one itself)
+
+[Timer]
+OnCalendar=*-*-* 05:45:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Busy while one of hb's own long jobs runs: the backup, its weekly maintenance, the cleanup,
 # the restore drill, the worker machines' upgrade, the package files check (an upgrade during it
-# would show as changed files).
-for u in hb-backup hb-backup-maintain hb-clean hb-restore hb-machines hb-integrity; do
+# would show as changed files), the inventory on a box without backups.
+for u in hb-backup hb-backup-maintain hb-clean hb-restore hb-machines hb-integrity hb-inventory; do
   if systemctl is-active -q "$u.service" 2>/dev/null; then
     echo "$u is running"
     exit 1

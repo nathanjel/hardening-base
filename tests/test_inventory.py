@@ -1,5 +1,6 @@
 """hb-inventory: the state dump is written whole, pieces fail alone, and the check reads it."""
 import contextlib
+import copy
 import io
 import json
 import os
@@ -11,6 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 from tools import load_tool, temp_state  # noqa: E402
+from hbkit import util  # noqa: E402
 
 inventory = load_tool("inventory")
 CFG = {"inventory": {"drift_ignore": []}}
@@ -80,8 +82,38 @@ class InventoryTest(unittest.TestCase):
         with mock.patch.object(inventory, "sh", lambda *cmd, timeout=300: "nodes\n" if "api-resources" in cmd else 1 / 0):
             self.assertEqual(json.loads(inventory.k8s_cluster_json()), {"items": []})   # nothing to ask for
 
+    def test_the_timer_stands_aside_where_hb_backup_writes_the_dump(self):
+        ran = []
+        c = copy.deepcopy(inventory.config.DEFAULTS)
+        with mock.patch.object(inventory.os, "geteuid", lambda: 0), \
+                mock.patch.object(inventory.config, "load", lambda: c), \
+                mock.patch.object(inventory, "do_run", lambda cfg: ran.append(1) or 0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            c["backup"]["repo"] = "s3:somewhere"
+            self.assertEqual(inventory.main(["hb-inventory", "run", "--timer"]), 0)
+            self.assertEqual(ran, [])
+            self.assertEqual(inventory.main(["hb-inventory", "run"]), 0)       # by hand, or the backup's: runs
+            c["backup"]["repo"] = ""
+            self.assertEqual(inventory.main(["hb-inventory", "run", "--timer"]), 0)
+            self.assertEqual(ran, [1, 1])
+
     def test_verdict(self):
-        self.assertEqual(inventory.verdict()[0], 0)
+        def verdict(**kw):                                 # no unit failed, whatever this host's systemd says
+            with mock.patch.object(inventory.util, "run", lambda *cmd, **k: (1, "", "")):
+                return inventory.verdict(**kw)
+        self.assertEqual(verdict()[0], 0)
+        # a first run that started and never finished (killed by its unit's timeout, say)
+        util.write_json(inventory.started_path(), {"ts": int(time.time())})
+        self.assertEqual(verdict()[0], 0)
+        rc, line = verdict(now=time.time() + 3 * 3600)
+        self.assertEqual(rc, 1)
+        self.assertIn("no state dump yet, though one started", line)
+        # a unit that failed before the run could start (systemd couldn't run hb, say)
+        with mock.patch.object(inventory.util, "run",
+                               lambda *cmd, **kw: (0 if cmd[-1] == "hb-inventory.service" else 1, "", "")):
+            self.assertEqual(inventory.verdict(), (1, "warn: no state dump yet, and hb-inventory.service failed "
+                                                      "(journalctl -u hb-inventory.service)"))
+        os.unlink(inventory.started_path())
         self.use([("packages.txt", lambda: "git\n")])
         self.assertEqual(inventory.do_run(CFG), 0)
         self.assertEqual(inventory.verdict(), (0, "ok: state dump 0 h ago: 1 packages, 0 k8s objects"))

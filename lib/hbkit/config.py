@@ -159,6 +159,7 @@ DEFAULTS = {
         "keys": [],
         "codes": False,
         "key_only_from": [],
+        "forwarding": True,     # false: no agent, TCP, X11 or socket forwarding (a box running unreviewed code)
         "revert_minutes": 5,
     },
     "totp": {
@@ -215,6 +216,7 @@ DEFAULTS = {
         "max_load": 2.0,
         "processes": ["make", "cargo", "rustc", "cc1", "cc1plus", "go", "gradle", "mvn", "npm", "pytest",
                       "buildkitd", "dnf", "rpm"],
+        "ports": [],            # local TCP ports: busy while a connection to one is up (a build server's)
     },
     "digest": {
         "reminders": [],

@@ -198,7 +198,8 @@ skip_namespaces = ["kube-system", "kube-public", "kube-node-lease", "ingress", "
 
 [inventory]
 # hb inventory writes the state dump before each backup and notes what changed since the
-# one before (hb inventory drift; the digest lists the last 24 hours).
+# one before (hb inventory drift; the digest lists the last 24 hours). A box without hb backup
+# gets the same from hb-inventory.timer (nightly, 05:45): add it to install.timers.
 drift_ignore = []             # regexes, e.g. "^k8s changed: default/Secret/" for renewing certificates
 
 [disk]
@@ -260,6 +261,8 @@ keys = []                     # "USER TYPE KEY [COMMENT]", e.g. "alice ssh-ed255
                               # empty: hb ssh manages nothing
 codes = false                 # true: key, then a 6-digit code (hb totp) from the internet
 key_only_from = []            # networks where the key alone is enough, e.g. ["10.77.0.0/24"]
+forwarding = true             # false: no agent, TCP, X11 or socket forwarding, for a box running code nobody
+                              # reviewed (a build machine); nobody can then ssh -J through this box
 revert_minutes = 5            # an unconfirmed change undoes itself after this
 
 [totp]
@@ -337,6 +340,8 @@ force_after_days = 0          # 0: never reboot while busy; N: reboot anyway onc
 idle_minutes = 60             # typing in any terminal or the web shell within this long
 max_load = 2.0                # 5-minute load average
 processes = ["make", "cargo", "rustc", "cc1", "cc1plus", "go", "gradle", "mvn", "npm", "pytest", "buildkitd", "dnf", "rpm"]
+ports = []                    # local TCP ports: busy while a client is connected to one, e.g. [1234] for a
+                              # build server (drop its process from processes, or the box is always busy)
 
 [digest]
 # The morning summary (hb-digest.timer, 06:45). Reminders show in it and in the banner from their date on.

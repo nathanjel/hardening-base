@@ -17,7 +17,9 @@ What it manages:
   /etc/ssh/sshd_config.d/10-hb-ssh.conf
                                    keys from those files only, no passwords; with
                                    ssh.codes, a key and then a code (hb totp),
-                                   except from the networks in ssh.key_only_from
+                                   except from the networks in ssh.key_only_from;
+                                   with ssh.forwarding = false, no forwarding
+                                   of any kind (agent, TCP, X11, sockets)
   /etc/pam.d/sshd                  with ssh.codes, the code check takes the place
                                    of Fedora's password step, and nothing in the
                                    auth stack may come before it (the check fails)
@@ -29,12 +31,16 @@ file comes first, and AllowGroups lines add up. So apply (before it reloads
 sshd) and check ask sshd itself (sshd -T) what it would do for each user from
 the internet and from each ssh.key_only_from network, answered on the address
 this box would use, and fail on any difference, naming the files that set it.
+sshd -T answers for one connection at a time, and a Match block (for another
+port, address or network) can differ for others: so they also fail when a Match
+block outside hb's drop-in sets anything hb pins, wherever it applies.
 
 apply starts the revert timer before it changes anything, the group included:
 after ssh.revert_minutes the previous files and the group's previous members
-come back unless `hb ssh confirm` runs first. Sessions already open stay open
-either way. apply refuses when the person running it has no key in ssh.keys,
-or, with ssh.codes, when someone listed isn't enrolled in hb totp.
+come back unless `hb ssh confirm` runs first (a key folder made root's and 755
+stays: it can't keep anyone out). Sessions already open stay open either way.
+apply refuses when the person running it has no key in ssh.keys, or, with
+ssh.codes, when someone listed isn't enrolled in hb totp.
 
 With ssh.codes sshd runs hb-totp as root, which runs hb's libraries, the
 dispatcher and hb notify (hb.toml names its SMS command): plan, apply and check
@@ -42,7 +48,11 @@ fail unless hb's whole tree, the folders above it and hb.toml are root's alone
 (the copy in /opt/hb that hb install makes).
 
 Config ([ssh] in hb.toml): keys ("USER TYPE KEY [COMMENT]"), codes,
-key_only_from, revert_minutes.
+key_only_from, forwarding, revert_minutes.
+
+ssh.forwarding = false is for a box that runs code nobody reviewed (a build machine): root there
+can't use the agent of someone logged in, nor reach through their connection. It also means no
+one can jump through this box (ssh -J needs TCP forwarding on it); jumping to it is fine.
 """
 import base64
 import binascii
@@ -54,6 +64,8 @@ import ipaddress
 import os
 import pwd
 import re
+import shlex
+import stat
 import struct
 import sys
 
@@ -184,7 +196,13 @@ def home_keys(user):
 
 # --- sshd and PAM -------------------------------------------------------------------
 
-def render_dropin(codes, key_only_from):
+# DisableForwarding, and each kind of forwarding by itself too: before OpenSSH 10.0 (CVE-2025-32728)
+# DisableForwarding didn't stop agent and X11 forwarding (AL2023's 8.7 until AWS's backport)
+NO_FORWARDING = [("DisableForwarding", "yes"), ("AllowAgentForwarding", "no"), ("AllowTcpForwarding", "no"),
+                 ("AllowStreamLocalForwarding", "no"), ("PermitTunnel", "no")]
+
+
+def render_dropin(codes, key_only_from, forwarding=True):
     lines = [HEADER,
              "# sshd reads its drop-ins in name order and keeps the first value it sees.",
              f"AuthorizedKeysFile {KEYDIR}/%u",
@@ -199,14 +217,18 @@ def render_dropin(codes, key_only_from):
              "GSSAPIAuthentication no",
              "X11Forwarding no",
              "MaxAuthTries 3"]
+    if not forwarding:
+        lines += [f"{k} {v}" for k, v in NO_FORWARDING]
+    tail = []
     if codes:
         lines += ["KbdInteractiveAuthentication yes",
                   "AuthenticationMethods publickey,keyboard-interactive:pam"]
         if key_only_from:
-            lines += [f"Match Address {','.join(key_only_from)}", "    AuthenticationMethods publickey"]
+            tail = [f"Match Address {','.join(key_only_from)}", "    AuthenticationMethods publickey"]
     else:
         lines += ["KbdInteractiveAuthentication no", "AuthenticationMethods publickey"]
-    return "\n".join(lines) + "\n"
+    # Match blocks last (each lasts to the next or the end); a keyword takes the first value that applies
+    return "\n".join(lines + tail) + "\n"
 
 
 def pam_want(text, codes):
@@ -249,9 +271,11 @@ def pam_want(text, codes):
     return "\n".join(lines) + "\n", None
 
 
-def describe_dropin(codes, key_only_from):
+def describe_dropin(codes, key_only_from, forwarding=True):
     out = [f"keys only from {KEYDIR}/<user>, owned by root; no key command, principals, CAs or host-based login",
            f"only members of {GROUP}; no passwords, no GSSAPI, no X11 forwarding; 3 tries"]
+    if not forwarding:
+        out.append("no forwarding of any kind: agent, TCP (no ssh -J through this box), X11, sockets")
     if codes:
         out.append("from the internet: the key, then a code from hb totp (the prompt says Password:)")
         if key_only_from:
@@ -275,7 +299,7 @@ def unsafe_tree():
 OPTIONAL = {"gssapiauthentication"}                    # not printed by builds without GSSAPI
 
 
-def wanted(codes, key_only):
+def wanted(codes, key_only, forwarding=True):
     """sshd -T's lines (lower-case keys) that hb's drop-in promises for one kind of client."""
     w = {"authorizedkeysfile": f"{KEYDIR}/%u", "authorizedkeyscommand": "none",
          "authorizedprincipalsfile": "none", "authorizedprincipalscommand": "none",
@@ -287,6 +311,8 @@ def wanted(codes, key_only):
                  kbdinteractiveauthentication="yes", usepam="yes")
     else:
         w["authenticationmethods"] = "publickey"
+    if not forwarding:
+        w.update({k.lower(): v for k, v in NO_FORWARDING})
     return w
 
 
@@ -327,29 +353,79 @@ def clients(sv):
     return out
 
 
+SSHDIR = "/etc/ssh"                                   # where sshd resolves a relative Include
+INCLUDE_DEPTH = 16                                    # sshd's own limit
+ALIASES = {"challengeresponseauthentication": "kbdinteractiveauthentication",
+           "authorizedkeysfile2": "authorizedkeysfile"}  # old names sshd still reads as these
+KEYWORD = re.compile(r"\s*([A-Za-z0-9]+)(?:\s*=\s*|\s+|$)(.*)")
+
+
+def sshd_lines():
+    """[(path, line number, keyword, value, in a Match block)] of sshd's config as sshd reads it:
+    the main file and the files its Include lines name (globs, relative to /etc/ssh, in order; an
+    Include inside a Match block brings its lines into that block)."""
+    out = []
+
+    def walk(path, depth, in_match):
+        try:
+            with open(path, errors="replace") as f:           # sshd reads bytes: a Latin-1 comment is fine
+                lines = f.read().splitlines()
+        except OSError:
+            return
+        for n, line in enumerate(lines, 1):
+            m = KEYWORD.match(line)
+            if not m or line.lstrip().startswith("#"):
+                continue
+            key, value = m.group(1).lower(), m.group(2).strip()
+            key = ALIASES.get(key, key)
+            if key == "match":
+                in_match = True                       # to the end of this file ("Match all" too)
+            elif key == "include" and depth < INCLUDE_DEPTH:
+                try:
+                    patterns = shlex.split(value)             # quoted as sshd takes them
+                except ValueError:
+                    patterns = value.split()
+                for pattern in patterns:
+                    full = pattern if pattern.startswith("/") else os.path.join(SSHDIR, pattern)
+                    for inc in sorted(glob.glob(full)):
+                        walk(inc, depth + 1, in_match)
+            out.append((path, n, key, value, in_match))
+
+    walk(SSHD_CONFIG, 0, False)
+    return out
+
+
 def set_in(key):
     """sshd config files other than hb's with a line for key (or a Match block), by name."""
-    files = [SSHD_CONFIG] + sorted(glob.glob(os.path.join(os.path.dirname(DROPIN), "*.conf")))
-    found = []
-    for path in files:
+    return list(dict.fromkeys(p for p, _, k, _, _ in sshd_lines() if k == key and p != DROPIN))
+
+
+def overrides(pinned):
+    """Lines outside hb's drop-in that can undo what it pins for some connections, whatever sshd -T
+    says for the ones hb asks about: a pinned keyword inside a Match block (a matching block's
+    value beats a global one, whichever file comes first)."""
+    out = []
+    for path, n, key, value, in_match in sshd_lines():
         if path == DROPIN:
             continue
-        try:
-            with open(path) as f:
-                words = {l.split()[0].lower() for l in f if l.strip() and not l.lstrip().startswith("#")}
-        except (OSError, IndexError):
-            continue
-        if key in words:
-            found.append(path)
-    return found
+        if in_match and key in pinned:
+            out.append(f"{path} line {n}: {key} inside a Match block can undo hb's for some connections "
+                       "(hb pins it for everyone: set it outside Match blocks, or not at all)")
+    return out
 
 
 def sshd_mismatches(cfg, sv):
-    """Where sshd's own view differs from what the drop-in promises: [text], empty when it holds."""
-    codes = cfg["ssh"]["codes"]
+    """Where sshd's own view differs from what the drop-in promises: [text], empty when it holds.
+    Two halves. sshd -T for the people in ssh.keys (and the rescue user), from each kind of client:
+    sshd's global settings, which hold for every connection, and hb's own Match block. And the
+    config's text (overrides): a Match block of someone else's that sets what hb pins, which sshd
+    -T would show only for a connection that matches it (another port, address or network)."""
+    codes, forwarding = cfg["ssh"]["codes"], cfg["ssh"].get("forwarding", True)
     rescue = cfg["breakglass"]["user"]
     users = sv.get("users", []) + ([rescue] if rescue and sv["group"] and rescue in sv["group"][1] else [])
-    plain, err = sshd_view()
+    # the port: asked with a whole connection, since sshd -T refuses a config with a Match LocalPort
+    # or LocalAddress block when the test leaves those out
+    plain, err = sshd_view("user=root,host=localhost,addr=127.0.0.1,laddr=127.0.0.1,lport=22")
     if err:
         return [f"sshd -T: {err}"]
     lport = (plain.get("port") or ["22"])[0]
@@ -367,7 +443,7 @@ def sshd_mismatches(cfg, sv):
             view, err = sshd_view(f"user={user},host={peer},addr={peer},laddr={laddr},lport={lport}")
             if err:
                 return [f"sshd -T for {user} from {where}: {err}"]
-            for key, want in wanted(codes, key_only).items():
+            for key, want in wanted(codes, key_only, forwarding).items():
                 if key not in view and key in OPTIONAL:
                     continue
                 have = " ".join(view.get(key, ["(not set)"]))
@@ -381,7 +457,8 @@ def sshd_mismatches(cfg, sv):
         where = sorted(set(set_in(key)) | set(set_in("match")))
         out.append(f"{key} is {have!r} for {', '.join(who)}, hb wants {want!r}"
                    + (f" (see {', '.join(where)})" if where else ""))
-    return out
+    pinned = {*wanted(codes, False, forwarding), *wanted(codes, True, forwarding)}
+    return out + overrides(pinned)
 
 
 # --- survey -------------------------------------------------------------------------
@@ -392,6 +469,25 @@ def read(path):
             return f.read()
     except FileNotFoundError:
         return None
+
+
+def loose(path, want=0o644):
+    """Why a key file (or, want 0o755, their folder) isn't as hb writes it, or None: root's alone
+    (sshd takes a key file its own user owns, who could then rewrite it), and readable by all (sshd
+    reads it as the user logging in)."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        return "a link"
+    if st.st_uid not in sudocheck.ROOT_UIDS:
+        return f"owned by {sudocheck.name_of(uid=st.st_uid)}"
+    if st.st_mode & 0o022:
+        return f"mode {st.st_mode & 0o777:o}, writable by others"
+    if st.st_mode & 0o777 != want:
+        return f"mode {st.st_mode & 0o777:o}, not {want:o} (sshd reads it as the user logging in)"
+    return None
 
 
 def group_members():
@@ -415,6 +511,8 @@ def survey(cfg):
     s = cfg["ssh"]
     out = {"errors": [], "notes": [], "files": [], "group": None, "managed": bool(s["keys"])}
     if not s["keys"]:
+        if s.get("forwarding", True) is not True:
+            out["errors"].append("ssh.forwarding = false needs ssh.keys: without them hb ssh manages nothing")
         return out
     keys, out["errors"] = parse_keys(s["keys"])
     nets = []
@@ -424,9 +522,16 @@ def survey(cfg):
         except ValueError:
             out["errors"].append(f"ssh.key_only_from: {n!r} is not a network")
     rescue = cfg["breakglass"]["user"]
+    # hb writes the key files itself: a link among them is someone else's, not hb's to replace or follow
+    links = {n for n in (os.listdir(KEYDIR) if os.path.isdir(KEYDIR) and not os.path.islink(KEYDIR) else [])
+             if os.path.islink(os.path.join(KEYDIR, n))}
+    out["errors"] += [f"{os.path.join(KEYDIR, n)} is a link: make it a file of root's, or remove it, by hand"
+                      for n in sorted(links)]
 
     for user, ks in sorted(keys.items()):
         path = os.path.join(KEYDIR, user)
+        if user in links:
+            continue
         have, want = read(path), render_keys(ks)
         if have != want:
             hk = file_keys(have)
@@ -434,21 +539,31 @@ def survey(cfg):
             ch += [f"+ {key_label(k)}" for k in ks if k not in hk]
             ch += [f"- {key_label(k)}" for k in hk if k not in ks]
             out["files"].append((path, have, want, 0o644, ch or ["layout only"]))
+        elif loose(path):
+            out["files"].append((path, have, want, 0o644, [f"{loose(path)}: rewritten as root's, 644"]))
         extra = [k for k in home_keys(user) if k[1] not in {x[1] for x in ks}]
         if extra:
             out["notes"].append(f"{user}'s ~/.ssh/authorized_keys has {len(extra)} key(s) not in ssh.keys "
                                 f"({', '.join(key_label(k) for k in extra)}); sshd won't read that file")
+    out["keydir"] = loose(KEYDIR, 0o755)
+    if out["keydir"] == "a link":                     # where it leads isn't hb's to judge, nor to replace
+        out["errors"].append(f"{KEYDIR} is a link: make it a folder of root's by hand")
+        out["keydir"] = None
     if os.path.isdir(KEYDIR):
         for name in sorted(os.listdir(KEYDIR)):
-            if name not in keys and name != rescue:
+            if name not in keys and name != rescue and name not in links:
                 out["files"].append((os.path.join(KEYDIR, name), read(os.path.join(KEYDIR, name)), None,
                                      0o644, ["remove: not in ssh.keys"]))
 
-    want = render_dropin(s["codes"], nets)
+    forwarding = s.get("forwarding", True)
+    if not isinstance(forwarding, bool):
+        out["errors"].append(f"ssh.forwarding: {forwarding!r} is not true or false")
+        forwarding = False
+    want = render_dropin(s["codes"], nets, forwarding)
     have = read(DROPIN)
     if have != want:
         if have is None:
-            ch = ["new"] + describe_dropin(s["codes"], nets)
+            ch = ["new"] + describe_dropin(s["codes"], nets, forwarding)
         else:
             ch = line_diff(have, want) or ["layout only"]
         out["files"].append((DROPIN, have, want, 0o600, ch))
@@ -464,12 +579,11 @@ def survey(cfg):
             ch = ["the code check takes the place of Fedora's password step" if s["codes"]
                   else "Fedora's password step comes back in place of the code check"]
             out["files"].append((PAM, pam_have, pam_new, 0o644, ch))
-    if s["codes"]:
-        bad = unsafe_tree()
-        if bad:
-            live = pam_have is not None and pam_hb_lines()[1] in pam_have.splitlines()
-            out["errors"].append(f"sshd {'runs' if live else 'would run'} {totp_path()} as root, but {bad}: "
-                                 "use the copy in /opt/hb that hb install makes (sudo hb ...)")
+    bad = unsafe_tree() if s["codes"] else None
+    if bad:
+        live = pam_have is not None and pam_hb_lines()[1] in pam_have.splitlines()
+        out["errors"].append(f"sshd {'runs' if live else 'would run'} {totp_path()} as root, but {bad}: "
+                             "use the copy in /opt/hb that hb install makes (sudo hb ...)")
 
     members = set(keys) | ({rescue} if rescue and user_exists(rescue) else set())
     out["group"] = (group_members(), members)
@@ -518,6 +632,8 @@ def preflight(cfg, sv):
 def show_plan(sv):
     for e in sv["errors"]:
         print(f"cannot  {e}")
+    if sv.get("keydir"):
+        print(f"{KEYDIR}: {sv['keydir']}: becomes root's, 755")
     ch = group_changes(sv["group"]) if sv["group"] else []
     if ch:
         print(f"group {GROUP}")
@@ -537,14 +653,14 @@ def show_plan(sv):
 
 
 def pending_changes(sv):
-    return bool(sv["files"]) or bool(sv["group"] and group_changes(sv["group"]))
+    return bool(sv["files"]) or bool(sv["group"] and group_changes(sv["group"])) or bool(sv.get("keydir"))
 
 
 def do_plan(cfg):
     sv = survey(cfg)
     if not sv["managed"]:
-        print("not managed (no ssh.keys)")
-        return 0
+        print("\n".join(f"cannot  {e}" for e in sv["errors"]) or "not managed (no ssh.keys)")
+        return 2 if sv["errors"] else 0
     show_plan(sv)
     if sv["errors"]:
         return 2
@@ -599,8 +715,8 @@ def put_back(pend, by_timer=False):
 def do_apply(cfg, yes):
     sv = survey(cfg)
     if not sv["managed"]:
-        print("not managed (no ssh.keys)")
-        return 0
+        print("\n".join(f"cannot  {e}" for e in sv["errors"]) or "not managed (no ssh.keys)")
+        return 2 if sv["errors"] else 0
     why = preflight(cfg, sv)
     if why:
         for w in why:
@@ -627,7 +743,9 @@ def do_apply(cfg, yes):
         print(f"{err}; nothing changed")
         return 2
     err = set_group(have, want)
-    if not err and sv["files"]:
+    if not err and (sv["files"] or sv.get("keydir")):
+        if sv.get("keydir"):
+            os.chown(KEYDIR, 0, 0)
         os.makedirs(KEYDIR, mode=0o755, exist_ok=True)
         os.chmod(KEYDIR, 0o755)
         for path, _, new, mode, _ in sv["files"]:
@@ -698,14 +816,15 @@ def summary(cfg, sv):
 def verdict(cfg):
     sv = survey(cfg)
     if not sv["managed"]:
-        return 0, "ok: not managed"
+        return (2, "fail: " + "; ".join(sv["errors"])) if sv["errors"] else (0, "ok: not managed")
     if sv["errors"]:
         return 2, "fail: " + "; ".join(sv["errors"])
     pend = GUARD.pending()
     if pend is not None:
         return 1, f"warn: waiting for hb ssh confirm (reverts at {guard.until_text(pend)})"
     if pending_changes(sv):
-        what = ([f"group {GROUP}"] if group_changes(sv["group"]) else []) + [f[0] for f in sv["files"]]
+        what = ([f"group {GROUP}"] if group_changes(sv["group"]) else []) + ([KEYDIR] if sv.get("keydir") else []) \
+            + [f[0] for f in sv["files"]]
         return 1, "pending: " + ", ".join(what)
     bad = sshd_mismatches(cfg, sv)
     if bad:
@@ -716,8 +835,8 @@ def verdict(cfg):
 def do_status(cfg):
     sv = survey(cfg)
     if not sv["managed"]:
-        print("not managed (no ssh.keys)")
-        return 0
+        print("\n".join(f"cannot  {e}" for e in sv["errors"]) or "not managed (no ssh.keys)")
+        return 2 if sv["errors"] else 0
     rc, line = verdict(cfg)
     print(line)
     if rc == 2 and line.startswith("fail: sshd: "):

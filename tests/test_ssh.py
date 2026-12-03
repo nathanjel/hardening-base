@@ -250,11 +250,14 @@ class SshdTest(unittest.TestCase):
                              capture_output=True, text=True, check=True).stdout
         return dict(line.split(" ", 1) for line in out.splitlines() if " " in line)
 
-    def mismatches(self, codes=True, dropin=None, files=None):
-        self.write("10-hb-ssh.conf", dropin or ssh.render_dropin(codes, ["10.77.0.0/24"]))
+    def mismatches(self, codes=True, dropin=None, files=None, forwarding=True, main=""):
+        self.write("10-hb-ssh.conf", dropin or ssh.render_dropin(codes, ["10.77.0.0/24"], forwarding))
         for name, text in (files or {}).items():
             self.write(name, text)
-        cfg = {"ssh": {"codes": codes}, "breakglass": {"user": ""}}
+        if main:
+            with open(f"{self.d}/main", "a") as f:
+                f.write(main)
+        cfg = {"ssh": {"codes": codes, "forwarding": forwarding}, "breakglass": {"user": ""}}
         sv = {"users": [ME], "nets": ["10.77.0.0/24"], "group": (None, {ME})}
         return ssh.sshd_mismatches(cfg, sv)
 
@@ -278,7 +281,10 @@ class SshdTest(unittest.TestCase):
     def test_a_later_match_block_is_caught(self):
         bad = self.mismatches(files={"60-later.conf": f"Match User {ME}\n    AuthorizedKeysCommand /usr/bin/true\n"
                                                       "    AuthorizedKeysCommandUser nobody\n"})
-        self.assertEqual(len(bad), 1, bad)
+        self.assertEqual(len(bad), 2, bad)                       # what sshd -T says, and the block itself
+        self.assertTrue(bad[1].endswith("60-later.conf line 2: authorizedkeyscommand inside a Match block can undo "
+                                        "hb's for some connections (hb pins it for everyone: set it outside Match "
+                                        "blocks, or not at all)"), bad)
         self.assertIn("authorizedkeyscommand is '/usr/bin/true'", bad[0])
         self.assertIn("the internet (IPv4)", bad[0])
         self.assertIn("10.77.0.0/24", bad[0])
@@ -286,7 +292,7 @@ class SshdTest(unittest.TestCase):
 
     def test_a_match_on_the_tunnel_address_is_caught_there_only(self):
         bad = self.mismatches(files={"60-later.conf": "Match LocalAddress 10.77.0.1\n    PasswordAuthentication yes\n"})
-        self.assertEqual(len(bad), 1, bad)
+        self.assertEqual(len(bad), 2, bad)
         self.assertIn(f"{ME} from 10.77.0.0/24", bad[0])
         self.assertNotIn("internet", bad[0])
 
@@ -308,7 +314,7 @@ class SshdTest(unittest.TestCase):
         self.routes[":"] = (None, ssh.NO_ROUTE)                          # no IPv6 at all
         self.assertEqual(self.mismatches(), [])
         bad = self.mismatches(files=self.BROKEN)
-        self.assertEqual(len(bad), 1, bad)
+        self.assertEqual(len(bad), 2, bad)
         self.assertNotIn("IPv6", bad[0])
 
     def test_nothing_checked_is_a_failure_not_a_pass(self):
@@ -354,6 +360,56 @@ class SshdTest(unittest.TestCase):
             self.assertEqual(eff["maxauthtries"], "3")
             self.assertIn("sftp", eff["subsystem"])
 
+    def test_no_forwarding(self):
+        dropin = ssh.render_dropin(True, ["10.77.0.0/24"], forwarding=False)
+        for addr in ("203.0.113.9", "10.77.0.2"):
+            eff = self.effective(dropin, addr)
+            # each kind by itself too: before OpenSSH 10.0 DisableForwarding let agents and X11 through
+            self.assertEqual([eff[k] for k in ("disableforwarding", "allowagentforwarding", "allowtcpforwarding",
+                                               "allowstreamlocalforwarding", "permittunnel", "x11forwarding")],
+                             ["yes", "no", "no", "no", "no", "no"])
+        self.assertEqual(self.mismatches(forwarding=False), [])
+        self.assertEqual(self.mismatches(codes=False, forwarding=False), [])
+        # forwarding stays as sshd has it by default: the drop-in says nothing, and nothing is checked
+        self.assertNotIn("DisableForwarding", ssh.render_dropin(True, ["10.77.0.0/24"]))
+        self.assertEqual(self.effective(ssh.render_dropin(True, []), "203.0.113.9")["disableforwarding"], "no")
+        # a drop-in from before, or a later Match block that lets it back in, is caught
+        bad = self.mismatches(forwarding=False, dropin=ssh.render_dropin(True, ["10.77.0.0/24"]))
+        self.assertEqual(sorted(b.split()[0] for b in bad), ["allowagentforwarding", "allowstreamlocalforwarding",
+                                                             "allowtcpforwarding", "disableforwarding"])
+        bad = self.mismatches(forwarding=False, files={"60-later.conf": f"Match User {ME}\n    DisableForwarding no\n"})
+        self.assertEqual(len(bad), 2, bad)
+        self.assertIn("60-later.conf", bad[0])
+
+    def test_a_match_block_sshd_t_isn_t_asked_about_is_caught_from_its_text(self):
+        # another port or local address than the ones asked about: sshd -T can't see it, the text can
+        block = "Match LocalAddress 10.77.0.9 LocalPort 2222\n    AllowAgentForwarding yes\n"
+        bad = self.mismatches(forwarding=False, files={"05-early.conf": block})
+        self.assertEqual(len(bad), 1, bad)
+        self.assertIn("05-early.conf line 2: allowagentforwarding inside a Match block", bad[0])
+        os.unlink(f"{self.d}/conf.d/05-early.conf")
+        # a keyword hb doesn't pin is the block's own business; an old name for one it pins isn't
+        self.assertEqual(self.mismatches(files={"60-x.conf": "Match Group sftp\n    ChrootDirectory /srv/%u\n"}), [])
+        bad = self.mismatches(files={"60-x.conf": "Match Address 192.0.2.0/24\n    ChallengeResponseAuthentication=no\n"})
+        self.assertTrue(any("60-x.conf line 2: kbdinteractiveauthentication inside a Match block" in b for b in bad), bad)
+        os.unlink(f"{self.d}/conf.d/60-x.conf")
+        # an Include inside a Match block brings its lines into the block; a Match in an included file ends there
+        with open(f"{self.d}/inc.conf", "w") as f:
+            f.write("PubkeyAuthentication no\n")
+        bad = self.mismatches(main=f"Match User nobody\n    Include {self.d}/inc.conf\n")
+        self.assertTrue(any(b.startswith(f"{self.d}/inc.conf line 1: pubkeyauthentication inside a Match block")
+                            for b in bad), bad)
+
+    def test_quoted_includes_and_bytes_sshd_takes(self):
+        os.makedirs(f"{self.d}/extra dir")
+        with open(f"{self.d}/extra dir/x.conf", "w") as f:
+            f.write("Match LocalPort 2222\n    AuthenticationMethods publickey\n")
+        with open(f"{self.d}/conf.d/00-latin.conf", "wb") as f:
+            f.write(b"# caf\xe9\n")                                   # not UTF-8: sshd doesn't mind
+        bad = self.mismatches(main=f'Include "{self.d}/extra dir/*.conf"\n')
+        self.assertTrue(any(f"{self.d}/extra dir/x.conf line 2: authenticationmethods inside a Match block" in b
+                            for b in bad), bad)
+
     def test_key_only(self):
         eff = self.effective(ssh.render_dropin(False, ["10.77.0.0/24"]), "203.0.113.9")
         self.assertEqual(eff["authenticationmethods"], "publickey")
@@ -394,6 +450,8 @@ class ApplyTest(unittest.TestCase):
         self.pam = os.path.join(root, "pam-sshd")
         with open(self.pam, "w") as f:
             f.write(FEDORA_PAM)
+        self.addCleanup(setattr, ssh.sudocheck, "ROOT_UIDS", ssh.sudocheck.ROOT_UIDS)
+        ssh.sudocheck.ROOT_UIDS = frozenset({0, os.getuid()})            # the test's files stand in for root's
         saved = {n: getattr(ssh, n) for n in ("KEYDIR", "DROPIN", "PAM", "totp_missing", "unsafe_tree",
                                                "group_members", "sshd_mismatches")}
         self.addCleanup(lambda: [setattr(ssh, n, v) for n, v in saved.items()])
@@ -450,6 +508,53 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(ssh.do_revert(by_timer=True), 0)                # too late: nothing to revert
         self.assertIn("hb-totp verify", self.read(self.pam))
 
+    def test_a_key_file_that_isn_t_root_s_alone_is_rewritten(self):
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.group = [ME]                                         # as the (faked) gpasswd would have left it
+        path = os.path.join(ssh.KEYDIR, ME)
+        self.assertFalse(ssh.pending_changes(ssh.survey(self.cfg)))
+        os.chmod(path, 0o666)                                     # the same keys, but anyone may add one
+        sv = ssh.survey(self.cfg)
+        self.assertIn((path, "mode 666, writable by others: rewritten as root's, 644"),
+                      [(f[0], f[4][0]) for f in sv["files"]])
+        os.chmod(path, 0o600)                                     # root's alone, but sshd reads it as the user
+        self.assertIn((path, "mode 600, not 644 (sshd reads it as the user logging in): rewritten as root's, 644"),
+                      [(f[0], f[4][0]) for f in ssh.survey(self.cfg)["files"]])
+        os.chmod(path, 0o644)
+        ssh.sudocheck.ROOT_UIDS = frozenset({0})                  # now the test user isn't root: its files aren't
+        sv = ssh.survey(self.cfg)
+        self.assertTrue(any(f[0] == path and f[4][0].startswith(f"owned by {ME}") for f in sv["files"]))
+        self.assertTrue(sv["keydir"].startswith(f"owned by {ME}"))
+
+    def test_a_key_file_that_is_a_link_is_an_error_not_rewritten(self):
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.group = [ME]
+        path = os.path.join(ssh.KEYDIR, ME)
+        target = os.path.join(tempfile.mkdtemp(), "keys")
+        os.rename(path, target)
+        os.symlink(target, path)                                  # the same keys, through a link
+        sv = ssh.survey(self.cfg)
+        self.assertIn(f"{path} is a link: make it a file of root's, or remove it, by hand", sv["errors"])
+        self.assertNotIn(path, [f[0] for f in sv["files"]])
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 2)
+        self.assertTrue(os.path.islink(path))
+
+    def test_new_options_without_ssh_keys_are_an_error_not_a_no_op(self):
+        self.cfg["ssh"]["keys"] = []
+        self.cfg["ssh"]["forwarding"] = False
+        rc, line = ssh.verdict(self.cfg)
+        self.assertEqual((rc, line), (2, "fail: ssh.forwarding = false needs ssh.keys: "
+                                         "without them hb ssh manages nothing"))
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 2)
+
+    def test_forwarding_setting(self):
+        self.cfg["ssh"]["forwarding"] = "no"
+        self.assertIn("ssh.forwarding: 'no' is not true or false", ssh.survey(self.cfg)["errors"])
+        self.cfg["ssh"]["forwarding"] = False
+        dropin = next(f for f in ssh.survey(self.cfg)["files"] if f[0] == ssh.DROPIN)
+        self.assertIn("DisableForwarding yes\n", dropin[2])
+        self.assertIn("no forwarding of any kind: agent, TCP (no ssh -J through this box), X11, sockets", dropin[4])
+
     def test_rejected_config_is_put_back_at_once(self):
         open(self.flag, "w").close()
         self.assertEqual(ssh.do_apply(self.cfg, yes=True), 2)
@@ -504,6 +609,15 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(ssh.do_revert(by_timer=True), 0)
         self.assertEqual(self.lines()[-1], f"gpasswd -M {','.join(sorted([ME, 'olduser']))} hb-ssh")
         self.assertIsNone(ssh.GUARD.pending())
+
+    def test_revert_puts_back_a_file_s_mode_and_owner(self):
+        self.settled()
+        path = os.path.join(ssh.KEYDIR, ME)
+        os.chmod(path, 0o600)                       # someone's own setting, which hb now rewrites as 644
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        self.assertEqual(ssh.do_revert(by_timer=True), 0)
+        self.assertEqual((os.stat(path).st_mode & 0o777, os.stat(path).st_uid), (0o600, os.getuid()))
 
     def test_revert_removes_a_group_it_made(self):
         self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
