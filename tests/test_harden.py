@@ -487,6 +487,53 @@ class AdminsTest(Accounts):
         self.tool("apply", "--yes")                                     # again: nothing changes
         self.assertEqual((self.rule(), self.pam_text()), before)
 
+    def test_a_bootstrap_rule_goes_only_once_the_code_can_take_over(self):
+        # 4 Dec, the build box: files ran before admins and took the launch's NOPASSWD rule; admins
+        # was then skipped, and nobody could become root. Now admins comes first, and files keeps a
+        # sudo rule until sudo by code is there for the person running it.
+        boot = f"{self.sudoers_d}/05-bootstrap"
+        self.write(boot, "alice ALL=(ALL) NOPASSWD: ALL\n")
+        self.db({"alice": {"shell": "/bin/bash"}}, {"systemd-journal": [], "docker": [], "microk8s": []})
+        self.config('admins = ["alice"]', 'admin_groups = ["systemd-journal"]', 'admin_not_in = ["docker", "microk8s"]',
+                    f'remove_files = ["{boot}"]')
+        me = {"SUDO_USER": "alice"}
+        plan = self.tool("plan", env=me).stdout
+        self.assertIn("would change  admins", plan)
+        self.assertIn(f"cannot        files          {boot} stays until sudo by code can take over", plan)
+        self.assertIn("there's no group hb-admins yet", plan)
+        self.assertNotIn("nothing to change", plan)
+        self.assertLess(plan.index("admins"), plan.index("files"))            # asked in that order too
+        r = self.tool("apply", "--yes", env=me)
+        self.assertTrue(os.path.exists(boot), r.stdout + r.stderr)             # not enrolled yet: it stays
+        self.assertTrue(os.path.exists(f"{self.sudoers_d}/10-hb-admins"), r.stdout + r.stderr)
+        self.assertIn("files: CANNOT:", r.stdout)
+        self.assertIn("alice can't sudo by code until enrolled", self.line("admins", env=me))
+        self.assertIn("no admin is both in hb-admins and enrolled in hb totp", self.line("files", env=me))
+        open(f"{self.d}/enrolled/alice", "w").close()
+        self.assertIn(f"todo  admins         in place; {boot} goes next (files): first, in a NEW session, "
+                      "sudo -k; sudo true must take your code", self.line("admins", env=me))
+        self.assertIn(f"will move away: {boot}", self.line("files", env=me))
+        # someone else, who couldn't sudo by code, mustn't remove what may be their way in
+        self.assertIn("you (bob) couldn't sudo by code yourself", self.line("files", env={"SUDO_USER": "bob"}))
+        self.tool("apply", "--yes", env=me)
+        self.assertFalse(os.path.exists(boot))
+        self.assertTrue(self.line("admins", env=me).startswith("ok "), self.line("admins", env=me))
+
+    def test_without_admins_a_sudo_rule_is_never_removed(self):
+        boot = f"{self.sudoers_d}/05-bootstrap"
+        self.write(boot, "alice ALL=(ALL) NOPASSWD: ALL\n")
+        self.config(f'remove_files = ["{boot}"]')
+        self.assertIn("harden.admins is empty, so nothing takes over", self.line("files"))
+        self.tool("apply", "--yes")
+        self.assertTrue(os.path.exists(boot))
+
+    def test_the_account_running_it_is_never_removed(self):
+        self.db({"alice": {"shell": "/bin/bash"}}, {"systemd-journal": [], "docker": [], "microk8s": []})
+        self.config('remove_accounts = ["alice"]')
+        self.assertIn("lists alice, the account you're running this from", self.line("accounts", env={"SUDO_USER": "alice"}))
+        self.tool("apply", "--yes", env={"SUDO_USER": "alice"})
+        self.assertIn("alice", self.read_db()["users"])
+
     def test_root_without_sudo_and_strangers_are_taken_out(self):
         self.db({"alice": {"shell": "/bin/bash"}, "mallory": {"shell": "/bin/bash"}},
                 {"systemd-journal": ["alice"], "docker": ["alice"], "microk8s": [], "hb-admins": ["alice", "mallory"]})

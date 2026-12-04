@@ -63,9 +63,14 @@ run_items() {
     detail="$(chk_"$item" 2>&1)"; rc=$?
     case "$verb" in
       status) printf '%-5s %-14s %s\n' "$(state_word $rc)" "$item" "$detail" ;;
-      plan)   [ $rc -eq 1 ] && printf 'would change  %-14s %s\n' "$item" "$detail" ;;
+      plan)
+        # a refusal is said as loudly as a change: a plan that leaves it out reads as "all will be done"
+        if [ $rc -eq 1 ]; then printf 'would change  %-14s %s\n' "$item" "$detail"
+        elif [ $rc -ge 2 ]; then printf 'cannot        %-14s %s\n' "$item" "$detail"; fi ;;
       apply)
-        if [ $rc -eq 1 ]; then
+        if [ $rc -ge 2 ]; then
+          printf '\n%s: CANNOT: %s\n' "$item" "$detail"
+        elif [ $rc -eq 1 ]; then
           printf '\n%s: %s\n' "$item" "$detail"
           if confirm "apply $item?"; then
             if fix_"$item"; then
@@ -89,8 +94,8 @@ run_items() {
       if   [ ${#broken[@]} -gt 0 ];  then echo "fail: ${broken[*]}"
       elif [ ${#pending[@]} -gt 0 ]; then echo "warn: pending ${pending[*]}"
       else echo "ok"; fi ;;
-    plan)  [ ${#pending[@]} -eq 0 ] && echo "nothing to change" ;;
-    apply) echo; echo "pending: ${pending[*]:-none}   broken: ${broken[*]:-none}" ;;
+    plan)  [ ${#pending[@]} -eq 0 ] && [ ${#broken[@]} -eq 0 ] && echo "nothing to change" ;;
+    apply) echo; echo "pending: ${pending[*]:-none}   cannot: ${broken[*]:-none}" ;;
   esac
   [ $worst -gt 2 ] && worst=2
   return $worst

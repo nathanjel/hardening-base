@@ -21,13 +21,20 @@
 # notify) or hb.toml (apply with the installed hb, not from a checkout), another auth
 # line before the gate, a primary group hb can't take away, and Defaults or rules in
 # other files that change what hb's say (checked with sudo -l -U). Accounts are never
-# deleted here (harden.remove_accounts does that).
+# deleted here (harden.remove_accounts does that). A sudo rule listed in
+# harden.remove_files (a launch's NOPASSWD bootstrap) doesn't count against it: admins
+# is "in place" and waits for files to remove it.
+# files: never a file of sudo's (/etc/sudoers, /etc/sudoers.d) until sudo by code can take
+# over: hb's group, rule and PAM lines in place, and an admin in the group and enrolled;
+# the person running it (sudo) one of them. Without harden.admins, never one. So a box
+# can't lose its last way to root here (4 Dec: one did, files then ran before admins).
+# accounts: never the account the person running it came from (sudo's SUDO_USER).
 # nopasswd: every line that skips the password (NOPASSWD, or !authenticate) is in a
 # file listed for removal or written in harden.nopasswd_allowed, in the one form hb can
 # read (programs by full path), and only root can change what it runs.
 #
 #   hb harden status        one line per item
-#   hb harden plan          what apply would change (changes nothing)
+#   hb harden plan          what apply would change, and what it can't (changes nothing)
 #   hb harden apply [--yes] make the changes, asking before each item
 #   hb harden check         one-line verdict (exit 0 ok, 1 pending, 2 broken)
 #
@@ -42,7 +49,9 @@ source "$(dirname "$(readlink -f "$0")")/../lib/hb.sh"
 need_root
 need_config
 
-ITEMS=(files accounts admins root_login x11 nopasswd sysctl llmnr journal)
+# admins before files: a sudo rule listed for removal (a launch's bootstrap) goes only once sudo by
+# code is in place, so in one apply the code comes first, then the rule it replaces
+ITEMS=(accounts admins files root_login x11 nopasswd sysctl llmnr journal)
 SSHD_DROPIN="${HB_SSHD_DIR:-/etc/ssh/sshd_config.d}/10-hb-harden.conf"
 SYSCTL_FILE=/etc/sysctl.d/90-hb.conf
 RESOLVED_DROPIN=/etc/systemd/resolved.conf.d/90-hb.conf
@@ -84,22 +93,65 @@ NAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
 # /etc or a relative a/b.
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 safe_path() { [[ $1 == /?*/?* ]] && [ "$(realpath -ms -- "$1")" = "$1" ]; }
+# sudo_file PATH — PATH is sudo's own rules: the main file, its folder, or something in it
+sudo_file() { [ "$1" = "$SUDOERS" ] || [ "$1" = "$SUDOERS_DIR" ] || [[ $1 == "$SUDOERS_DIR"/* ]]; }
+# going_away PATH — PATH is (in) something harden.remove_files lists: what it says won't count for long
+going_away() {
+  local f
+  for f in "${REMOVE_FILES[@]}"; do [ "$1" = "$f" ] || [[ $1 == "$f"/* ]] && return 0; done
+  return 1
+}
+# code_sudo_missing — why sudo by code isn't there yet to take over from a sudo rule being removed,
+# or nothing: hb's group, rule and PAM lines in place, the code checker root's alone, and an admin
+# who is in the group and enrolled in hb totp; the person running this (sudo) one of them. Without
+# it, removing the rule could leave nobody able to become root (4 Dec: a launch's bootstrap rule
+# went while admins was refused, and no one could sudo any more).
+code_sudo_missing() {
+  local u out ready=() why=()
+  [ ${#ADMINS[@]} -eq 0 ] && { echo "harden.admins is empty, so nothing takes over: remove it by hand once someone can sudo another way"; return; }
+  getent group "$ADMIN_GROUP" >/dev/null || why+=("there's no group $ADMIN_GROUP yet")
+  [ "$(cat "$ADMIN_RULE" 2>/dev/null)" = "$(admin_rule_text)" ] || why+=("hb's sudo rule ($ADMIN_RULE) isn't there yet")
+  "${SUDOPAM[@]}" check "$PAM_SUDO" "$ADMIN_GROUP" "$TOTP" >/dev/null || why+=("sudo doesn't ask for the code yet ($PAM_SUDO)")
+  "${SUDOPAM[@]}" check-login "$PAM_SUDO_I" >/dev/null || why+=("sudo -i wouldn't ask for the code ($PAM_SUDO_I)")
+  "${SUDOCHECK[@]}" root-only --top "$ROOT_ONLY_TOP" "$TOTP" >/dev/null || why+=("the code checker $TOTP isn't root's alone")
+  for u in "${ADMINS[@]}"; do
+    in_group "$u" "$ADMIN_GROUP" 2>/dev/null && "$TOTP" ready "$u" >/dev/null 2>&1 && ready+=("$u")
+  done
+  [ ${#ready[@]} -eq 0 ] && why+=("no admin is both in $ADMIN_GROUP and enrolled in hb totp")
+  if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && ! listed "$SUDO_USER" "${ready[@]}"; then
+    why+=("you ($SUDO_USER) couldn't sudo by code yourself")
+  fi
+  [ ${#why[@]} -gt 0 ] && { out="$(printf '%s; ' "${why[@]}")"; echo "${out%; }"; }
+  return 0
+}
 chk_files() {
-  local f present=()
+  local f present=() held=() why=""
   for f in "${REMOVE_FILES[@]}"; do
     safe_path "$f" || { echo "harden.remove_files: $f is not a normalised path two levels deep"; return 2; }
     exists "$f" || continue
+    if sudo_file "$f"; then
+      [ -n "$why" ] || why="$(code_sudo_missing)"
+      [ -n "$why" ] && { held+=("$f"); continue; }
+    fi
     if [ -d "$f" ] && [ ! -L "$f" ]; then present+=("$f ($(du -sh "$f" 2>/dev/null | cut -f1))")
     else present+=("$f"); fi
   done
+  if [ ${#held[@]} -gt 0 ]; then
+    echo "${held[*]} stays until sudo by code can take over (else no one might be able to become root): $why"
+    return 2
+  fi
   [ ${#present[@]} -eq 0 ] && { echo "none of ${#REMOVE_FILES[@]} listed paths present"; return 0; }
   echo "will move away: ${present[*]}"; return 1
 }
 fix_files() {
-  local f sudoers=0 journald
+  local f sudoers=0 journald why
   for f in "${REMOVE_FILES[@]}"; do
     exists "$f" || continue
     safe_path "$f" || return 1
+    if sudo_file "$f"; then                     # again, right before: never on a check made earlier
+      why="$(code_sudo_missing)"
+      [ -n "$why" ] && { log "  $f stays: $why"; return 1; }
+    fi
     # journald's settings (a drop-in, or a folder of them): the journal item then sees a change
     journald=0
     { [[ $f == *journald* ]] || { [ -d "$f" ] && [ -n "$(find "$f" -name '*journald*' -print -quit 2>/dev/null)" ]; }; } && journald=1
@@ -118,6 +170,9 @@ chk_accounts() {
   local u home present=()
   for u in "${REMOVE_ACCOUNTS[@]}"; do
     getent passwd "$u" >/dev/null || continue
+    if [ "$u" = "${SUDO_USER:-}" ]; then        # the account this sudo came from: gone, and so is the way back
+      echo "harden.remove_accounts lists $u, the account you're running this from: do it from another one"; return 2
+    fi
     home="$(getent passwd "$u" | cut -d: -f6)"
     present+=("$u ($home, $(du -sh "$home" 2>/dev/null | cut -f1))")
   done
@@ -220,6 +275,7 @@ risky_defaults() {
   local f text
   for f in "$SUDOERS" "$SUDOERS_DIR"/*; do
     [ -f "$f" ] && [ "$f" != "$ADMIN_RULE" ] || continue
+    going_away "$f" && continue                  # harden.remove_files: removed once the code takes over
     case "${f##*/}" in *.*|*~) [ "$f" = "$SUDOERS" ] || continue ;; esac
     text="$(sudoers_lines "$f")" || { echo "$text"; continue; }
     grep -E "^[0-9]+:Defaults.*\b($RISKY_DEFAULTS)\b" <<< "$text" | in_file "$f"
@@ -242,6 +298,7 @@ risky_grants() {
   local any text; any="$(IFS='|'; echo "${tokens[*]}")"
   for f in "$SUDOERS" "$SUDOERS_DIR"/*; do
     [ -f "$f" ] && [ "$f" != "$ADMIN_RULE" ] || continue
+    going_away "$f" && continue                  # harden.remove_files: removed once the code takes over
     case "${f##*/}" in *.*|*~) [ "$f" = "$SUDOERS" ] || continue ;; esac
     text="$(sudoers_lines "$f")" || { echo "$text"; continue; }
     grep -E "^[0-9]+:(.*[^A-Za-z0-9_.#%:-])?($any)([^A-Za-z0-9_.-]|\$)" <<< "$text" | in_file "$f"
@@ -277,7 +334,14 @@ effective_problems() {
   for v in $(grep -oE 'exempt_group=[^ ,]+' <<< "$defs" | cut -d= -f2 | tr -d '"%'); do
     in_group "$u" "$v" && echo "sudo -l -U $u: exempt_group=$v (sudo asks its members nothing)"
   done
-  grep -qE 'NOPASSWD|!authenticate' <<< "$cmds" && echo "sudo -l -U $u: a rule lets them in without the code: $(grep -m1 -E 'NOPASSWD|!authenticate' <<< "$cmds" | sed 's/^ *//')"
+  # sudo -l doesn't say which file a rule is from: while a sudo file listed for removal is still
+  # there (a launch's bootstrap), its NOPASSWD is expected, and the rest of the rules are judged
+  # by risky_grants, which reads each file; admins stays pending until files has removed it
+  local f going=0
+  for f in "${REMOVE_FILES[@]}"; do sudo_file "$f" && exists "$f" && going=1; done
+  if [ $going = 0 ] && grep -qE 'NOPASSWD|!authenticate' <<< "$cmds"; then
+    echo "sudo -l -U $u: a rule lets them in without the code: $(grep -m1 -E 'NOPASSWD|!authenticate' <<< "$cmds" | sed 's/^ *//')"
+  fi
   grep -qE '\(ALL( : ALL)?\) ALL' <<< "$cmds" || echo "sudo -l -U $u: hb's rule doesn't apply to them"
   return 0
 }
@@ -360,6 +424,19 @@ chk_admins() {
   [ "$(cat "$ADMIN_RULE" 2>/dev/null)" = "$(admin_rule_text)" ] || todo+=("the sudo rule ($ADMIN_RULE)")
   [ $prc -eq 1 ] && todo+=("sudo to ask $ADMIN_GROUP's members for their code ($PAM_SUDO)")
   if [ ${#todo[@]} -gt 0 ]; then out="$(printf '%s; ' "${todo[@]}")"; echo "${out%; }"; return 1; fi
+  # a sudo rule listed for removal (a launch's bootstrap, NOPASSWD) still lets them in without the
+  # code: in place, waiting for files, which removes it only once sudo by code can take over
+  local going=() f
+  for f in "${REMOVE_FILES[@]}"; do sudo_file "$f" && exists "$f" && going+=("$f"); done
+  if [ ${#going[@]} -gt 0 ]; then
+    for u in "${ADMINS[@]}"; do "$TOTP" ready "$u" >/dev/null 2>&1 || waiting+=("$u"); done
+    if [ ${#waiting[@]} -gt 0 ]; then
+      echo "in place; ${waiting[*]} can't sudo by code until enrolled in hb totp (sudo hb totp enrol ${waiting[0]}); then ${going[*]} can go (files)"
+    else
+      echo "in place; ${going[*]} goes next (files): first, in a NEW session, sudo -k; sudo true must take your code"
+    fi
+    return 1
+  fi
   out="$(for u in "${ADMINS[@]}"; do effective_problems "$u"; done)"
   [ -n "$out" ] && { tr '\n' ';' <<< "$out" | sed 's/;$//; s/;/; /g'; echo; return 2; }
   for u in "${ADMINS[@]}"; do "$TOTP" ready "$u" >/dev/null 2>&1 || waiting+=("$u"); done

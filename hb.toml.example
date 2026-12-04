@@ -5,7 +5,8 @@
 
 [harden]
 remove_accounts = []          # e.g. ["fedora"]: the cloud image's default user
-remove_files = []             # files or folders, e.g. ["/etc/sudoers.d/90-cloud-init-users"]
+remove_files = []             # files or folders, e.g. ["/etc/sudoers.d/90-cloud-init-users"]; a sudo file
+                              # goes only once sudo by code (admins) can take over for whoever runs apply
 permit_root_login = ""        # "no" to forbid root over SSH
 sysctl = []                   # "key = value"; * matches any one name, e.g.
                               # ["net.ipv4.conf.*.send_redirects = 0", "kernel.yama.ptrace_scope = 1"]
