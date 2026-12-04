@@ -231,7 +231,15 @@ class GraceTest(K8sBase):
         self.assertIn("node m1 not Ready since", text)
         level, text = self.check(RUNNING, nodes=[node("host"), node("m1", ready=False, since=3600)])
         self.assertEqual(level, health.FAIL)
-        self.assertRegex(text, r"^node m1 not Ready since \d\d:\d\d$")
+        self.assertRegex(text, r"^node m1 not Ready since (\d\d [A-Z][a-z]{2} )?\d\d:\d\d$")   # may be yesterday
+        level, text = self.check(RUNNING, nodes=[node("host"), node("m1", ready=False, since=5 * 86400)])
+        self.assertRegex(text, r"^node m1 not Ready since \d\d [A-Z][a-z]{2} \d\d:\d\d$")   # days ago: the date too
+
+    def test_since_names_the_day_unless_today(self):
+        noon = datetime.datetime(2026, 12, 4, 12, 0).timestamp()
+        self.assertEqual(health.since_text(noon - 3600, noon), "11:00")
+        self.assertEqual(health.since_text(noon - 13 * 3600, noon), "03 Dec 23:00")
+        self.assertEqual(health.since_text(noon - 5 * 86400 + 6180, noon), "29 Nov 13:43")
 
     def test_a_node_that_never_joined_is_hb_machines_business(self):
         level, text = self.check(RUNNING, nodes=[node("host"), node("t3", ready=False, joined=False)])

@@ -219,6 +219,13 @@ def not_ready_since(obj):
     return stamp(cond.get("lastTransitionTime")) if cond else stamp(meta.get("creationTimestamp"))
 
 
+def since_text(ts, now):
+    """When something started: 13:43 today, 29 Nov 13:43 before (a fail days old shouldn't read as
+    this afternoon's)."""
+    t = datetime.datetime.fromtimestamp(ts)
+    return f"{t:%H:%M}" if t.date() == datetime.datetime.fromtimestamp(now).date() else f"{t:%d %b %H:%M}"
+
+
 def node_states(nodes, now, grace):
     """([Nodes down past the grace], [notes]). A Node no kubelet has ever reported for (one made
     ahead of a machine's launch) is hb machines' to judge; a cordon is only a note; a Node not
@@ -235,7 +242,7 @@ def node_states(nodes, now, grace):
                 notes.append(f"node {name} cordoned")
             continue
         since = not_ready_since(n)
-        at = f" since {datetime.datetime.fromtimestamp(since):%H:%M}" if since else ""
+        at = f" since {since_text(since, now)}" if since else ""
         if since and now - since < grace:
             notes.append(f"node {name} not Ready{at}")
         else:
