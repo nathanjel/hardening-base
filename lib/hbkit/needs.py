@@ -14,8 +14,9 @@ A needed program that the tool's own apply installs (hb wg apply installs wiregu
 reported as such, not as a failure.
 
 Programs are looked up on a fixed PATH ($HB_NEEDS_PATH, else /usr/local/sbin, /usr/local/bin,
-/usr/sbin, /usr/bin, /snap/bin), never the caller's. Package names are dnf's: Fedora's, or Amazon
-Linux's where they differ. The settings come from hb's usual hb.toml, or $HB_CONFIG (hb install
+/usr/sbin, /usr/bin, /snap/bin), never the caller's. Package names are the box's family's (hbkit.distro):
+dnf's (Fedora's, or Amazon Linux's where they differ) or apt's (Debian, Ubuntu); a program only one
+family's tools run (dnf, grubby) is asked of that family only. The settings come from hb's usual hb.toml, or $HB_CONFIG (hb install
 passes the checkout's, the one it is about to install).
 
 This file runs on Python 3.9 too: Amazon Linux's /usr/bin/python3 is 3.9, and hb's 3.11 being
@@ -26,6 +27,9 @@ import os
 import re
 import sys
 import textwrap
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from hbkit import distro  # noqa: E402  (stdlib only, Python 3.9 too)
 
 NEED_PY = (3, 11)
 PATH = os.environ.get("HB_NEEDS_PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/snap/bin")
@@ -63,11 +67,13 @@ def read(path):
 
 
 def os_release():
-    """(ID, a name to show) from /etc/os-release."""
+    """(ID, a name to show, ID_LIKE) from /etc/os-release."""
     text = read("/etc/os-release")
     ident = re.search(r'^ID="?([A-Za-z0-9._-]+)"?\s*$', text, re.M)
     name = re.search(r'^PRETTY_NAME="?([^"\n]+)"?\s*$', text, re.M)
-    return (ident.group(1) if ident else ""), (name.group(1) if name else "an unknown system")
+    like = re.search(r'^ID_LIKE="?([^"\n]*)"?\s*$', text, re.M)
+    return (ident.group(1) if ident else ""), (name.group(1) if name else "an unknown system"), \
+        (like.group(1) if like else "")
 
 
 def root_fstype():
@@ -191,14 +197,16 @@ class Use:
 class Need:
     """Programs (or files) that come together, the package that brings them, and who uses them.
 
-    pkg: a dnf package name, or {os id: name, "": the rest}; None where there is no package to name.
+    pkg: a package name, or {os id or family: name, "": the rest} ("debian" for apt's names); None
+    where there is no package to name.
     instead: what to do in place of, or besides, installing the package.
     installs: which hb apply installs it, when one does (missing then is no failure).
-    Each of the three may also be a function of (settings, os id)."""
+    Each of the three may also be a function of (settings, os id).
+    only: the family whose boxes run it (dnf on Red Hat's); asked of no other."""
 
-    def __init__(self, names, pkg, uses, find=program, label=None, instead=None, installs=None):
+    def __init__(self, names, pkg, uses, find=program, label=None, instead=None, installs=None, only=None):
         self.names, self.pkg, self.uses, self.find = tuple(names), pkg, uses, find
-        self.label, self.instead, self.installs = label, instead, installs
+        self.label, self.instead, self.installs, self.only = label, instead, installs, only
 
 
 def hb(why):
@@ -218,18 +226,22 @@ TABLE = [
     Need(["find", "xargs"], "findutils", hb("finding files")),
     Need(["grep"], "grep", hb("everywhere")),
     Need(["sed"], "sed", hb("everywhere")),
-    Need(["awk"], "gawk", hb("everywhere")),
+    Need(["awk"], {"debian": "mawk", "": "gawk"}, hb("everywhere")),
     Need(["tar"], "tar", hb("hb install copies the code; backups of what hb removes")),
     Need(["runuser", "flock", "unshare", "findmnt", "lsblk", "nsenter", "mount", "ionice"], "util-linux",
          hb("hb install (runuser), locks (flock), backups (unshare, findmnt, mount), hb k8s (nsenter), hb integrity (ionice)")),
-    Need(["pgrep"], "procps-ng", hb("processes")),
+    Need(["pgrep"], {"debian": "procps", "": "procps-ng"}, hb("processes")),
     Need(["systemctl", "journalctl", "systemd-run", "systemd-analyze", "loginctl", "busctl", "timedatectl"], "systemd",
          hb("units and timers, revert timers (systemd-run), the journal")),
-    Need(["ip", "ss"], "iproute", hb("addresses, routes, listening ports")),
-    Need(["getent"], "glibc-common", hb("accounts and groups")),
+    Need(["ip", "ss"], {"debian": "iproute2", "": "iproute"}, hb("addresses, routes, listening ports")),
+    Need(["getent"], {"debian": "libc-bin", "": "glibc-common"}, hb("accounts and groups")),
     Need(["sudo", "visudo"], "sudo", hb("hb runs as root by sudo; hb harden reads and writes sudo's rules")),
-    Need(["rpm", "dnf"], {"fedora": "dnf5", "": "dnf"}, hb("hb is for dnf systems: upgrades, health, inventory")),
-    Need(["useradd", "usermod", "userdel", "groupadd", "groupdel", "gpasswd", "chpasswd"], "shadow-utils", [
+    Need(["rpm", "dnf"], {"fedora": "dnf5", "": "dnf"}, hb("packages: upgrades, health, inventory, integrity"),
+         only=distro.REDHAT),
+    Need(["dpkg", "dpkg-query", "apt-get", "apt-mark", "apt-cache"], "apt", hb("packages: upgrades, inventory, integrity"),
+         only=distro.DEBIAN),
+    Need(["useradd", "usermod", "userdel", "groupadd", "groupdel", "gpasswd", "chpasswd"],
+         {"debian": "passwd", "": "shadow-utils"}, [
         Use("harden", setting("harden.admins", "harden.remove_accounts"), why="admin accounts, removing accounts"),
         Use("ssh", setting("ssh.keys"), why="the hb-ssh group"),
         Use("ssh", setting("report.key"), why="the report account (hb watch on another box reads it)"),
@@ -240,7 +252,7 @@ TABLE = [
     Need(["curl"], "curl", [
         Use("install", setting("backup.restic_version"), why="downloads restic's release"),
         Use("k8s", setting("k8s.block_metadata"), why="tries the metadata service from a pod")]),
-    Need(["git"], "git-core", [
+    Need(["git"], {"debian": "git", "": "git-core"}, [
         Use("install", git_checkout, why="copies the checkout's git-tracked files"),
         Use("clean", setting("clean.project_roots"), why="looks at idle projects")]),
     Need(["openssl"], "openssl", [
@@ -251,16 +263,16 @@ TABLE = [
         Use("fail2ban", setting("fail2ban.enabled"), why="the jail's ports, and whether a key comes before the code"),
         Use("harden", setting("harden.permit_root_login", "harden.x11_forwarding"), why="sshd's settings"),
         Use("breakglass", setting("breakglass.user"), why="the rescue login")]),
-    Need(["ssh"], "openssh-clients", [Use("watch", setting("watch.boxes"), why="asks the watched boxes")]),
-    Need(["ssh-keygen"], "openssh", [
+    Need(["ssh"], {"debian": "openssh-client", "": "openssh-clients"}, [Use("watch", setting("watch.boxes"), why="asks the watched boxes")]),
+    Need(["ssh-keygen"], {"debian": "openssh-client", "": "openssh"}, [
         Use("breakglass", setting("breakglass.user"), why="the kit's key"),
         Use("watch", setting("watch.boxes"), why="its key (hb watch key)"),
         Use("inventory", either(setting("backup.repo"), timer("hb-inventory")),
             why="the authorized keys' fingerprints in the state dump; without it they read \"(no keys)\"")]),
-    Need(["pam_exec.so"], "pam", find=pam_module, uses=[
+    Need(["pam_exec.so"], {"debian": "libpam-modules", "": "pam"}, find=pam_module, uses=[
         Use("harden", setting("harden.admins"), why="sudo asks for the admins' code"),
         Use("ssh", setting("ssh.codes"), why="the code at login")]),
-    Need(["pam_succeed_if.so"], "pam", find=pam_module, uses=[
+    Need(["pam_succeed_if.so"], {"debian": "libpam-modules", "": "pam"}, find=pam_module, uses=[
         Use("harden", setting("harden.admins"), why="the code is asked of the admins only")]),
     Need(["firewall-cmd"], "firewalld", [
         Use("fw", setting("fw.zones"), why="the zones"),
@@ -278,10 +290,10 @@ TABLE = [
         Use("snapshot", btrfs_root, why="snapshots of / before risky changes"),
         Use("upgrade", both(setting("upgrade.enabled"), btrfs_root), why="a snapshot before each upgrade"),
         Use("health", btrfs_root, OPTIONAL, why="the filesystem's error counters")]),
-    Need(["fail2ban-client"], "fail2ban-server", [Use("fail2ban", setting("fail2ban.enabled"), why="the sshd jail")],
+    Need(["fail2ban-client"], {"debian": "fail2ban", "": "fail2ban-server"}, [Use("fail2ban", setting("fail2ban.enabled"), why="the sshd jail")],
          installs="hb fail2ban apply"),
     Need(["nft"], "nftables", [Use("k8s", setting("k8s.block_metadata"), why="keeps pods off the metadata service")]),
-    Need(["iptables-save"], "iptables-nft", [Use("k8s", setting("k8s.nodeport_addresses"), why="NodePort rules")]),
+    Need(["iptables-save"], {"debian": "iptables", "": "iptables-nft"}, [Use("k8s", setting("k8s.nodeport_addresses"), why="NodePort rules")]),
     Need(["smartctl"], "smartmontools", [
         Use("alerts", setting("alerts.smartd"), why="disk alerts"),
         Use("health", always, OPTIONAL, why="disk and NVMe health")], installs="hb alerts apply"),
@@ -289,11 +301,12 @@ TABLE = [
     Need(["mdadm"], "mdadm", [Use("alerts", both(setting("alerts.mdadm"), md_arrays), why="RAID alerts (mdmonitor)")]),
     Need(["grubby"], "grubby", [
         Use("upgrade", setting("upgrade.enabled"), why="which kernel boots next"),
-        Use("health", always, why="whether a reboot is due; without it, a warning on every run")]),
+        Use("health", always, why="whether a reboot is due; without it, a warning on every run")], only=distro.REDHAT),
     Need(["dnf needs-restarting"], {"fedora": "dnf5-plugins", "": "dnf-plugins-core"}, find=needs_restarting, uses=[
         Use("upgrade", setting("upgrade.enabled"), why="whether a reboot is needed"),
-        Use("health", always, why="whether a reboot is needed; without it, a warning on every run")]),
-    Need(["docker"], {"fedora": "moby-engine", "": "docker"}, [
+        Use("health", always, why="whether a reboot is needed; without it, a warning on every run")],
+         only=distro.REDHAT),
+    Need(["docker"], {"fedora": "moby-engine", "debian": "docker.io", "": "docker"}, [
         Use("health", setting("health.containers", "health.asterisk_container"), why="the containers"),
         Use("clean", setting("clean.docker"), why="old images and containers")]),
     Need(["snap"], {"amzn": None, "": "snapd"}, [
@@ -351,11 +364,11 @@ def sms_needs(cfg):
 
 # --- assessing ----------------------------------------------------------------------
 
-def pick(value, os_id, cfg):
+def pick(value, os_id, cfg, fam=None):
     if callable(value):
         return value(cfg, os_id)
     if isinstance(value, dict):
-        return value.get(os_id, value.get(""))
+        return value.get(os_id, value.get(fam, value.get("")))
     return value
 
 
@@ -394,6 +407,8 @@ class Row:
 def assess(cfg, box):
     rows = []
     for need in TABLE + sms_needs(cfg):
+        if need.only and box.get("family") and need.only != box["family"]:
+            continue
         found = {n: need.find(n) for n in need.names}
         missing = [n for n in need.names if not found[n]]
         on = [(u, u.when(cfg, box)) for u in need.uses]
@@ -417,21 +432,23 @@ def assess(cfg, box):
             shown = on_optional or [(u, None) for u in need.uses]
         # which apply installs it is said only where that tool needs it (now or once set up)
         installs = pick(need.installs, box["os"], cfg) if kind in (NEEDED, "later") else None
-        rows.append(Row(need, found, missing, kind, shown, pick(need.pkg, box["os"], cfg),
-                        pick(need.instead, box["os"], cfg), installs))
+        fam = box.get("family")
+        rows.append(Row(need, found, missing, kind, shown, pick(need.pkg, box["os"], cfg, fam),
+                        pick(need.instead, box["os"], cfg, fam), installs))
     return rows
 
 
-def install_line(rows):
+def install_line(rows, fam=None):
     pkgs = sorted({r.pkg for r in rows if r.pkg})
     other = [f"{r.what()}: {r.instead}" for r in rows if not r.pkg and r.instead]
-    out = [f"dnf install -y {' '.join(pkgs)}"] if pkgs else []
+    cmd = " ".join(distro.install_command(fam) or distro.install_command(distro.REDHAT))
+    out = [f"{cmd} {' '.join(pkgs)}"] if pkgs else []
     return "; ".join(out + other)
 
 
 def load_box():
-    os_id, os_name = os_release()
-    return {"os": os_id, "os_name": os_name, "fstype": root_fstype(),
+    os_id, os_name, like = os_release()
+    return {"os": os_id, "os_name": os_name, "family": distro.family_of(os_id, like), "fstype": root_fstype(),
             "microk8s": hb_file("/snap/bin/microk8s") is not None, "git": os.environ.get("HB_NEEDS_GIT") == "1",
             "mdadm_conf": bool(re.search(r"^\s*ARRAY\b", read("/etc/mdadm.conf"), re.M))}
 
@@ -452,7 +469,7 @@ def installs_text(rows):
     return ", ".join(f"{r.missing_text()} ({r.installs})" for r in rows)
 
 
-def do_check(rows, note):
+def do_check(rows, note, fam=None):
     bad = [r for r in rows if r.failing()]
     soon = [r for r in rows if r.missing and r.kind == NEEDED and r.installs]
     opt = [r for r in rows if r.missing and r.kind == OPTIONAL]
@@ -460,7 +477,7 @@ def do_check(rows, note):
         + (f"; {note}" if note else "") + "; the whole list: hb install needs"
     if bad:
         what = "; ".join(f"{r.missing_text()} ({r.tools()})" for r in bad)
-        print(f"missing: {what}. Install: {install_line(bad)}{tail}")
+        print(f"missing: {what}. Install: {install_line(bad, fam)}{tail}")
         return 2
     n = sum(len(r.need.names) for r in rows if r.kind in (MANDATORY, NEEDED))
     out = f"everything hb needs here is installed ({n} programs)"
@@ -477,7 +494,8 @@ SECTIONS = ((MANDATORY, "mandatory: hb itself"),
 
 
 def do_list(rows, box, source, note):
-    print(f"What hb runs on {box['os_name']}, and the dnf package each comes in.")
+    fam = box.get("family")
+    print(f"What hb runs on {box['os_name']}, and the {'apt' if fam == distro.DEBIAN else 'dnf'} package each comes in.")
     print(f"Settings: {source or note}")
     for kind, title in SECTIONS:
         mine = [r for r in rows if r.kind == kind]
@@ -495,13 +513,13 @@ def do_list(rows, box, source, note):
     soon = [r for r in rows if r.missing and r.kind == NEEDED and r.installs]
     later = [r for r in rows if r.missing and r.kind == "later"]
     opt = [r for r in rows if r.missing and r.kind == OPTIONAL]
-    print(f"\nmissing, needed here: {install_line(bad) if bad else 'nothing'}")
+    print(f"\nmissing, needed here: {install_line(bad, fam) if bad else 'nothing'}")
     if soon:
         print(f"hb installs these itself when you apply the tool: {installs_text(soon)}")
     if later:
-        print(f"for later, when you set those tools up: {install_line(later)}")
+        print(f"for later, when you set those tools up: {install_line(later, fam)}")
     if opt:
-        print(f"optional: {install_line(opt)}")
+        print(f"optional: {install_line(opt, fam)}")
     return 2 if bad else 0
 
 
@@ -512,7 +530,7 @@ def main(argv):
     cfg, source, note = load_settings()
     box = load_box()
     rows = assess(cfg, box)
-    return do_check(rows, note) if argv[1] == "check" else do_list(rows, box, source, note)
+    return do_check(rows, note, box["family"]) if argv[1] == "check" else do_list(rows, box, source, note)
 
 
 if __name__ == "__main__":

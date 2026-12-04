@@ -82,7 +82,11 @@ needs() {
     env+=("HB_CONFIG=$SRC/hb.toml")
   fi
   [ -n "$SRC" ] && [ -d "$SRC/.git" ] && env+=(HB_NEEDS_GIT=1)
-  command -v python3 >/dev/null || { echo "missing: python3 (mandatory). Install: dnf install -y python3"; return 2; }
+  if ! command -v python3 >/dev/null; then       # no Python to ask hbkit.distro: dpkg's database, as it decides
+    if [ -s "${HB_DISTRO_ROOT:-}/var/lib/dpkg/status" ]; then echo "missing: python3 (mandatory). Install: apt-get install -y python3"
+    else echo "missing: python3 (mandatory). Install: dnf install -y python3"; fi
+    return 2
+  fi
   local rc=0
   env "${env[@]}" python3 -IB "$HB_ROOT/lib/hbkit/needs.py" "$1" || rc=$?
   # 0 and 2 are its answers; anything else (a crash) is no answer, never "todo"

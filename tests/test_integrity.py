@@ -136,6 +136,23 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(rc, 0, line)
         self.assertRegex(line, r"^ok: every program and library as installed \(checked \d\d \w{3}, 3 packages\)$")
 
+    def test_what_dpkg_was_told_to_leave_out_isnt_missing(self):
+        # Ubuntu's minimized images (docker's, the cloud's minimal) keep man pages and docs out
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        self.addCleanup(setattr, integ.distro, "ROOT", integ.distro.ROOT)
+        integ.distro.ROOT = root
+        os.makedirs(f"{root}/etc/dpkg/dpkg.cfg.d")
+        with open(f"{root}/etc/dpkg/dpkg.cfg.d/excludes", "w") as f:
+            f.write("# Drop all man pages\npath-exclude=/usr/share/man/*\npath-exclude=/usr/share/doc/*\n"
+                    "path-include=/usr/share/doc/*/copyright\n")
+        integ.distro.package_db = lambda: "dpkg"
+        self.out = DPKG + "missing     /usr/share/doc/foo/copyright\nmissing     /usr/share/doc/foo/NEWS.gz\n"
+        r = integ.scan(cfg(), wait=0)
+        self.assertEqual(self.calls[0], ["ionice", "-c", "3", "dpkg", "--verify"])
+        self.assertEqual([(f["path"], f["kind"]) for f in r["findings"]],
+                         [("/usr/sbin/sshd", "changed"), ("/usr/share/doc/foo/copyright", "missing")])
+
     def test_a_transaction_running_is_waited_for(self):
         self.busy_for = 3
         integ.do_scan(cfg(), quiet=True)
@@ -404,6 +421,32 @@ class DistroTest(unittest.TestCase):
         self.touch("/var/lib/dpkg/status", b"Package: dpkg\n")
         self.assertEqual(distro.package_db(), "dpkg")
         self.assertEqual(distro.verify_command("dpkg"), ["dpkg", "--verify"])
+
+    def test_family(self):
+        for ident, like, fam in (("ubuntu", "debian", "debian"), ("debian", "", "debian"), ("linuxmint", "ubuntu debian", "debian"),
+                                 ("fedora", "", "redhat"), ("amzn", "fedora", "redhat"), ("rocky", "rhel centos fedora", "redhat"),
+                                 ("arch", "", None)):
+            self.assertEqual(distro.family_of(ident, like), fam, ident)
+        self.assertIsNone(distro.family())
+        self.touch("/var/lib/dpkg/status", b"Package: dpkg\n")           # no os-release: the package database says
+        self.assertEqual(distro.family(), "debian")
+        self.touch("/etc/os-release", b'NAME="Amazon Linux"\nID="amzn"\nID_LIKE="fedora"\n')
+        self.assertEqual(distro.family(), "redhat")
+        self.assertEqual((distro.admin_group("redhat"), distro.admin_group("debian")), ("wheel", "sudo"))
+        self.assertEqual(distro.install_command("debian"), ["apt-get", "install", "-y"])
+
+    def test_dpkg_filters_the_last_match_decides(self):
+        self.touch("/etc/dpkg/dpkg.cfg.d/b", b"path-include=/usr/share/doc/*/copyright\n")
+        self.touch("/etc/dpkg/dpkg.cfg.d/a", b"path-exclude=/usr/share/doc/*\n# path-exclude=/usr/bin/*\n")
+        self.touch("/etc/dpkg/dpkg.cfg", b"--path-exclude /usr/share/doc/keep/copyright\n")
+        f = distro.dpkg_filters()
+        self.assertEqual(f, [(False, "/usr/share/doc/*"), (True, "/usr/share/doc/*/copyright"),
+                             (False, "/usr/share/doc/keep/copyright")])
+        self.assertTrue(distro.dpkg_excluded("/usr/share/doc/foo/README", f))
+        self.assertTrue(distro.dpkg_excluded("/usr/share/doc/foo/sub/dir/x", f))       # * crosses /
+        self.assertFalse(distro.dpkg_excluded("/usr/share/doc/foo/copyright", f))
+        self.assertTrue(distro.dpkg_excluded("/usr/share/doc/keep/copyright", f))
+        self.assertFalse(distro.dpkg_excluded("/usr/bin/x", f))
 
 
 if __name__ == "__main__":

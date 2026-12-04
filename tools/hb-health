@@ -28,7 +28,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, util  # noqa: E402
+from hbkit import config, distro, util  # noqa: E402
 
 OK, WARN, FAIL, SKIP = 0, 1, 2, -1
 WORDS = {OK: "ok", WARN: "warn", FAIL: "FAIL", SKIP: "skip"}
@@ -43,6 +43,8 @@ def run(*cmd, timeout=30):
 
 
 def check_reboot(cfg):
+    if distro.family() == distro.DEBIAN:
+        return check_reboot_debian(cfg)
     running = os.uname().release
     # the kernel the next boot starts, not the newest installed: they differ when another kernel
     # line is installed beside the default (AL2023: kernel and kernel6.12)
@@ -65,6 +67,27 @@ def check_reboot(cfg):
         unknown.append("grubby --default-kernel: " + (exit_text(gr) if gr else "no kernel in its answer (needs root)"))
     if unknown:
         return WARN, f"kernel {running}; can't tell whether a reboot is needed: " + "; ".join(unknown)
+    return OK, f"kernel {running}"
+
+
+def check_reboot_debian(cfg):
+    """Debian and Ubuntu: the kernel the next boot starts is what /boot/vmlinuz points at, and the
+    packages leave /run/reboot-required when an update (libraries, a kernel) wants a reboot."""
+    running = os.uname().release
+    boot = distro.boot_kernel()
+    if boot and boot != running:
+        installed = distro.kernel_installed_at(boot)
+        if installed is None:
+            return WARN, f"running kernel {running}, the next boot starts {boot}"
+        days = (time.time() - installed) / 86400
+        detail = f"running kernel {running}, {boot} installed {days:.0f} days ago"
+        return (FAIL if days >= cfg["reboot_fail_days"] else WARN), detail
+    needed, pkgs = distro.reboot_required()
+    if needed:
+        return WARN, "updated packages need a reboot" + (f" ({', '.join(pkgs[:5])}{', ...' if len(pkgs) > 5 else ''})"
+                                                        if pkgs else "")
+    if not boot:
+        return WARN, f"kernel {running}; can't tell which kernel boots next: no /boot/vmlinuz or /vmlinuz link"
     return OK, f"kernel {running}"
 
 

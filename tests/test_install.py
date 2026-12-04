@@ -13,6 +13,9 @@ import unittest
 sys.path.insert(0, os.path.dirname(__file__))
 from tools import REPO  # noqa: E402
 
+sys.path.insert(0, os.path.join(REPO, "lib"))
+from hbkit import distro  # noqa: E402
+
 MARK = "# Managed by hb install"
 
 
@@ -347,8 +350,11 @@ class NeedsItemTest(unittest.TestCase):
     def test_without_python3_at_all(self):
         bash = shutil.which("bash")
         os.symlink(bash, f"{self.empty}/bash")
-        rc, out = self.run_fn("chk_needs", REPO, path=self.empty)
+        rc, out = self.run_fn("chk_needs", REPO, path=self.empty, HB_DISTRO_ROOT=self.empty)
         self.assertEqual((rc, out), (2, "missing: python3 (mandatory). Install: dnf install -y python3"))
+        write(f"{self.empty}/var/lib/dpkg/status", "Package: dpkg\n")         # a dpkg box: apt's line
+        rc, out = self.run_fn("chk_needs", REPO, path=self.empty, HB_DISTRO_ROOT=self.empty)
+        self.assertEqual((rc, out), (2, "missing: python3 (mandatory). Install: apt-get install -y python3"))
 
 
 class VerbsTest(unittest.TestCase):
@@ -377,7 +383,8 @@ class VerbsTest(unittest.TestCase):
         rc, out, _ = self.run_install("needs")
         self.assertEqual(rc, 2)                          # nothing on the (empty) PATH
         self.assertTrue(out.startswith("What hb runs on "), out[:200])
-        self.assertIn("missing, needed here: dnf install -y ", out)
+        install = "apt-get install -y " if distro.family() == distro.DEBIAN else "dnf install -y "   # this box's
+        self.assertIn(f"missing, needed here: {install}", out)
 
     def test_a_first_plan_starts_with_the_whole_list(self):
         rc, out, _ = self.run_install("plan")

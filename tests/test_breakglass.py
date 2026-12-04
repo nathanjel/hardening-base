@@ -147,6 +147,19 @@ class PiecesTest(unittest.TestCase):
         bg.util.run = lambda *cmd, **kw: (0, answers[(cmd[1],) if cmd[1] == "show-user" else cmd[1:3]], "")
         self.assertEqual(bg.sessions_text(4700), "sshd from 203.0.113.7")
 
+    def test_the_admin_group_is_the_family_s(self):
+        # Ubuntu's sudo rules let the group sudo in, not wheel (which it doesn't have)
+        self.addCleanup(setattr, bg.distro, "family", bg.distro.family)
+        calls = []
+        self.addCleanup(setattr, bg.util, "run", bg.util.run)
+        bg.util.run = lambda *cmd, **kw: (calls.append(cmd), (0, "", ""))[1]
+        for fam, group in ((bg.distro.DEBIAN, "sudo"), (bg.distro.REDHAT, "wheel")):
+            bg.distro.family = lambda fam=fam: fam
+            rc, line = bg.chk_account(cfg(user="hb-no-such-user", uid=4791))
+            self.assertEqual((rc, line), (1, f"will create hb-no-such-user (uid 4791, in {group}, password locked until the kit)"))
+            self.assertIsNone(bg.fix_account(cfg(user="hb-no-such-user", uid=4791)))
+            self.assertIn(("useradd", "-u", "4791", "-m", "-s", "/bin/bash", "-G", group), [c[:8] for c in calls])
+
     def test_uid_of_another_user_is_refused(self):
         rc, line = bg.chk_account(cfg(user="hb-no-such-user", uid=os.getuid()))
         self.assertEqual(rc, 2)

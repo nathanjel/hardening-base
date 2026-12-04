@@ -60,6 +60,8 @@ class ItemsTest(unittest.TestCase):
         self.fake = Fake()
         self.addCleanup(setattr, rebuild.util, "run", rebuild.util.run)
         rebuild.util.run = self.fake
+        self.addCleanup(setattr, rebuild.distro, "family", rebuild.distro.family)
+        rebuild.distro.family = lambda: rebuild.distro.REDHAT          # on any box: the tests name the family
 
     def dump(self, name, text):
         write(self.stage + rebuild.DUMP + "/" + name, text)
@@ -89,6 +91,21 @@ class ItemsTest(unittest.TestCase):
         self.assertEqual(rebuild.chk_packages(self.ctx), (1, "will install 1 of 3 packages: restic"))
         self.assertIsNone(rebuild.fix_packages(self.ctx))
         self.assertEqual(self.fake.ran("dnf"), [("dnf", "install", "-y", "--setopt=strict=False", "restic")])
+
+    def test_packages_on_ubuntu(self):
+        rebuild.distro.family = lambda: rebuild.distro.DEBIAN
+        self.dump("packages.txt", "git\nrestic\nwireguard-tools\nlibfoo:i386\nnosuch\nvim\n")
+        self.fake.answers["dpkg-query"] = (1, "git\tgit\tii \nwireguard-tools\twireguard-tools\tii \n"
+                                              "libfoo\tlibfoo:i386\tii \nvim\tvim\trc \n",
+                                           "dpkg-query: no packages found matching restic\n")
+        self.assertEqual(rebuild.chk_packages(self.ctx), (1, "will install 3 of 6 packages: restic, nosuch, vim"))
+        self.fake.answers["apt-cache policy"] = (0, "restic:\n  Installed: (none)\n  Candidate: 0.18.1-3ubuntu1\n"
+                                                    "  Version table:\n     0.18.1-3ubuntu1 500\n"
+                                                    "nosuch:\n  Installed: (none)\n  Candidate: (none)\n"
+                                                    "vim:\n  Installed: (none)\n  Candidate: 2:9.1-1\n", "")
+        self.assertIsNone(rebuild.fix_packages(self.ctx))
+        self.assertEqual(self.fake.ran("apt-get"), [("apt-get", "update"), ("apt-get", "install", "-y", "restic", "vim")])
+        self.assertFalse(self.fake.ran("rpm") or self.fake.ran("dnf"))
 
     def test_no_package_list_is_broken(self):
         self.assertEqual(rebuild.chk_packages(self.ctx)[0], 2)

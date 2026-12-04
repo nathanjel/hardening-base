@@ -2,9 +2,21 @@
 Amazon Linux) and one with dpkg (Debian, Ubuntu). Tools ask here rather than each looking for
 itself. Python 3.9 (Amazon Linux's python3), stdlib only.
 """
+import fnmatch
+import glob
 import os
+import re
 
 ROOT = os.environ.get("HB_DISTRO_ROOT", "")     # tests: a folder standing in for /
+REDHAT, DEBIAN = "redhat", "debian"
+
+
+def _read(path):
+    try:
+        with open(ROOT + path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
 
 
 def _nonempty_file(path):
@@ -59,3 +71,108 @@ def list_command(db):
 # Package tools a running transaction shows as: a verify then would see half-installed packages.
 PACKAGE_TOOLS = ("dnf", "dnf5", "yum", "rpm", "microdnf", "apt", "apt-get", "aptitude", "dpkg",
                  "unattended-upgr")
+
+
+# --- the family: what hb does differs by it, not by the distribution's name ------------------
+
+def family_of(ident, like=""):
+    """"debian" (Debian, Ubuntu, ...), "redhat" (Fedora, Amazon Linux, RHEL, ...) or None, from
+    os-release's ID and ID_LIKE."""
+    words = {ident, *like.split()}
+    if words & {"debian", "ubuntu"}:
+        return DEBIAN
+    if words & {"fedora", "rhel", "centos", "amzn"}:
+        return REDHAT
+    return None
+
+
+def os_release():
+    """{KEY: value} from /etc/os-release (else /usr/lib/os-release)."""
+    text = _read("/etc/os-release") or _read("/usr/lib/os-release")
+    return {m.group(1): m.group(2).strip('"\'') for m in re.finditer(r'^([A-Z_]+)=(.*)$', text, re.M)}
+
+
+def family():
+    """This box's family: by os-release, else by the package database it keeps."""
+    osr = os_release()
+    fam = family_of(osr.get("ID", ""), osr.get("ID_LIKE", ""))
+    return fam or {"dpkg": DEBIAN, "rpm": REDHAT}.get(package_db())
+
+
+def install_command(fam):
+    """Installs packages by name (hb's hints, and what hb install says to run)."""
+    return {REDHAT: ["dnf", "install", "-y"], DEBIAN: ["apt-get", "install", "-y"]}.get(fam)
+
+
+def admin_group(fam):
+    """The group the distribution's own sudoers lets run anything (with a password)."""
+    return {REDHAT: "wheel", DEBIAN: "sudo"}.get(fam)
+
+
+def manual_packages_command(fam):
+    """Lists the packages installed on purpose (not as another's dependency), one name per line."""
+    return {REDHAT: ["dnf", "repoquery", "--userinstalled", "--queryformat", "%{name}\n"],
+            DEBIAN: ["apt-mark", "showmanual"]}.get(fam)
+
+
+def repos_command(fam):
+    """Lists the package sources in use."""
+    return {REDHAT: ["dnf", "repolist", "--enabled"], DEBIAN: ["apt-cache", "policy"]}.get(fam)
+
+
+# --- dpkg: files the box keeps out on purpose ----------------------------------------------
+
+def dpkg_filters():
+    """[(include, pattern)] from dpkg's path-exclude and path-include options (a minimized image's
+    /etc/dpkg/dpkg.cfg.d/excludes: no man pages, no docs), in the order dpkg reads them:
+    dpkg.cfg.d's files sorted, then dpkg.cfg."""
+    out = []
+    for path in sorted(glob.glob(ROOT + "/etc/dpkg/dpkg.cfg.d/*")) + [ROOT + "/etc/dpkg/dpkg.cfg"]:
+        try:
+            with open(path, errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for m in re.finditer(r"^\s*(?:--)?path-(exclude|include)[=\s]\s*(\S+)\s*$", text, re.M):
+            out.append((m.group(1) == "include", m.group(2)))
+    return out
+
+
+def dpkg_excluded(path, filters):
+    """Whether dpkg leaves path out when it installs (so dpkg --verify reports it missing): the last
+    filter that matches decides, as in dpkg; * matches across /."""
+    keep = True
+    for include, pattern in filters:
+        if fnmatch.fnmatchcase(path, pattern):
+            keep = include
+    return not keep
+
+
+# --- Debian: whether a reboot is due ----------------------------------------------------------
+
+def boot_kernel():
+    """The kernel version the next boot starts on a Debian box: what /boot/vmlinuz (Ubuntu) or
+    /vmlinuz (Debian) points at, which the kernel packages keep on the newest; or None."""
+    for link in ("/boot/vmlinuz", "/vmlinuz"):
+        try:
+            target = os.readlink(ROOT + link)
+        except OSError:
+            continue
+        m = re.fullmatch(r"vmlinuz-(.+)", os.path.basename(target))
+        if m:
+            return m.group(1)
+    return None
+
+
+def kernel_installed_at(version):
+    """When that kernel's package was installed (its dpkg file list's time), or None."""
+    times = [os.path.getmtime(p) for p in glob.glob(ROOT + f"/var/lib/dpkg/info/linux-image*-{glob.escape(version)}.list")]
+    return max(times) if times else None
+
+
+def reboot_required():
+    """(whether the packages asked for a reboot, the packages that did) from /run/reboot-required,
+    which Debian's and Ubuntu's packages write after an update that needs one."""
+    if not os.path.exists(ROOT + "/run/reboot-required"):
+        return False, []
+    return True, sorted(set(_read("/run/reboot-required.pkgs").split()))

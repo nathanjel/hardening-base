@@ -319,6 +319,11 @@ def scan(cfg, wait=WAIT_SECONDS, prev=None):
     if tool or before != after:
         return {"ts": now, "skipped": f"{tool or 'a package transaction'} changed packages during the check"}
     found, other = parse(p.stdout, cfg)
+    if db == "dpkg":
+        # what dpkg was told to leave out (a minimized image's path-exclude: man pages, docs) was
+        # never installed, so it isn't missing
+        filters = distro.dpkg_filters()
+        found = [f for f in found if not (f["kind"] == "missing" and distro.dpkg_excluded(f["path"], filters))]
     for f in found[:OWNERS_AT_MOST]:
         f["package"] = owner(db, f["path"])
         judge_mode(db, f)

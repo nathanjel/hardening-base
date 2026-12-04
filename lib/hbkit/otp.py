@@ -55,7 +55,9 @@ def show_qr(uri):
             return
     except (OSError, subprocess.TimeoutExpired):
         pass
-    print("(no QR code: qrencode isn't installed; `sudo dnf install qrencode` shows one)\n")
+    from hbkit import distro
+    install = " ".join(distro.install_command(distro.family()) or ["dnf", "install"])
+    print(f"(no QR code: qrencode isn't installed; `sudo {install} qrencode` shows one)\n")
 
 
 def enrol(issuer, account):

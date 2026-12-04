@@ -9,7 +9,8 @@
   hb breakglass login          (run by systemd when the account logs in)
 
 Items:
-  account  breakglass.user with uid breakglass.uid, in wheel; its password
+  account  breakglass.user with uid breakglass.uid, in the group the distribution's sudo rules let
+           in with a password (wheel; sudo on Debian and Ubuntu); its password
            stays locked until the first kit
   alert    a drop-in for user@<uid>.service, so a login of that account (ssh
            or console) sends hb notify fail and counts as a kit test. It runs
@@ -61,7 +62,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, sudocheck, util  # noqa: E402
+from hbkit import config, distro, sudocheck, util  # noqa: E402
 
 KEYDIR = "/etc/ssh/authorized_keys"
 WORDLIST = os.path.join(util.HB_ROOT, "lib", "eff_large_wordlist.txt")
@@ -127,12 +128,22 @@ def chk_account(cfg):
         pids = uid_in_use(uid)
         if pids:
             return 2, f"uid {uid} is in use by processes {' '.join(pids[:5])} (a container?); pick another"
-        return 1, f"will create {user} (uid {uid}, in wheel, password locked until the kit)"
+        return 1, f"will create {user} (uid {uid}, in {admin_group()}, password locked until the kit)"
     if pw.pw_uid != uid:
         return 2, f"{user} exists with uid {pw.pw_uid}, not {uid}"
-    if user not in grp.getgrnam("wheel").gr_mem:
-        return 1, f"will add {user} to wheel"
-    return 0, f"{user} (uid {uid}, wheel)"
+    g = admin_group()
+    try:
+        members = grp.getgrnam(g).gr_mem
+    except KeyError:
+        return 2, f"no group {g} on this box: the rescue account's sudo comes from it"
+    if user not in members:
+        return 1, f"will add {user} to {g}"
+    return 0, f"{user} (uid {uid}, {g})"
+
+
+def admin_group():
+    """The group the distribution's own sudo rules let in, with a password."""
+    return distro.admin_group(distro.family()) or "wheel"
 
 
 def fix_account(cfg):
@@ -140,13 +151,13 @@ def fix_account(cfg):
     try:
         pwd.getpwnam(user)
     except KeyError:
-        rc, _, err = util.run("useradd", "-u", str(uid), "-m", "-s", "/bin/bash", "-G", "wheel",
+        rc, _, err = util.run("useradd", "-u", str(uid), "-m", "-s", "/bin/bash", "-G", admin_group(),
                               "-c", "hb break-glass account", user)
         if rc != 0:
             return f"useradd: {err.strip()}"
         util.run("passwd", "-l", user)
         return None
-    rc, _, err = util.run("usermod", "-aG", "wheel", user)
+    rc, _, err = util.run("usermod", "-aG", admin_group(), user)
     return None if rc == 0 else f"usermod: {err.strip()}"
 
 

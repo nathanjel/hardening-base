@@ -48,7 +48,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, restic, util  # noqa: E402
+from hbkit import config, distro, restic, util  # noqa: E402
 
 MICROK8S = "/snap/bin/microk8s"
 SNAP_LINK = "/snap"                         # classic snaps need it; Fedora doesn't make it
@@ -150,6 +150,17 @@ def missing_packages(ctx):
     want = ctx.read("packages.txt").split()
     if not want:
         return want, []
+    if distro.family() == distro.DEBIAN:
+        # installed: "ii"; a name dpkg doesn't know prints nothing. A foreign-architecture package
+        # is listed as name:arch (apt-mark showmanual), which binary:Package says too
+        rc, out, err = util.run("dpkg-query", "-W", "-f", "${Package}\t${binary:Package}\t${db:Status-Abbrev}\n",
+                                *want, timeout=300)
+        have = set()
+        for line in out.splitlines():
+            f = line.split("\t")
+            if len(f) == 3 and f[2].startswith("ii"):
+                have.update(f[:2])
+        return want, [n for n in want if n not in have]
     rc, out, err = util.run("rpm", "-q", *want, timeout=300)
     return want, re.findall(r"^package (\S+) is not installed$", out + err, re.M)
 
@@ -165,9 +176,27 @@ def chk_packages(ctx):
 
 def fix_packages(ctx):
     _, miss = missing_packages(ctx)
+    if distro.family() == distro.DEBIAN:
+        return fix_packages_apt(miss)
     # strict=False skips what can't be installed, in dnf 4 (Amazon Linux 2023) and dnf 5 (Fedora) alike;
     # dnf 4 has no --skip-unavailable. The check afterwards still lists anything left missing.
     rc, out, err = util.run("dnf", "install", "-y", "--setopt=strict=False", *miss, timeout=3 * 3600)
+    return (err or out).strip()[-300:] if rc else None
+
+
+def fix_packages_apt(miss):
+    """apt-get has no "skip what can't be installed": the package lists first (a new box's may be
+    old or empty), then only the names apt has a candidate for; the check afterwards lists the rest."""
+    env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+    rc, out, err = util.run("apt-get", "update", timeout=1800, env=env)
+    if rc:
+        return "apt-get update: " + (err or out).strip()[-300:]
+    rc, out, err = util.run("apt-cache", "policy", *miss, timeout=300)
+    able = [n for n, cand in re.findall(r"^(\S+):\n\s+Installed: [^\n]*\n\s+Candidate: (\S+)", out, re.M)
+            if cand != "(none)"]
+    if not able:
+        return None
+    rc, out, err = util.run("apt-get", "install", "-y", *able, timeout=3 * 3600, env=env)
     return (err or out).strip()[-300:] if rc else None
 
 

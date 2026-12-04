@@ -2,6 +2,7 @@
 import datetime
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -253,6 +254,8 @@ class RebootCheckTest(unittest.TestCase):
         running = os.uname().release
         old = health.run
         self.addCleanup(setattr, health, "run", old)
+        self.addCleanup(setattr, health.distro, "family", health.distro.family)
+        health.distro.family = lambda: health.distro.REDHAT           # these are Red Hat's answers, on any box
 
         def run(*cmd, timeout=30):
             if cmd[0] == "rpm":
@@ -301,6 +304,55 @@ class RebootCheckTest(unittest.TestCase):
         running = os.uname().release
         out = f"1761000000 kernel {running}\n1762000000 kernel6.12 6.12.40-1.amzn2023.aarch64\n"
         self.assertEqual(self.check(0, rpm=out), (health.OK, f"kernel {running}"))
+
+
+class DebianRebootCheckTest(unittest.TestCase):
+    """Ubuntu: /boot/vmlinuz names the kernel the next boot starts; /run/reboot-required asks for one."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(setattr, health.distro, "ROOT", health.distro.ROOT)
+        health.distro.ROOT = self.root
+        os.makedirs(f"{self.root}/etc")
+        with open(f"{self.root}/etc/os-release", "w") as f:
+            f.write('NAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian\n')
+        os.makedirs(f"{self.root}/boot")
+        os.makedirs(f"{self.root}/var/lib/dpkg/info")
+        os.makedirs(f"{self.root}/run")
+        self.running = os.uname().release
+
+    def boots(self, version, days_ago=None):
+        link = f"{self.root}/boot/vmlinuz"
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(f"vmlinuz-{version}", link)
+        if days_ago is not None:
+            lst = f"{self.root}/var/lib/dpkg/info/linux-image-{version}.list"
+            open(lst, "w").close()
+            t = time.time() - days_ago * 86400
+            os.utime(lst, (t, t))
+
+    def check(self):
+        return health.check_reboot({"reboot_fail_days": 7})
+
+    def test_answers(self):
+        self.assertEqual(self.check(), (health.WARN, f"kernel {self.running}; can't tell which kernel boots next: "
+                                                     "no /boot/vmlinuz or /vmlinuz link"))
+        self.boots(self.running)
+        self.assertEqual(self.check(), (health.OK, f"kernel {self.running}"))
+        with open(f"{self.root}/run/reboot-required", "w"):
+            pass
+        self.assertEqual(self.check(), (health.WARN, "updated packages need a reboot"))
+        with open(f"{self.root}/run/reboot-required.pkgs", "w") as f:
+            f.write("libc6\ndbus\nlibc6\n")
+        self.assertEqual(self.check(), (health.WARN, "updated packages need a reboot (dbus, libc6)"))
+        self.boots("9.9.9-1-generic", days_ago=2)
+        self.assertEqual(self.check(), (health.WARN, f"running kernel {self.running}, 9.9.9-1-generic installed 2 days ago"))
+        self.boots("9.9.9-2-generic", days_ago=8)
+        self.assertEqual(self.check()[0], health.FAIL)
+        self.boots("9.9.9-3-generic")                  # no package file list: since when, unknown
+        self.assertEqual(self.check(), (health.WARN, f"running kernel {self.running}, the next boot starts 9.9.9-3-generic"))
 
 
 class ReadAgainTest(unittest.TestCase):

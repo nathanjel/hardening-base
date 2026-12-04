@@ -13,8 +13,8 @@
 
 The dump (root-only; the backup is encrypted):
   system.txt          date, kernel, OS release
-  packages.txt        packages installed on purpose (dnf repoquery --userinstalled)
-  repos.txt           enabled repositories
+  packages.txt        packages installed on purpose (dnf repoquery --userinstalled; apt-mark showmanual)
+  repos.txt           enabled repositories (dnf repolist; apt-cache policy)
   units-enabled.txt   enabled systemd units
   units-user.txt      user units: enabled for every user's manager, and the files in root's
                       own user-unit folders (they run as root, from boot when root lingers)
@@ -65,7 +65,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, util  # noqa: E402
+from hbkit import config, distro, util  # noqa: E402
 
 KUBECTL = ["/snap/bin/microk8s", "kubectl"]
 MICROK8S = "/snap/bin/microk8s"
@@ -125,7 +125,7 @@ def system_txt():
 
 
 def packages_txt():
-    out = sh("dnf", "repoquery", "--userinstalled", "--queryformat", "%{name}\n", timeout=600)
+    out = sh(*distro.manual_packages_command(distro.family()), timeout=600)
     return "".join(f"{n}\n" for n in sorted(set(out.split())))
 
 
@@ -279,8 +279,9 @@ def pieces():
          ("units-user.txt", units_user_txt)]
     if have("ss"):
         p.append(("listening.txt", listening_txt))
-    if have("dnf"):
-        p += [("packages.txt", packages_txt), ("repos.txt", lambda: sh("dnf", "repolist", "--enabled", timeout=300))]
+    fam = distro.family()
+    if distro.manual_packages_command(fam) and have(distro.manual_packages_command(fam)[0]):
+        p += [("packages.txt", packages_txt), ("repos.txt", lambda: sh(*distro.repos_command(fam), timeout=300))]
     if have("firewall-cmd"):
         p.append(("firewalld.txt", lambda: sh("firewall-cmd", "--list-all-zones")))
     if have("docker"):
