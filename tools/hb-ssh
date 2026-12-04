@@ -779,7 +779,7 @@ def make_report_account():
     "!", which sshd without PAM takes for a locked account), hb's report shell, and no home of its
     own (its folder, report.DIR, is root's; hb status makes it)."""
     rc, _, err = util.run("useradd", "-r", "-U", "-M", "-d", report.DIR, "-s", report_shell(), "-p", "*",
-                          "-c", "hb: this box's checks, for hb watch", report.USER)
+                          "-c", "hb report account, read by hb watch", report.USER)   # no ':', /etc/passwd's separator
     return None if rc == 0 else f"useradd {report.USER}: {err.strip()}"
 
 

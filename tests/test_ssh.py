@@ -564,6 +564,9 @@ class ApplyTest(unittest.TestCase):
         calls = self.calls()
         self.assertLess(calls.index(f"useradd -r -U -M -d /var/lib/hb-report -s {ssh.report_shell()} -p *"),
                         calls.index("gpasswd -M"))
+        made = next(line for line in calls.splitlines() if line.startswith("useradd "))
+        comment = made.split(" -c ", 1)[1].rsplit(" ", 1)[0]
+        self.assertTrue(comment and not set(comment) & set(":\n"), comment)   # useradd refuses those (4 Dec, AL2023)
         self.assertIn("hb-report", calls[calls.index("gpasswd -M"):].splitlines()[0])
         # the key file and the block go with report.key; the account stays
         self.group = sorted(sv["group"][1])                            # as apply left it
