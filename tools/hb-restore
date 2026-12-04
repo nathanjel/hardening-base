@@ -486,6 +486,8 @@ def verdict(cfg, now=None):
     problem = dumps_problem(cfg["restore"].get("dumps", []))
     if problem:
         return 2, f"fail: {problem}"
+    if not cfg["backup"]["repo"]:                     # as hb backup's check says it: nothing to drill
+        return 0, "ok: not configured (no backup to drill)"
     r = util.read_json(os.path.join(util.STATE, "restore", "drill.json"), None)
     if not r:
         return 1, "warn: no restore drill yet (sudo hb restore drill)"

@@ -611,6 +611,17 @@ def summary(st):
     return text
 
 
+# the link systemctl enable makes, once: its own time is when hb install enabled the timer
+TIMER_LINK = "/etc/systemd/system/timers.target.wants/hb-upgrade.timer"
+
+
+def timer_enabled_at():
+    try:
+        return os.lstat(TIMER_LINK).st_mtime
+    except OSError:
+        return None
+
+
 def verdict(cfg):
     problem = settings_problem(cfg)
     if problem:
@@ -638,8 +649,20 @@ def verdict(cfg):
     d = st.get("dnf")
     if d and d.get("rc"):
         return 2, f"fail: dnf upgrade failed {datetime.datetime.fromtimestamp(d['at']):%d %b}: {d.get('error', '')}"
-    if not d or time.time() - d["at"] > 2 * 86400:
-        return 1, "warn: no upgrade in 2 days: is hb-upgrade.timer running?"
+    if not d:
+        # never ran: a new box waits for its first night without a warning, up to 2 days after
+        # hb install enabled the timer
+        since = timer_enabled_at()
+        if since is None:
+            return 1, "warn: no upgrade yet, and hb-upgrade.timer isn't enabled (sudo hb install apply)"
+        if time.time() - since <= 2 * 86400:
+            return 0, (f"ok: no upgrade yet; the first is due at {cfg['upgrade']['start']} "
+                       f"(hb-upgrade.timer enabled {datetime.datetime.fromtimestamp(since):%d %b %H:%M})")
+        return 1, (f"warn: no upgrade yet, though hb-upgrade.timer was enabled "
+                   f"{datetime.datetime.fromtimestamp(since):%d %b}: is it running?")
+    if time.time() - d["at"] > 2 * 86400:
+        return 1, (f"warn: no upgrade since {datetime.datetime.fromtimestamp(d['at']):%d %b}: "
+                   "is hb-upgrade.timer running?")
     r = st.get("reboot", {})
     if r.get("unknown") and not r.get("needed_since"):
         return 1, f"warn: {summary(st)}; can't tell whether a reboot is needed: {r['unknown']}"

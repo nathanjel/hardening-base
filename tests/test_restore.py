@@ -254,7 +254,14 @@ class DrillTest(unittest.TestCase):
                                                                   os.path.join(self.tree, "state")],
              "drill_days": 92}
         r.update(over)
-        return {"restore": r}
+        return {"restore": r, "backup": {"repo": "/srv/backup"}}
+
+    def test_without_a_backup_there_is_no_drill_to_ask_for(self):
+        # 4 Dec: a new box without [backup] was told "no restore drill yet" every 15 minutes
+        c = self.cfg()
+        c["backup"]["repo"] = ""
+        self.assertEqual(restore.verdict(c), (0, "ok: not configured (no backup to drill)"))
+        self.assertEqual(restore.verdict(self.cfg()), (1, "warn: no restore drill yet (sudo hb restore drill)"))
 
     def test_everything_matches(self):
         r = restore.drill(self.cfg(), host="box")
@@ -395,7 +402,7 @@ class HelpersTest(unittest.TestCase):
 
     def test_verdict_overdue_and_missing(self):
         temp_state(self)
-        cfg = {"restore": {"drill_days": 92}}
+        cfg = {"restore": {"drill_days": 92}, "backup": {"repo": "/srv/backup"}}
         self.assertEqual(restore.verdict(cfg)[0], 1)
         restore.util.write_json(os.path.join(restore.util.state_dir("restore"), "drill.json"),
                                 {"ts": int(time.time()) - 100 * 86400, "ok": True, "matched": 9})

@@ -97,6 +97,32 @@ class UpgradeTest(unittest.TestCase):
                           ("boot_id", lambda: self.boot)):
             self.addCleanup(setattr, up.util, name, getattr(up.util, name))
             setattr(up.util, name, val)
+        self.links = tempfile.mkdtemp()                       # where systemctl enable puts the timer's link
+        self.addCleanup(shutil.rmtree, self.links, True)
+        self.addCleanup(setattr, up, "TIMER_LINK", up.TIMER_LINK)
+        up.TIMER_LINK = os.path.join(self.links, "hb-upgrade.timer")
+
+    def enabled(self, days_ago):
+        os.symlink("/etc/systemd/system/hb-upgrade.timer", up.TIMER_LINK)
+        t = time.time() - days_ago * 86400
+        os.utime(up.TIMER_LINK, (t, t), follow_symlinks=False)
+
+    def test_a_new_box_waits_for_its_first_night_quietly(self):
+        # 4 Dec: a box set up that morning warned "no upgrade in 2 days" before its first night
+        c = cfg(start="01:45", snaps=[])                    # no snap hold to speak first
+        self.assertEqual(up.verdict(c), (1, "warn: no upgrade yet, and hb-upgrade.timer isn't enabled (sudo hb install apply)"))
+        self.enabled(days_ago=0.2)
+        rc, line = up.verdict(c)
+        self.assertEqual(rc, 0, line)
+        self.assertTrue(line.startswith("ok: no upgrade yet; the first is due at 01:45 (hb-upgrade.timer enabled "), line)
+        os.unlink(up.TIMER_LINK)
+        self.enabled(days_ago=3)                              # three nights and still nothing
+        rc, line = up.verdict(c)
+        self.assertEqual(rc, 1)
+        self.assertIn("no upgrade yet, though hb-upgrade.timer was enabled", line)
+        up.save_state({"dnf": {"at": int(time.time()) - 5 * 86400, "rc": 0}})
+        self.assertEqual(up.verdict(c)[1], (f"warn: no upgrade since "
+                         f"{datetime.datetime.fromtimestamp(time.time() - 5 * 86400):%d %b}: is hb-upgrade.timer running?"))
 
     def test_snap_holds(self):
         rc, line = up.chk_snaps(cfg())
