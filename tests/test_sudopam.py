@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
 import tools  # noqa: E402,F401  (puts lib/ on the path)
-from hbkit import sudopam  # noqa: E402
+from hbkit import distro, sudopam  # noqa: E402
 
 # /etc/pam.d/sudo as Fedora and Amazon Linux 2023 ship it
 STOCK = """#%PAM-1.0
@@ -23,6 +23,21 @@ session    optional     pam_keyinit.so revoke
 session    required     pam_limits.so
 session    include      system-auth
 """
+# /etc/pam.d/sudo and sudo-i as Ubuntu 26.04 ships them (Debian's are the same but for the comments):
+# each includes common-auth itself, so sudo -i doesn't go through sudo's file
+DEBIAN = """#%PAM-1.0
+
+# Set up user limits from /etc/security/limits.conf.
+session    required   pam_limits.so
+
+session    required   pam_env.so readenv=1 user_readenv=0
+session    required   pam_env.so readenv=1 envfile=/etc/default/locale user_readenv=0
+
+@include common-auth
+@include common-account
+@include common-session-noninteractive
+"""
+DEBIAN_I = DEBIAN.replace("common-session-noninteractive", "common-session")
 VERIFIER = "/opt/hb/tools/hb-totp"
 LIBPAM = ctypes.util.find_library("pam")
 ME = pwd.getpwuid(os.getuid()).pw_name
@@ -42,6 +57,16 @@ class SudoPamTest(unittest.TestCase):
         self.assertEqual(new.replace("\n".join(lines[i - 3:i]) + "\n", ""), STOCK)     # nothing else changed
         self.assertEqual(sudopam.want(new, "hb-admins", VERIFIER), (new, None))      # in place: no change
 
+    def test_on_debian_they_go_just_before_common_auth(self):
+        new, why = sudopam.want(DEBIAN, "hb-admins", VERIFIER)
+        self.assertIsNone(why)
+        lines = new.splitlines()
+        i = lines.index("@include common-auth")
+        self.assertIn("pam_succeed_if.so quiet user ingroup hb-admins", lines[i - 2])
+        self.assertIn(f"pam_exec.so quiet expose_authtok {VERIFIER} verify", lines[i - 1])
+        self.assertEqual(new.replace("\n".join(lines[i - 3:i]) + "\n", ""), DEBIAN)
+        self.assertEqual(sudopam.want(new, "hb-admins", VERIFIER), (new, None))
+
     def test_another_group_or_path_replaces_hbs_lines(self):
         new = sudopam.want(STOCK, "hb-admins", VERIFIER)[0]
         other = sudopam.want(new, "ops", "/usr/local/hb/tools/hb-totp")[0]
@@ -53,8 +78,11 @@ class SudoPamTest(unittest.TestCase):
     def test_refused(self):
         for text in (STOCK.replace("auth       include      system-auth\n", ""),
                      STOCK + "auth include system-auth\n",
-                     "@include common-auth\n"):
-            self.assertIn("exactly one 'auth include system-auth'", sudopam.want(text, "hb-admins", VERIFIER)[1])
+                     DEBIAN + "@include common-auth\n",
+                     STOCK.replace("auth       include      system-auth\n", "@include common-auth\nauth include system-auth\n"),
+                     DEBIAN.replace("@include common-auth\n", "")):
+            self.assertIn("exactly one password step, 'auth include system-auth' or '@include common-auth'",
+                          sudopam.want(text, "hb-admins", VERIFIER)[1])
         edited = sudopam.want(STOCK, "hb-admins", VERIFIER)[0].replace("default=die]", "default=bad]")
         self.assertIn("edited by hand", sudopam.want(edited, "hb-admins", VERIFIER)[1])
         # Codex round 1: an auth line ahead of hb's could decide first (a password, a jump)
@@ -62,13 +90,14 @@ class SudoPamTest(unittest.TestCase):
                       "auth       [success=2 default=ignore] pam_localuser.so",
                       "AUTH       sufficient   pam_unix.so",                  # Codex round 2: PAM reads types in any case
                       "-AUTH      optional     pam_whatever.so",
-                      "@include common-auth",
+                      "@include other-auth",
                       "[auth]     sufficient   pam_unix.so",                  # Codex round 4: PAM drops the brackets
                       "[-AUTH]    optional     pam_whatever.so",
                       "[auth]sufficient pam_unix.so",                         # Codex round 5: the token ends at ]
                       "[-AUTH]sufficient pam_unix.so"):
-            text = STOCK.replace("#%PAM-1.0\n", "#%PAM-1.0\n" + early + "\n")
-            self.assertIn("an auth line comes before", sudopam.want(text, "hb-admins", VERIFIER)[1] or "", early)
+            for stock in (STOCK, DEBIAN):
+                text = stock.replace("#%PAM-1.0\n", "#%PAM-1.0\n" + early + "\n")
+                self.assertIn("an auth line comes before", sudopam.want(text, "hb-admins", VERIFIER)[1] or "", early)
         self.assertIsNone(sudopam.want(STOCK.replace("#%PAM-1.0\n", "#%PAM-1.0\n# a comment\n"), "hb-admins", VERIFIER)[1])
         # Codex round 6: libpam joins a line ending in a backslash to the next, so "auth\" then
         # "sufficient pam_permit.so" is an auth line; its comments never go on
@@ -82,20 +111,25 @@ class SudoPamTest(unittest.TestCase):
         self.assertIn("isn't a group name", sudopam.want(STOCK, "Bad Group", VERIFIER)[1])
         self.assertIn("full path", sudopam.want(STOCK, "hb-admins", "hb-totp")[1])
 
-    def test_sudo_i_reaches_the_gate_only_through_sudo(self):
+    def test_sudo_i_reaches_the_gate_through_sudo_or_with_hbs_lines(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
+        gated = sudopam.want(DEBIAN_I, "hb-admins", VERIFIER)[0]
         for text, rc in (("auth include sudo\naccount include sudo\n", 0), ("AUTH substack sudo\n", 0),
-                         ("auth include system-auth\n", 2), ("[auth] sufficient pam_permit.so\nauth include sudo\n", 2),
+                         (DEBIAN_I, 1), (gated, 0),                     # Debian's: hb's lines go in it too
+                         (gated.replace("hb-admins", "ops"), 1),        # another group's: written again
+                         ("auth include system-auth\n", 1),
+                         ("[auth] sufficient pam_permit.so\nauth include sudo\n", 2),
                          ("auth sufficient pam_unix.so\nauth include sudo\n", 2), ("account include sudo\n", 2),
                          ("[auth]sufficient pam_permit.so\nauth include sudo\n", 2),
+                         ("auth sufficient pam_permit.so\n" + DEBIAN_I, 2),
                          ("auth\\\nsufficient pam_permit.so\nauth include sudo\n", 2),      # Codex round 6
                          ("# a note \\\nauth include sudo\n", 0)):
             with self.subTest(text):
                 with open(f"{d}/sudo-i", "w") as f:
                     f.write(text)
-                self.assertEqual(sudopam.check_login(f"{d}/sudo-i")[0], rc)
-        self.assertEqual(sudopam.check_login(f"{d}/none")[0], 2)
+                self.assertEqual(sudopam.check_login(f"{d}/sudo-i", "hb-admins", VERIFIER)[0], rc)
+        self.assertEqual(sudopam.check_login(f"{d}/none", "hb-admins", VERIFIER)[0], 2)
 
     def test_check_and_write_keep_the_file(self):
         d = tempfile.mkdtemp()
@@ -115,10 +149,23 @@ class SudoPamTest(unittest.TestCase):
 @unittest.skipUnless(LIBPAM and hasattr(ctypes.CDLL(LIBPAM), "pam_start_confdir"), "no libpam >= 1.4")
 class SudoPamStackTest(unittest.TestCase):
     """The stack hb writes, run by the real libpam as sudo runs it: pam_authenticate, then
-    pam_setcred. The password step behind it is a stand-in (system-auth here) that lets anyone
-    through or nobody, and the code checker a script that takes 123456 or refuses."""
+    pam_setcred. The password step behind it is a stand-in (system-auth on Red Hat, common-auth on
+    Debian) that lets anyone through or nobody, and the code checker a script that takes 123456 or
+    refuses. Every test runs on both layouts; Debian's only on a Debian box, whose libpam reads
+    @include (a Debian patch: Fedora's calls it an illegal module type), as in the Ubuntu container."""
+
+    LAYOUTS = (("redhat", STOCK, "system-auth"), ("debian", DEBIAN, "common-auth"))
+
+    def run(self, result=None):
+        for self.layout, self.stock, self.step in self.LAYOUTS:
+            super().run(result)
+
+    def id(self):
+        return f"{super().id()} [{getattr(self, 'layout', '')}]"
 
     def run_stack(self, group, system_auth, code_ok, text=None):
+        if self.layout == "debian" and distro.family() != distro.DEBIAN:
+            self.skipTest("libpam reads @include on Debian boxes only")
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         verifier = f"{d}/bin/hb-totp"
@@ -127,10 +174,12 @@ class SudoPamStackTest(unittest.TestCase):
         with open(verifier, "w") as f:
             f.write("#!/bin/sh\nread code\n" + check + "\n")
         os.chmod(verifier, 0o755)
-        with open(f"{d}/system-auth", "w") as f:
+        with open(f"{d}/{self.step}", "w") as f:
             f.write(system_auth)
+        for other in ("common-account", "common-session-noninteractive"):   # Debian's file includes them too:
+            open(f"{d}/{other}", "w").close()                                 # a missing one aborts pam_start
         with open(f"{d}/hbtest", "w") as f:
-            f.write((text or sudopam.want(STOCK, group, verifier)[0]).replace("VERIFIER", verifier))
+            f.write((text or sudopam.want(self.stock, group, verifier)[0]).replace("VERIFIER", verifier))
         lib = ctypes.CDLL(LIBPAM)
 
         class Msg(ctypes.Structure):
@@ -167,11 +216,13 @@ class SudoPamStackTest(unittest.TestCase):
     NOT_MINE = "hbtestnosuchgroup"
     ANYONE = "auth sufficient pam_permit.so\nauth required pam_deny.so\n"
     NOBODY = "auth required pam_deny.so\n"
-    # system-auth's auth lines as Fedora and AL2023 ship them: what sudo's pam_setcred runs
-    STOCK_AUTH = "auth required pam_env.so\nauth sufficient pam_unix.so try_first_pass nullok\nauth required pam_deny.so\n"
+    # the password step's auth lines as Fedora and AL2023 (system-auth) and Debian and Ubuntu
+    # (common-auth) ship them: what sudo's pam_setcred runs
+    STOCK_AUTH = {"redhat": "auth required pam_env.so\nauth sufficient pam_unix.so try_first_pass nullok\nauth required pam_deny.so\n",
+                  "debian": "auth [success=1 default=ignore] pam_unix.so nullok\nauth requisite pam_deny.so\nauth required pam_permit.so\n"}
 
     def test_a_member_gets_in_with_the_code(self):
-        self.assertEqual(self.run_stack(self.MINE, self.STOCK_AUTH, code_ok=True), (0, 0))
+        self.assertEqual(self.run_stack(self.MINE, self.STOCK_AUTH[self.layout], code_ok=True), (0, 0))
 
     def test_setcred_is_the_stock_stacks_for_everyone(self):
         # pam_setcred skips the code line (pam_succeed_if answers "ignore" there), so it is
@@ -184,7 +235,7 @@ class SudoPamStackTest(unittest.TestCase):
 
     def test_an_unexpected_answer_from_the_group_test_fails(self):
         # Codex round 1: only "not a member" may skip the code; a service error must not open the password
-        broken = sudopam.want(STOCK, self.MINE, "/x/hb-totp")[0].replace("/x/hb-totp", "VERIFIER").replace(
+        broken = sudopam.want(self.stock, self.MINE, "/x/hb-totp")[0].replace("/x/hb-totp", "VERIFIER").replace(
             f"user ingroup {self.MINE}", f"user frobnicate {self.MINE}")
         self.assertNotEqual(self.run_stack(self.MINE, self.ANYONE, code_ok=False, text=broken)[0], 0)
 
@@ -192,7 +243,8 @@ class SudoPamStackTest(unittest.TestCase):
         # why hb refuses those files (Codex round 6): with "auth\" then "sufficient pam_permit.so"
         # ahead of hb's lines, libpam lets a wrong code in. A comment ending in one doesn't go on:
         # the permit line after it is read (and lets the wrong code in too)
-        hb = "\n".join(sudopam.hb_lines(self.MINE, "VERIFIER")) + "\nauth include system-auth\n"
+        hb = "\n".join(sudopam.hb_lines(self.MINE, "VERIFIER")) + ("\nauth include system-auth\n" if self.layout == "redhat"
+                                                                    else "\n@include common-auth\n")
         for early in ("auth\\\nsufficient pam_permit.so", "# a note \\\nauth sufficient pam_permit.so"):
             self.assertEqual(self.run_stack(self.MINE, self.ANYONE, False, text=early + "\n" + hb)[0], 0, early)
         self.assertNotEqual(self.run_stack(self.MINE, self.ANYONE, False, text=hb)[0], 0)

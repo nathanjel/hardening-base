@@ -9,21 +9,26 @@
 # that give root without sudo, such as docker or microk8s); the group has no other
 # members. /etc/sudoers.d/10-hb-admins lets the group run anything with sudo, and
 # /etc/pam.d/sudo asks its members for their code (hb totp) instead of a password; a
-# wrong code fails at once. After a code, sudo stays open harden.admin_sudo_minutes
-# minutes since the last sudo: for all of the member's sessions with
-# admin_sudo_shared (so agents on a shared SSH connection ride on it), else in that
-# terminal only. sudo -K closes it. Everyone else's sudo, and NOPASSWD rules, are as
-# before. Members need hb totp enrol before they can sudo; hb totp refuses every
-# answer for 15 minutes after 5 wrong ones. The code gate goes in before the rule (a
-# member can never sudo with a password), and the rule is put back if the whole set
-# then fails visudo. Refused, before any change: a code checker someone other than
-# root could change, or the tree it runs hb from (its libraries, the dispatcher, hb
-# notify) or hb.toml (apply with the installed hb, not from a checkout), another auth
-# line before the gate, a primary group hb can't take away, and Defaults or rules in
-# other files that change what hb's say (checked with sudo -l -U). Accounts are never
-# deleted here (harden.remove_accounts does that). A sudo rule listed in
-# harden.remove_files (a launch's NOPASSWD bootstrap) doesn't count against it: admins
-# is "in place" and waits for files to remove it.
+# wrong code fails at once. sudo -i asks through /etc/pam.d/sudo-i, which includes
+# sudo's file on Fedora and AL2023 and gets the same lines on Debian and Ubuntu. After a
+# code, sudo stays open harden.admin_sudo_minutes minutes since the last sudo: for all
+# of the member's sessions with admin_sudo_shared (so agents on a shared SSH connection
+# ride on it), else in that terminal only. sudo -K closes it. sudo-rs (Ubuntu's default
+# sudo) keeps it open per terminal only and reads neither timestamp_type nor
+# passprompt: there the rule leaves both out, and admin_sudo_shared = true is refused
+# (set it to false, or switch the box to classic sudo: hb doesn't). Everyone else's
+# sudo, and NOPASSWD rules, are as before. Members need hb totp enrol before they can
+# sudo; hb totp refuses every answer for 15 minutes after 5 wrong ones. The code gate
+# goes in before the rule (a member can never sudo with a password), and the rule is
+# put back if the whole set then fails visudo. Refused, before any change: a code
+# checker someone other than root could change, or the tree it runs hb from (its
+# libraries, the dispatcher, hb notify) or hb.toml (apply with the installed hb, not
+# from a checkout), another auth line before the gate, a primary group hb can't take
+# away, and Defaults or rules in other files that change what hb's say (read from the
+# files, then asked of sudo -l -U: classic sudo lists the Defaults that apply, sudo-rs
+# only the rules). Accounts are never deleted here (harden.remove_accounts does that).
+# A sudo rule listed in harden.remove_files (a launch's NOPASSWD bootstrap) doesn't
+# count against it: admins is "in place" and waits for files to remove it.
 # files: never a file of sudo's (/etc/sudoers, /etc/sudoers.d) until sudo by code can take
 # over: hb's group, rule and PAM lines in place, and an admin in the group and enrolled;
 # the person running it (sudo) one of them. Without harden.admins, never one. So a box
@@ -84,6 +89,14 @@ PAM_SUDO="${HB_PAM_SUDO:-/etc/pam.d/sudo}"
 PAM_SUDO_I="${HB_PAM_SUDO_I:-${PAM_SUDO%/*}/sudo-i}"     # what sudo -i asks with, whatever Defaults say
 TOTP="${HB_TOTP:-$HB_ROOT/tools/hb-totp}"
 SUDOPAM=(python3 -IB "${HB_SUDOPAM:-$HB_ROOT/lib/hbkit/sudopam.py}")   # tests: a stand-in that fails
+SUDO_RS=""
+# sudo_rs — this box's sudo is sudo-rs (Ubuntu 26.04's default, through update-alternatives), not
+# classic sudo: asked each run, since the alternative can be switched
+sudo_rs() {
+  [ -n "$SUDO_RS" ] || { SUDO_RS=no; LC_ALL=C sudo --version 2>/dev/null | head -1 | grep -q '^sudo-rs' && SUDO_RS=yes; }
+  [ "$SUDO_RS" = yes ]
+}
+[ ${#ADMINS[@]} -eq 0 ] || sudo_rs     # asked once here, so the $(...) below don't each ask again
 SUDOCHECK=(python3 -IB "$HB_ROOT/lib/hbkit/sudocheck.py")
 NAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
 
@@ -112,7 +125,7 @@ code_sudo_missing() {
   getent group "$ADMIN_GROUP" >/dev/null || why+=("there's no group $ADMIN_GROUP yet")
   [ "$(cat "$ADMIN_RULE" 2>/dev/null)" = "$(admin_rule_text)" ] || why+=("hb's sudo rule ($ADMIN_RULE) isn't there yet")
   "${SUDOPAM[@]}" check "$PAM_SUDO" "$ADMIN_GROUP" "$TOTP" >/dev/null || why+=("sudo doesn't ask for the code yet ($PAM_SUDO)")
-  "${SUDOPAM[@]}" check-login "$PAM_SUDO_I" >/dev/null || why+=("sudo -i wouldn't ask for the code ($PAM_SUDO_I)")
+  "${SUDOPAM[@]}" check-login "$PAM_SUDO_I" "$ADMIN_GROUP" "$TOTP" >/dev/null || why+=("sudo -i wouldn't ask for the code ($PAM_SUDO_I)")
   "${SUDOCHECK[@]}" root-only --top "$ROOT_ONLY_TOP" "$TOTP" >/dev/null || why+=("the code checker $TOTP isn't root's alone")
   for u in "${ADMINS[@]}"; do
     in_group "$u" "$ADMIN_GROUP" 2>/dev/null && "$TOTP" ready "$u" >/dev/null 2>&1 && ready+=("$u")
@@ -305,35 +318,41 @@ risky_grants() {
   done
 }
 # effective_problems USER — what sudo itself says applies to USER (sudo -l -U: the user's Defaults,
-# then the Runas and command-specific ones, then the commands) against hb's rule
+# then the Runas and command-specific ones, then the commands) against hb's rule. sudo-rs lists
+# only the commands (and warns about lines it can't read on stderr, never read as its answer): its
+# Defaults are judged from the files alone (risky_defaults)
 effective_problems() {
-  local u="$1" out defs cmds v want_type=global
+  local u="$1" out defs cmds v want_type=global err
   [ "$ADMIN_SHARED" = true ] || want_type=tty
   # in C: the parser reads sudo's English headings, which other locales translate
-  out="$(LC_ALL=C sudo -l -U "$u" 2>&1)" || { echo "sudo -l -U $u fails: $(head -1 <<< "$out")"; return; }
-  defs="$(sed '/may run the following commands/,$d' <<< "$out" | tr '\n' ' ')"
+  err="$(mktemp)" || return
+  out="$(LC_ALL=C sudo -l -U "$u" 2>"$err")" || { echo "sudo -l -U $u fails: $(head -1 "$err")"; rm -f "$err"; return; }
+  rm -f "$err"
   cmds="$(sed -n '/may run the following commands/,$p' <<< "$out")"
-  grep -qE 'timestamp_timeout=' <<< "$defs" || echo "sudo -l -U $u: no timestamp_timeout (hb's rule doesn't apply)"
-  for v in $(grep -oE 'timestamp_timeout=-?[0-9.]+' <<< "$defs" | cut -d= -f2); do
-    awk -v a="$v" -v b="$ADMIN_MINUTES" 'BEGIN { exit !(a + 0 == b + 0) }' || echo "sudo -l -U $u: timestamp_timeout=$v, not $ADMIN_MINUTES"
-  done
-  for v in $(grep -oE 'timestamp_type=[a-z]+' <<< "$defs" | cut -d= -f2); do
-    [ "$v" = "$want_type" ] || echo "sudo -l -U $u: timestamp_type=$v, not $want_type"
-  done
-  grep -qE '(^|[ ,])!authenticate' <<< "$defs" && echo "sudo -l -U $u: !authenticate (sudo asks for nothing)"
-  grep -qE '(^|[ ,])!?tty_tickets' <<< "$defs" && echo "sudo -l -U $u: tty_tickets set (it changes timestamp_type)"
-  for v in $(grep -oE 'timestamp(owner|dir)=[^ ,]+' <<< "$defs"); do
-    echo "sudo -l -U $u: $v (whoever owns the records could write an unlock)"
-  done
-  for v in $(grep -oE '(^|[ ,])(rootpw|targetpw|runaspw)\b' <<< "$defs" | tr -d ' ,'); do
-    echo "sudo -l -U $u: $v (sudo would ask for another account's password, past hb's gate)"
-  done
-  for v in $(grep -oE 'pam_(login_|askpass_)?service=[^ ,]+' <<< "$defs"); do
-    echo "sudo -l -U $u: $v (another PAM stack, past hb's gate)"
-  done
-  for v in $(grep -oE 'exempt_group=[^ ,]+' <<< "$defs" | cut -d= -f2 | tr -d '"%'); do
-    in_group "$u" "$v" && echo "sudo -l -U $u: exempt_group=$v (sudo asks its members nothing)"
-  done
+  if ! sudo_rs; then
+    defs="$(sed '/may run the following commands/,$d' <<< "$out" | tr '\n' ' ')"
+    grep -qE 'timestamp_timeout=' <<< "$defs" || echo "sudo -l -U $u: no timestamp_timeout (hb's rule doesn't apply)"
+    for v in $(grep -oE 'timestamp_timeout=-?[0-9.]+' <<< "$defs" | cut -d= -f2); do
+      awk -v a="$v" -v b="$ADMIN_MINUTES" 'BEGIN { exit !(a + 0 == b + 0) }' || echo "sudo -l -U $u: timestamp_timeout=$v, not $ADMIN_MINUTES"
+    done
+    for v in $(grep -oE 'timestamp_type=[a-z]+' <<< "$defs" | cut -d= -f2); do
+      [ "$v" = "$want_type" ] || echo "sudo -l -U $u: timestamp_type=$v, not $want_type"
+    done
+    grep -qE '(^|[ ,])!authenticate' <<< "$defs" && echo "sudo -l -U $u: !authenticate (sudo asks for nothing)"
+    grep -qE '(^|[ ,])!?tty_tickets' <<< "$defs" && echo "sudo -l -U $u: tty_tickets set (it changes timestamp_type)"
+    for v in $(grep -oE 'timestamp(owner|dir)=[^ ,]+' <<< "$defs"); do
+      echo "sudo -l -U $u: $v (whoever owns the records could write an unlock)"
+    done
+    for v in $(grep -oE '(^|[ ,])(rootpw|targetpw|runaspw)\b' <<< "$defs" | tr -d ' ,'); do
+      echo "sudo -l -U $u: $v (sudo would ask for another account's password, past hb's gate)"
+    done
+    for v in $(grep -oE 'pam_(login_|askpass_)?service=[^ ,]+' <<< "$defs"); do
+      echo "sudo -l -U $u: $v (another PAM stack, past hb's gate)"
+    done
+    for v in $(grep -oE 'exempt_group=[^ ,]+' <<< "$defs" | cut -d= -f2 | tr -d '"%'); do
+      in_group "$u" "$v" && echo "sudo -l -U $u: exempt_group=$v (sudo asks its members nothing)"
+    done
+  fi
   # sudo -l doesn't say which file a rule is from: while a sudo file listed for removal is still
   # there (a launch's bootstrap), its NOPASSWD is expected, and the rest of the rules are judged
   # by risky_grants, which reads each file; admins stays pending until files has removed it
@@ -346,23 +365,31 @@ effective_problems() {
   return 0
 }
 listed() { local x="$1" y; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
+# admin_rule_text — the rule. sudo-rs refuses timestamp_type and passprompt (visudo fails the file;
+# sudo skips the line): there it sets the timeout alone, which classic sudo reads the same way
 admin_rule_text() {
-  local scope=global who="for all of their sessions" when
+  local scope=global who="for all of their sessions" when defaults
   [ "$ADMIN_SHARED" = true ] || { scope=tty; who="in the terminal it was typed in"; }
   if [ "$ADMIN_MINUTES" = 0 ]; then when="sudo asks for one every time"
   else when="sudo asks again once $ADMIN_MINUTES minutes pass without a sudo, $who (sudo -K: at once)"; fi
+  defaults="Defaults:%$ADMIN_GROUP timestamp_type=$scope, timestamp_timeout=$ADMIN_MINUTES, passprompt=\"[sudo] code for %p: \""
+  sudo_rs && defaults="Defaults:%$ADMIN_GROUP timestamp_timeout=$ADMIN_MINUTES" when="$when (sudo-rs: its prompt says Password)"
   printf '%s\n' "# Managed by hb harden (harden.admins); changes made here are overwritten." \
     "# Members of $ADMIN_GROUP answer sudo with their code (hb totp, through $PAM_SUDO). After one," \
     "# $when." \
-    "Defaults:%$ADMIN_GROUP timestamp_type=$scope, timestamp_timeout=$ADMIN_MINUTES, passprompt=\"[sudo] code for %p: \"" \
+    "$defaults" \
     "%$ADMIN_GROUP ALL=(ALL) ALL"
 }
 chk_admins() {
   [ ${#ADMINS[@]} -eq 0 ] && { echo "not managed"; return 0; }
-  local u g x todo=() waiting=() pam prc out tree
+  local u g x todo=() waiting=() pam prc lrc out tree
   [[ $ADMIN_GROUP =~ $NAME_RE ]] || { echo "harden.admin_group: '$ADMIN_GROUP' isn't a group name"; return 2; }
   [[ $ADMIN_MINUTES =~ ^[0-9]+$ ]] || { echo "harden.admin_sudo_minutes must be a whole number"; return 2; }
   case "$ADMIN_SHARED" in true|false) ;; *) echo "harden.admin_sudo_shared must be true or false"; return 2 ;; esac
+  if [ "$ADMIN_SHARED" = true ] && [ "$ADMIN_MINUTES" != 0 ] && sudo_rs; then
+    echo "harden.admin_sudo_shared is true, but this box's sudo is sudo-rs, which keeps sudo open only in the terminal the code was typed in: set admin_sudo_shared = false, or switch to classic sudo (update-alternatives --set sudo /usr/bin/sudo.ws)"
+    return 2
+  fi
   [ -x "$ADMIN_SHELL" ] || { echo "harden.admin_shell: $ADMIN_SHELL isn't a program here"; return 2; }
   for u in "${ADMINS[@]}"; do
     [[ $u =~ $NAME_RE ]] || { echo "harden.admins: '$u' isn't a login name"; return 2; }
@@ -412,7 +439,8 @@ chk_admins() {
   fi
   pam="$("${SUDOPAM[@]}" check "$PAM_SUDO" "$ADMIN_GROUP" "$TOTP")"; prc=$?
   [ $prc -ge 2 ] && { echo "$pam"; return 2; }
-  out="$("${SUDOPAM[@]}" check-login "$PAM_SUDO_I")" || { echo "$out"; return 2; }
+  out="$("${SUDOPAM[@]}" check-login "$PAM_SUDO_I" "$ADMIN_GROUP" "$TOTP")"; lrc=$?
+  [ $lrc -ge 2 ] && { echo "$out"; return 2; }
   getent group "$ADMIN_GROUP" >/dev/null || todo+=("group $ADMIN_GROUP")
   for u in "${ADMINS[@]}"; do
     getent passwd "$u" >/dev/null || { todo+=("create $u"); continue; }
@@ -423,6 +451,7 @@ chk_admins() {
   for x in $(members "$ADMIN_GROUP"); do listed "$x" "${ADMINS[@]}" || todo+=("$x out of $ADMIN_GROUP (not in harden.admins)"); done
   [ "$(cat "$ADMIN_RULE" 2>/dev/null)" = "$(admin_rule_text)" ] || todo+=("the sudo rule ($ADMIN_RULE)")
   [ $prc -eq 1 ] && todo+=("sudo to ask $ADMIN_GROUP's members for their code ($PAM_SUDO)")
+  [ $lrc -eq 1 ] && todo+=("sudo -i to ask them too ($PAM_SUDO_I)")
   if [ ${#todo[@]} -gt 0 ]; then out="$(printf '%s; ' "${todo[@]}")"; echo "${out%; }"; return 1; fi
   # a sudo rule listed for removal (a launch's bootstrap, NOPASSWD) still lets them in without the
   # code: in place, waiting for files, which removes it only once sudo by code can take over
@@ -523,6 +552,14 @@ gate_and_rule() {
     keep_copy "$PAM_SUDO"
     if ! "${SUDOPAM[@]}" write "$PAM_SUDO" "$ADMIN_GROUP" "$TOTP"; then
       log "  sudo's PAM file not changed, so neither is the rule"; [ -n "$tmp" ] && rm -f "$tmp"; return 1
+    fi
+  fi
+  # sudo -i's file (Debian, Ubuntu: it includes common-auth itself, so it gets the lines too)
+  "${SUDOPAM[@]}" check-login "$PAM_SUDO_I" "$ADMIN_GROUP" "$TOTP" >/dev/null
+  if [ $? -eq 1 ]; then
+    keep_copy "$PAM_SUDO_I"
+    if ! "${SUDOPAM[@]}" write "$PAM_SUDO_I" "$ADMIN_GROUP" "$TOTP"; then
+      log "  sudo -i's PAM file not changed, so neither is the rule"; [ -n "$tmp" ] && rm -f "$tmp"; return 1
     fi
   fi
   if [ -n "$tmp" ]; then

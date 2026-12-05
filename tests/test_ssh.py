@@ -29,6 +29,24 @@ account    include      password-auth
 session    include      postlogin
 """
 
+# /etc/pam.d/sshd as Ubuntu 26.04 ships it, without its comments
+DEBIAN_PAM = """@include common-auth
+account    required     pam_nologin.so
+@include common-account
+session [success=ok ignore=ignore module_unknown=ignore default=bad]        pam_selinux.so close
+session    required     pam_loginuid.so
+session    optional     pam_keyinit.so force revoke
+@include common-session
+session    optional     pam_motd.so  motd=/run/motd.dynamic
+session    optional     pam_motd.so noupdate
+session    optional     pam_mail.so standard noenv # [1]
+session    required     pam_limits.so
+session    required     pam_env.so # [1]
+session    required     pam_env.so envfile=/etc/default/locale
+session [success=ok ignore=ignore module_unknown=ignore default=bad]        pam_selinux.so open
+@include common-password
+"""
+
 FAKE = """#!/bin/sh
 echo "$(basename "$0") $*" >> {log}
 [ "$(basename "$0")" = sshd ] && [ -e {fail} ] && {{ echo "bad config"; exit 1; }}
@@ -83,6 +101,23 @@ class PamTest(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, ssh, "totp_path", ssh.totp_path)
         ssh.totp_path = lambda: "/opt/hb/tools/hb-totp"
+        self.addCleanup(setattr, ssh.distro, "family", ssh.distro.family)
+        ssh.distro.family = lambda: ssh.distro.REDHAT
+
+    def test_on_debian_the_code_takes_common_auths_place(self):
+        ssh.distro.family = lambda: ssh.distro.DEBIAN
+        on, err = ssh.pam_want(DEBIAN_PAM, codes=True)
+        self.assertIsNone(err)
+        lines = on.splitlines()
+        self.assertTrue(lines[0].startswith(ssh.PAM_NOTE))
+        self.assertRegex(lines[1], r"^auth\s+requisite\s+pam_exec\.so quiet expose_authtok /opt/hb/tools/hb-totp verify$")
+        self.assertRegex(lines[2], r"^auth\s+required\s+pam_permit\.so$")
+        self.assertNotIn("@include common-auth", on)
+        self.assertEqual(lines[3:], DEBIAN_PAM.splitlines()[1:])               # the rest as it was
+        self.assertEqual(ssh.pam_want(on, codes=True)[0], on)
+        self.assertEqual(ssh.pam_want(on, codes=False)[0], DEBIAN_PAM)
+        self.assertEqual(ssh.pam_want(DEBIAN_PAM, codes=False)[0], DEBIAN_PAM)
+        self.assertIn("exactly one password step", ssh.pam_want(DEBIAN_PAM + "@include common-auth\n", True)[1])
 
     def test_swap_and_back(self):
         on, err = ssh.pam_want(FEDORA_PAM, codes=True)
@@ -100,7 +135,7 @@ class PamTest(unittest.TestCase):
         exe = "pam_exec.so quiet expose_authtok /opt/hb/tools/hb-totp verify"
         for old in (f"auth       required     {exe}",
                     f"{ssh.PAM_NOTE}older note\nauth       [success=ok default=die] {exe}\nauth       required     pam_permit.so"):
-            text = FEDORA_PAM.replace(ssh.PAM_STOCK, old)
+            text = FEDORA_PAM.replace(ssh.PAM_STOCKS[ssh.distro.REDHAT], old)
             self.assertEqual(ssh.pam_want(text, True)[0], ssh.pam_want(FEDORA_PAM, True)[0])
             self.assertEqual(ssh.pam_want(text, False)[0], FEDORA_PAM)
 
@@ -118,7 +153,7 @@ class PamTest(unittest.TestCase):
         on = ssh.pam_want(FEDORA_PAM, True)[0]
         for line in ("auth       sufficient   pam_unix.so nullok", "AUTH sufficient pam_permit.so",
                      "[auth] sufficient pam_permit.so", "-auth     optional     pam_gnome_keyring.so",
-                     "auth [success=2 default=ignore] pam_succeed_if.so user = root", "@include common-auth",
+                     "auth [success=2 default=ignore] pam_succeed_if.so user = root", "@include other-auth",
                      "auth       include      password-auth", "  auth sufficient pam_rootok.so"):
             for text in (FEDORA_PAM, on):                      # before the stock line, or before hb's block
                 bad = text.replace("#%PAM-1.0\n", f"#%PAM-1.0\n{line}\n")
@@ -159,18 +194,20 @@ LIBPAM = ctypes.util.find_library("pam")
 class PamStackTest(unittest.TestCase):
     """The auth stack hb writes, run by the real libpam. For keyboard-interactive, sshd calls
     pam_authenticate in a forked child and pam_setcred in the parent, and drops the session when setcred
-    fails; both that and the one-handle order are checked. The verifier is faked by true/false."""
+    fails; both that and the one-handle order are checked. The verifier is faked by true/false. In
+    Fedora's file, and on a Debian box (whose libpam reads @include, a Debian patch) in Ubuntu's."""
 
     def setUp(self):
         self.addCleanup(setattr, ssh, "totp_path", ssh.totp_path)
 
-    def run_stack(self, verifier, forked):
+    def run_stack(self, verifier, forked, stock=FEDORA_PAM):
         ssh.totp_path = lambda: verifier
         d = tempfile.mkdtemp()
-        for name in ("postlogin", "password-auth"):
+        self.addCleanup(shutil.rmtree, d, True)
+        for name in ("postlogin", "password-auth", "common-account", "common-session", "common-password"):
             open(os.path.join(d, name), "w").close()
         with open(os.path.join(d, "hbtest"), "w") as f:
-            f.write(ssh.pam_want(FEDORA_PAM, True)[0])
+            f.write(ssh.pam_want(stock, True)[0])
         lib = ctypes.CDLL(LIBPAM)
 
         class Msg(ctypes.Structure):
@@ -216,6 +253,12 @@ class PamStackTest(unittest.TestCase):
     def test_code_refused(self):
         self.assertNotEqual(self.run_stack("/bin/false", forked=True)[0], 0)
         self.assertNotEqual(self.run_stack("/bin/false", forked=False)[0], 0)
+
+    @unittest.skipUnless(ssh.distro.family() == ssh.distro.DEBIAN, "libpam reads @include on Debian boxes only")
+    def test_in_ubuntus_file(self):
+        for forked in (True, False):
+            self.assertEqual(self.run_stack("/bin/true", forked, DEBIAN_PAM), (0, 0))
+            self.assertNotEqual(self.run_stack("/bin/false", forked, DEBIAN_PAM)[0], 0)
 
 
 @unittest.skipUnless(os.path.exists(SSHD), "no sshd")

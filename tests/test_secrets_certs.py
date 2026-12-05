@@ -2,6 +2,7 @@
 can't make them) and hb-certs (certificates and CRLs openssl makes on the spot)."""
 import copy
 import os
+import pwd
 import shutil
 import struct
 import subprocess
@@ -22,6 +23,14 @@ BODY = b"b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
 KEY = b"-----BEGIN OPENSSH PRIVATE KEY-----\n" + BODY + b"\n-----END OPENSSH PRIVATE KEY-----\n"
 CERT = b"-----BEGIN CERTIFICATE-----\nMIIBsDCCAVagAwIBAgIU\n-----END CERTIFICATE-----\n"
 HAVE_OPENSSL = shutil.which("openssl") is not None
+
+
+def uid_taken(uid):
+    try:
+        pwd.getpwuid(uid)
+        return True
+    except KeyError:
+        return False
 
 
 def acl_bytes(*entries):
@@ -131,11 +140,11 @@ class SecretsTest(unittest.TestCase):
 
     def test_an_acl_entry_is_a_reader(self):
         path = self.put("ca/client.pem", KEY, 0o640)          # g+r is the mask here
-        uid = os.getuid()
-        self.acls[path] = [(0x01, 6, 0xFFFFFFFF), (0x02, 4, uid + 1), (0x04, 0, 0xFFFFFFFF), (0x10, 4, 0xFFFFFFFF),
+        other = next(u for u in range(os.getuid() + 1, 1 << 31) if not uid_taken(u))   # a uid without a name
+        self.acls[path] = [(0x01, 6, 0xFFFFFFFF), (0x02, 4, other), (0x04, 0, 0xFFFFFFFF), (0x10, 4, 0xFFFFFFFF),
                            (0x20, 0, 0xFFFFFFFF)]
         found, _ = self.found()
-        self.assertIn(f"user {uid + 1} (ACL)", found["ca/client.pem"]["who"])
+        self.assertIn(f"user {other} (ACL)", found["ca/client.pem"]["who"])
         self.acls[path][3] = (0x10, 0, 0xFFFFFFFF)            # a mask without read: nobody
         os.chmod(path, 0o600)
         self.assertEqual(self.found()[0], {})

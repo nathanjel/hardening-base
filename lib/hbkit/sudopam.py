@@ -2,7 +2,8 @@
 (hb totp) instead of a password; everyone else goes on to the stack as before, and NOPASSWD rules
 never reach it.
 
-Two lines go in just before the file's one `auth include system-auth`:
+Two lines go in just before the file's one password step: `auth include system-auth` (Fedora,
+AL2023) or `@include common-auth` (Debian, Ubuntu):
 
   auth  [success=ignore auth_err=1 ignore=1 default=die]  pam_succeed_if.so quiet user ingroup GROUP
   auth  [success=done default=die]  pam_exec.so quiet expose_authtok VERIFIER verify
@@ -12,16 +13,22 @@ For a member, pam_succeed_if succeeds (ignore: go on) and the code decides: acce
 else the condition is false (auth_err) and the code line is skipped. Any other answer (a service
 error, say) fails the stack: it never downgrades a member to the password. sudo's pam_setcred runs
 the stack again: pam_succeed_if answers "ignore" there for everyone, which also skips the code line,
-so setcred is system-auth's, exactly as without these lines (on Fedora and AL2023 its pam_unix
-lets it succeed). No other auth line (in any case: PAM reads AUTH as auth) or @include may come
-before hb's: one could decide first (a "sufficient" password step, a jump). A file with a line that
-PAM joins to the next one (its text before any '#' ends in a backslash) is refused: hb reads one
-line at a time, and "auth\\" then "sufficient pam_permit.so" is an auth line it wouldn't see.
+so setcred is the password step's, exactly as without these lines (pam_unix lets it succeed, in
+Red Hat's system-auth and Debian's common-auth alike). No other auth line (in any case: PAM reads
+AUTH as auth) or @include may come before hb's: one could decide first (a "sufficient" password
+step, a jump). A file with a line that PAM joins to the next one (its text before any '#' ends in
+a backslash) is refused: hb reads one line at a time, and "auth\\" then "sufficient pam_permit.so"
+is an auth line it wouldn't see. sudo-rs (Ubuntu's sudo) asks through the same two services, sudo
+and sudo-i, as classic sudo does.
 
   sudopam.py check FILE GROUP VERIFIER   exit 0: in place; 1: would change; 2: refused (layout)
   sudopam.py write FILE GROUP VERIFIER   put the lines in (in place, same owner and mode)
-  sudopam.py check-login FILE            exit 0 when sudo -i's service (sudo-i) reaches the gate:
-                                         its only auth line is `auth include sudo`; 2 otherwise
+  sudopam.py check-login FILE GROUP VERIFIER
+                                         sudo -i's service (sudo-i), which sudo uses for a login
+                                         shell whatever the Defaults say: exit 0 when it reaches the
+                                         gate, by `auth include sudo` alone (Fedora, AL2023) or with
+                                         hb's lines of its own (Debian, Ubuntu: it includes
+                                         common-auth itself); 1: they can go in; 2: refused
 
 Python 3.9 (AL2023's python3), stdlib only.
 """
@@ -32,7 +39,9 @@ import tempfile
 
 NOTE = "# hb-harden: members of {group} answer with their code (hb totp); everyone else goes on as before"
 NOTE_RE = re.compile(r"^#\s*hb-harden:")
-INCLUDE_RE = re.compile(r"^auth\s+include\s+system-auth\s*$")
+# the password step hb's lines go before: Red Hat's sudo includes system-auth, Debian's common-auth
+INCLUDE_RE = re.compile(r"^(auth\s+include\s+system-auth|@include\s+common-auth)\s*$")
+INCLUDE_NAMES = "'auth include system-auth' or '@include common-auth'"
 GROUP_LINE_RE = re.compile(r"^auth\s+\[success=ignore\s+auth_err=1\s+ignore=1\s+default=die\]\s+pam_succeed_if\.so\s+quiet"
                            r"\s+user\s+ingroup\s+(\S+)\s*$")
 # PAM reads module types in any case, and its tokenizer drops brackets around a token: [auth] is auth
@@ -76,10 +85,10 @@ def want(text, group, verifier):
         kept.append(line)
     at = [i for i, line in enumerate(kept) if INCLUDE_RE.match(line.strip())]
     if len(at) != 1:
-        return None, f"the file doesn't have exactly one 'auth include system-auth' line ({len(at)})"
+        return None, f"the file doesn't have exactly one password step, {INCLUDE_NAMES} ({len(at)})"
     before = [line.strip() for line in kept[:at[0]] if AUTH_RE.match(line.strip())]
     if before:
-        return None, f"an auth line comes before 'auth include system-auth' and could decide first: {before[0]!r}"
+        return None, f"an auth line comes before {kept[at[0]].strip()!r} and could decide first: {before[0]!r}"
     out = kept[:at[0]] + hb_lines(group, verifier) + kept[at[0]:]
     return "\n".join(out) + "\n", None
 
@@ -87,9 +96,11 @@ def want(text, group, verifier):
 LOGIN_INCLUDE_RE = re.compile(r"^auth\s+(include|substack)\s+sudo\s*$", re.IGNORECASE)
 
 
-def check_login(path):
+def check_login(path, group, verifier):
     """(exit code, message) for sudo -i's own service, which sudo picks for a login shell whatever
-    the Defaults say: it reaches hb's gate only if all it does to authenticate is include sudo."""
+    the Defaults say. It reaches hb's gate when all it does to authenticate is include sudo's file
+    (Fedora, AL2023), or when it has hb's lines itself (Debian and Ubuntu, where it includes
+    common-auth as sudo's file does): exit 1 when they can go in."""
     try:
         with open(path) as f:
             lines = [line.strip() for line in f.read().splitlines()]
@@ -100,8 +111,13 @@ def check_login(path):
     auth = [line for line in lines if AUTH_RE.match(line)]
     if len(auth) == 1 and LOGIN_INCLUDE_RE.match(auth[0]):
         return 0, f"{path}: sudo -i goes through sudo's gate"
-    return 2, (f"{path} (what sudo -i asks with) authenticates other than by 'auth include sudo' alone, "
-               f"past hb's gate: {auth[0] if auth else 'no auth line'!r}")
+    rc, msg = check(path, group, verifier)
+    if rc == 2:
+        return 2, (f"{path} (what sudo -i asks with) neither includes sudo's file alone nor can take hb's "
+                   f"lines: {msg.split(': ', 1)[-1]}")
+    if rc == 1:
+        return 1, f"{path}: sudo -i doesn't ask {group}'s members for their code yet"
+    return 0, f"{path}: sudo -i asks {group}'s members for their code"
 
 
 def check(path, group, verifier):
@@ -142,8 +158,8 @@ def main(argv):
         rc, msg = check(*argv[2:])
         print(msg)
         return rc
-    if len(argv) == 3 and argv[1] == "check-login":
-        rc, msg = check_login(argv[2])
+    if len(argv) == 5 and argv[1] == "check-login":
+        rc, msg = check_login(*argv[2:])
         print(msg)
         return rc
     if len(argv) == 5 and argv[1] == "write":

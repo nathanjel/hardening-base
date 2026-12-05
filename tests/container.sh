@@ -4,8 +4,9 @@
 #   ubuntu   Ubuntu 26.04: its python3, apt, dpkg, and what its minimal seed (ubuntu-minimal) makes
 #            the default: sudo-rs as sudo, uutils as coreutils
 # Runs `hb check` as root with no hb.toml (defaults manage nothing), installs restic as hb install
-# does and backs a file up with it (needs GitHub; skipped when out of reach), then the test suite as
-# a normal user. No systemd, sshd or kernel in a container: those parts only a real box tests.
+# does and backs a file up with it (needs GitHub; skipped when out of reach), runs the test suite as
+# a normal user, and last has hb harden make an admin who answers the real sudo with a code
+# (tests/sudo-e2e.sh: on Ubuntu with sudo-rs, then with classic sudo). No systemd, sshd or kernel in a container: those parts only a real box tests.
 #
 #   tests/container.sh al2023     docker (or podman), from the checkout (tests/al2023.sh, tests/ubuntu.sh)
 # Exit 0 only when the tests pass and no check broke. Some checks fail by design in an
@@ -20,7 +21,7 @@ case "${1:-}" in
     python=python3.13
     recipe='FROM amazonlinux:2023
 RUN dnf install -y -q python3.13 dnf-utils procps-ng util-linux findutils iproute openssl hostname \
-      diffutils which tar gzip shadow-utils openssh-server git make && dnf clean all' ;;
+      diffutils which tar gzip shadow-utils openssh-server git make sudo && dnf clean all' ;;
   ubuntu)
     python=python3
     recipe='FROM ubuntu:26.04
@@ -70,4 +71,7 @@ git ls-files -co --exclude-standard -z | tar --null -T - -cz |
   rc=$?
   grep -E "^(Ran|OK|FAILED|FAIL:|ERROR:)" /tmp/tests || tail -20 /tmp/tests
   [ "$rc" -eq 0 ] || bad=1
+  # last: it makes accounts and changes sudo'"'"'s files, which the tests above must not meet
+  echo "== sudo by code (hb harden admins), through this box'"'"'s own sudo and PAM"
+  tests/sudo-e2e.sh || { echo "FAILED: sudo by code"; bad=1; }
   exit "$bad"'

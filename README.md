@@ -87,6 +87,6 @@ runs and the dnf package it comes in, sorted into three kinds:
 - Defaults never change anything; only what `hb.toml` lists gets touched.
 - `hooks/` holds what other programs call (mdadm, smartd); `units/` the systemd units.
 
-Tests: `python3 -B -m unittest discover -s tests`; on Amazon Linux 2023's userland: `tests/al2023.sh` (docker or podman)
+Tests: `python3 -B -m unittest discover -s tests`; on Amazon Linux 2023's and Ubuntu 26.04's userland: `tests/al2023.sh`, `tests/ubuntu.sh` (docker or podman), which also have hb harden make an admin who answers the real sudo with a code (sudo-rs and classic sudo on Ubuntu)
 
 MIT licensed, see [LICENSE](LICENSE).

@@ -253,7 +253,9 @@ class HardenTest(unittest.TestCase):
 # group is its "primary", else its own; group ids are stable hashes of the names). visudo refuses a
 # file that says BROKEN, or every single file while {d}/visudo-refuses-files exists; sudo -l -U reads
 # the sudoers files as sudo does (in name order, skipping names with a dot; later Defaults print
-# later); hb-totp ready says yes for users with a file in {d}/enrolled.
+# later); hb-totp ready says yes for users with a file in {d}/enrolled. While {d}/sudo-rs exists the
+# box's sudo is sudo-rs: sudo --version says so, visudo refuses timestamp_type and passprompt, and
+# sudo -l -U skips those lines (saying so on stderr) and lists the commands only.
 ACCOUNTS = """#!/usr/bin/env python3
 import json, os, re, shutil, sys, zlib
 d = {d!r}
@@ -265,6 +267,7 @@ def save(): json.dump(db, open(d + "/db.json", "w"))
 U, G = db["users"], db["groups"]
 def gid(g): return 2000 + zlib.crc32(g.encode()) % 50000
 def primary(u): return U[u].get("primary", u)
+RS = os.path.exists(d + "/sudo-rs")                    # this box's sudo is sudo-rs
 def pw(u): return f"{{u}}:x:1000:{{gid(primary(u))}}::/home/{{u}}:{{U[u]['shell']}}"
 if me == "getent":
     kind, name = (a + [None])[:2]
@@ -315,7 +318,10 @@ elif me == "visudo":
     if "-cqf" in a and os.path.exists(d + "/visudo-refuses-files"): sys.exit(1)
     files = [a[a.index("-cqf") + 1]] if "-cqf" in a else [os.environ["HB_SUDOERS"]] + [
         os.path.join(os.environ["HB_SUDOERS_DIR"], f) for f in os.listdir(os.environ["HB_SUDOERS_DIR"])]
-    sys.exit(1 if any("BROKEN" in open(f).read() for f in files if os.path.isfile(f)) else 0)
+    bad = ["BROKEN"] + (["timestamp_type", "passprompt"] if RS else [])     # sudo-rs's visudo: unknown settings
+    sys.exit(1 if any(b in open(f).read() for f in files if os.path.isfile(f) for b in bad) else 0)
+elif me == "sudo" and a == ["--version"]:
+    print("sudo-rs 0.2.13-0ubuntu1.2" if RS else "Sudo version 1.9.17p2")
 elif me == "sudo":
     if a[:2] != ["-l", "-U"]: sys.exit(1)
     u = a[2]
@@ -333,6 +339,8 @@ elif me == "sudo":
         for line in open(f).read().splitlines():
             line = line.strip()
             if not line or line.startswith("#"): continue
+            if RS and re.search(r"timestamp_type|passprompt", line):   # sudo-rs skips the line, and says so
+                print(f"{{f}}: unknown setting\\n{{line}}", file=sys.stderr); continue
             if re.match(r"Defaults[>!]", line):
                 bound.append(line); continue
             m = re.match(r"Defaults(?::(\\S+))?\\s+(.*)", line)
@@ -342,8 +350,9 @@ elif me == "sudo":
             if line.startswith("Cmnd_Alias"): continue
             who, rest = line.split(None, 1)
             if applies(who): cmds.append(rest.split("=", 1)[1].strip())
-    print(f"Matching Defaults entries for {{u}} on box:\\n    " + ", ".join(defaults) + "\\n")
-    if bound:
+    if not RS:                                          # sudo-rs lists the commands only
+        print(f"Matching Defaults entries for {{u}} on box:\\n    " + ", ".join(defaults) + "\\n")
+    if bound and not RS:
         print(f"Runas and Command-specific defaults for {{u}}:\\n" + "\\n".join("    " + b for b in bound) + "\\n")
     print(f"User {{u}} {{may}} on box:\\n" + "\\n".join("    " + c for c in cmds))
 elif me == "hb-totp":
@@ -357,6 +366,15 @@ session    optional     pam_keyinit.so revoke
 session    required     pam_limits.so
 session    include      system-auth
 """
+# /etc/pam.d/sudo and sudo-i as Ubuntu 26.04 ships them: each includes common-auth itself
+PAM_SUDO_DEBIAN = """#%PAM-1.0
+session    required   pam_limits.so
+session    required   pam_env.so readenv=1 user_readenv=0
+@include common-auth
+@include common-account
+@include common-session-noninteractive
+"""
+PAM_SUDO_I_DEBIAN = PAM_SUDO_DEBIAN.replace("common-session-noninteractive", "common-session")
 # /etc/pam.d/sudo-i as Fedora and AL2023 ship it
 PAM_SUDO_I = """#%PAM-1.0
 auth       include      sudo
@@ -716,15 +734,84 @@ class AdminsTest(Accounts):
 
     def test_sudo_i_has_to_reach_the_gate(self):
         # Codex round 3: sudo -i asks with its own service, whatever the Defaults say
-        for text in ("auth include system-auth\n", "auth sufficient pam_unix.so\n" + PAM_SUDO_I, ""):
+        for text in ("auth sufficient pam_unix.so\n" + PAM_SUDO_I, ""):
             with self.subTest(text):
                 self.write(self.pam_i, text)
                 r = self.tool("apply", "--yes")
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
-                self.assertIn("(what sudo -i asks with) authenticates other than by 'auth include sudo' alone", self.line("admins"))
+                self.assertIn("(what sudo -i asks with) neither includes sudo's file alone nor can take hb's lines",
+                              self.line("admins"))
                 self.assertEqual(self.pam_text(), PAM_SUDO)
         os.unlink(self.pam_i)
         self.assertIn("which sudo -i uses", self.line("admins"))
+
+    def test_on_debian_sudo_i_gets_the_lines_too(self):
+        # Ubuntu's sudo-i includes common-auth itself, not sudo's file: the gate goes in both
+        self.write(self.pam, PAM_SUDO_DEBIAN)
+        self.write(self.pam_i, PAM_SUDO_I_DEBIAN)
+        self.assertIn(f"sudo to ask hb-admins's members for their code ({self.pam}); sudo -i to ask them too ({self.pam_i})",
+                      self.line("admins"))
+        self.tool("apply", "--yes")
+        for path in (self.pam, self.pam_i):
+            with open(path) as f:
+                text = f.read()
+            self.assertIn(f"pam_exec.so quiet expose_authtok {self.totp} verify\n@include common-auth\n", text, path)
+        backups = [f for p, _, fs in os.walk(f"{self.d}/state/backup") for f in fs]
+        self.assertIn("pam-sudo-i", backups)
+        open(f"{self.d}/enrolled/alice", "w").close()
+        self.assertTrue(self.line("admins").startswith("ok    admins "), self.line("admins"))
+
+    def test_sudo_rs_keeps_sudo_open_per_terminal_only(self):
+        # Ubuntu 26.04's sudo: no timestamp_type (so no sharing across sessions), no passprompt
+        open(f"{self.d}/sudo-rs", "w").close()
+        r = self.tool("apply", "--yes")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("harden.admin_sudo_shared is true, but this box's sudo is sudo-rs, which keeps sudo open only in "
+                      "the terminal the code was typed in: set admin_sudo_shared = false, or switch to classic sudo "
+                      "(update-alternatives --set sudo /usr/bin/sudo.ws)", self.line("admins"))
+        self.assertEqual(self.pam_text(), PAM_SUDO)
+        self.assertFalse(os.path.exists(f"{self.sudoers_d}/10-hb-admins"))
+        self.config('admins = ["alice"]', 'admin_sudo_minutes = 0')        # asked every time: nothing to share
+        self.assertIn("todo  admins ", self.line("admins"))
+        self.config('admins = ["alice"]', 'admin_sudo_shared = false')
+        r = self.tool("apply", "--yes")
+        self.assertEqual(self.rule(), (
+            "# Managed by hb harden (harden.admins); changes made here are overwritten.\n"
+            f"# Members of hb-admins answer sudo with their code (hb totp, through {self.pam}). After one,\n"
+            "# sudo asks again once 60 minutes pass without a sudo, in the terminal it was typed in (sudo -K: at once) "
+            "(sudo-rs: its prompt says Password).\n"
+            "Defaults:%hb-admins timestamp_timeout=60\n"
+            "%hb-admins ALL=(ALL) ALL\n"), r.stdout + r.stderr)
+        open(f"{self.d}/enrolled/alice", "w").close()
+        self.assertEqual(self.line("admins"), "ok    admins         alice: in hb-admins; sudo takes their code, then stays "
+                         "open 60 idle minutes in that terminal")
+
+    def test_a_switch_between_sudo_and_sudo_rs_rewrites_the_rule(self):
+        self.config('admins = ["alice"]', 'admin_sudo_shared = false')
+        open(f"{self.d}/enrolled/alice", "w").close()
+        self.tool("apply", "--yes")
+        self.assertIn("timestamp_type=tty", self.rule())
+        open(f"{self.d}/sudo-rs", "w").close()                           # update-alternatives --set sudo .../sudo-rs
+        self.assertIn(f"todo  admins         the sudo rule ({self.sudoers_d}/10-hb-admins)", self.line("admins"))
+        self.tool("apply", "--yes")
+        self.assertIn("Defaults:%hb-admins timestamp_timeout=60\n", self.rule())
+        self.assertTrue(self.line("admins").startswith("ok    admins "), self.line("admins"))
+        os.unlink(f"{self.d}/sudo-rs")                                    # and back
+        self.assertIn("todo  admins         the sudo rule", self.line("admins"))
+
+    def test_sudo_rs_settings_are_judged_from_the_files(self):
+        # sudo-rs's sudo -l lists no Defaults, and warns on stderr about lines it can't read
+        open(f"{self.d}/sudo-rs", "w").close()
+        open(f"{self.d}/enrolled/alice", "w").close()
+        self.config('admins = ["alice"]', 'admin_sudo_shared = false')
+        self.tool("apply", "--yes")
+        self.assertTrue(self.line("admins").startswith("ok    admins "), self.line("admins"))
+        self.write(f"{self.sudoers_d}/50-other", "Defaults timestamp_type=global, timestamp_timeout=600\n")
+        self.assertIn("sudo settings outside hb's rule could undo its gate", self.line("admins"))
+        self.write(f"{self.sudoers_d}/50-other", "alice ALL=(ALL) NOPASSWD: ALL\n")
+        self.assertIn("would apply to them", self.line("admins"))
+        os.unlink(f"{self.sudoers_d}/50-other")
+        self.assertTrue(self.line("admins").startswith("ok    admins "), self.line("admins"))
 
     def test_sudos_listing_is_read_in_c(self):
         # Codex round 3: a translated heading hid the commands
@@ -792,7 +879,8 @@ class AdminsTest(Accounts):
                 self.assertEqual(self.pam_text(), PAM_SUDO)
                 self.assertFalse(os.path.exists(f"{self.sudoers_d}/10-hb-admins"))
                 self.assertNotIn("alice", self.read_db()["users"])
-        for pam, want in (("@include common-auth\n", "exactly one 'auth include system-auth'"),
+        for pam, want in (("@include common-auth\nauth include system-auth\n", "exactly one password step"),
+                          ("account include system-auth\n", "exactly one password step"),
                           ("auth sufficient pam_unix.so\n" + PAM_SUDO, "an auth line comes before"),
                           ("AUTH sufficient pam_unix.so\n" + PAM_SUDO, "an auth line comes before")):
             self.write(self.pam, pam)

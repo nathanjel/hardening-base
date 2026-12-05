@@ -21,8 +21,10 @@ What it manages:
                                    with ssh.forwarding = false, no forwarding
                                    of any kind (agent, TCP, X11, sockets)
   /etc/pam.d/sshd                  with ssh.codes, the code check takes the place
-                                   of Fedora's password step, and nothing in the
-                                   auth stack may come before it (the check fails)
+                                   of the password step (Fedora's and AL2023's
+                                   substack password-auth, Debian's and Ubuntu's
+                                   @include common-auth), and nothing in the auth
+                                   stack may come before it (the check fails)
 
 The drop-in also switches off every other way sshd can accept a key: a key
 command, principals, certificate authorities, host-based login. sshd keeps the
@@ -83,7 +85,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, guard, report, sudocheck, sudopam, util  # noqa: E402
+from hbkit import config, distro, guard, report, sudocheck, sudopam, util  # noqa: E402
 
 KEYDIR = "/etc/ssh/authorized_keys"
 SSHD_CONFIG = "/etc/ssh/sshd_config"
@@ -96,12 +98,14 @@ GUARD = guard.Guard("ssh")
 USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 KEY_TYPES = ("ssh-ed25519", "sk-ssh-ed25519@openssh.com", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384",
              "ecdsa-sha2-nistp521", "sk-ecdsa-sha2-nistp256@openssh.com", "ssh-rsa")
-PAM_STOCK_RE = re.compile(r"^auth\s+substack\s+password-auth\s*$")
+# the password step the code check takes the place of, as each family ships it; without codes the
+# family's goes back
+PAM_STOCK_RE = re.compile(r"^(auth\s+substack\s+password-auth|@include\s+common-auth)\s*$")
+PAM_STOCKS = {distro.REDHAT: "auth       substack     password-auth", distro.DEBIAN: "@include common-auth"}
 PAM_HB_RE = re.compile(r"^auth\s+(requisite|required|\[success=ok\s+default=die\])\s+pam_exec\.so\s+quiet\s+expose_authtok"
                        r"\s+\S+/hb-totp\s+verify\s*$")
 PAM_PERMIT_RE = re.compile(r"^auth\s+required\s+pam_permit\.so\s*$")
 PAM_NOTE = "# hb-ssh: "
-PAM_STOCK = "auth       substack     password-auth"
 HEADER = "# Managed by hb-ssh from hb.toml [ssh]; changes made here are overwritten."
 
 
@@ -109,8 +113,13 @@ def totp_path():
     return os.path.join(util.HB_ROOT, "tools", "hb-totp")
 
 
+def pam_stock():
+    """The password step this box's family ships in /etc/pam.d/sshd: what hb puts back."""
+    return PAM_STOCKS.get(distro.family(), PAM_STOCKS[distro.REDHAT])
+
+
 def pam_hb_lines():
-    """The code check, in place of Fedora's password step.
+    """The code check, in place of the password step.
 
     After a keyboard-interactive login sshd calls pam_setcred and drops the
     session if it fails. sshd authenticates in a forked child, so the parent's
@@ -303,15 +312,18 @@ def pam_want(text, codes):
     stock = [i for i, l in enumerate(lines) if PAM_STOCK_RE.match(l)]
     ours = [i for i, l in enumerate(lines) if PAM_HB_RE.match(l)]
     if len(stock) + len(ours) != 1:
-        return None, (f"{PAM} doesn't have exactly one '{PAM_STOCK}' line (or hb's in its place); "
-                      "edit it by hand")
+        return None, (f"{PAM} doesn't have exactly one password step, 'auth substack password-auth' or "
+                      "'@include common-auth' (or hb's code check in its place); edit it by hand")
     start = end = (stock + ours)[0]
     if ours:   # hb's block: its note, the code line, pam_permit (older versions wrote the code line alone)
         if start > 0 and lines[start - 1].startswith(PAM_NOTE):
             start -= 1
         if end + 1 < len(lines) and PAM_PERMIT_RE.match(lines[end + 1]):
             end += 1
-    lines[start:end + 1] = pam_hb_lines() if codes else [PAM_STOCK]
+    if codes:
+        lines[start:end + 1] = pam_hb_lines()
+    elif ours:
+        lines[start:end + 1] = [pam_stock()]
     if codes:
         before = [l.strip() for l in lines[:start] if sudopam.AUTH_RE.match(l.strip())]
         if before:
@@ -657,8 +669,8 @@ def survey(cfg):
         if err:
             out["errors"].append(err)
         elif pam_new != pam_have:
-            ch = ["the code check takes the place of Fedora's password step" if s["codes"]
-                  else "Fedora's password step comes back in place of the code check"]
+            ch = ["the code check takes the place of the password step" if s["codes"]
+                  else "the password step comes back in place of the code check"]
             out["files"].append((PAM, pam_have, pam_new, 0o644, ch))
     bad = unsafe_tree() if s["codes"] or rep else None
     if bad and s["codes"]:
