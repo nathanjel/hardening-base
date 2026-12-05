@@ -250,6 +250,7 @@ DEFAULTS = {
         "allow": ["/boot/efi", "/boot/efi/*"],   # globs: files known to differ (vfat keeps no modes)
         "config_files": False,  # true: changed config files count too (hb inventory notes them already)
         "sums": [],             # lists of SHA-256 hashes (sha256sum's format, full paths) for files no package has
+        "system_allow": [],     # globs: files and folders in system folders known to be open to others
     },
     "secrets": {
         "enabled": False,

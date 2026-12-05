@@ -63,6 +63,19 @@ def modes_command(db, path):
     return {"rpm": ["rpm", "-qf", "--qf", "[%{FILEMODES} %{FILENAMES}\n]", path]}.get(db)
 
 
+def owners_command(db):
+    """The command that lists every installed package's files, one per line: the path, the owner,
+    the group and the mode (decimal, with its type bits) it was packaged with, tab-separated. None
+    where the database keeps no owners or modes (dpkg: a package's are in its .deb alone)."""
+    return {"rpm": ["rpm", "-qa", "--qf", "[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\t%{FILEMODES}\n]"]}.get(db)
+
+
+def db_folders(db):
+    """Where the package database lives (Fedora's rpm: /usr/lib/sysimage/rpm, with /var/lib/rpm a
+    link to it; Amazon Linux 2023's: /var/lib/rpm itself)."""
+    return {"rpm": ("/usr/lib/sysimage/rpm", "/var/lib/rpm"), "dpkg": ("/var/lib/dpkg",)}.get(db, ())
+
+
 def list_command(db):
     """The command that lists the installed packages with their versions, one per line."""
     return {"rpm": ["rpm", "-qa"], "dpkg": ["dpkg-query", "-W", "-f", "${Package} ${Version} ${Architecture}\n"]}.get(db)
@@ -118,6 +131,22 @@ def manual_packages_command(fam):
 def repos_command(fam):
     """Lists the package sources in use."""
     return {REDHAT: ["dnf", "repolist", "--enabled"], DEBIAN: ["apt-cache", "policy"]}.get(fam)
+
+
+# What a family's packages make someone else's, or open to a group, in the system folders on
+# purpose, where its package database keeps no owners or modes (dpkg's doesn't; rpm's does, and
+# hb integrity asks it instead): passed only exactly so. (globs, owner, group, mode, a folder?,
+# its group must have no one in it)
+SHIPPED_OPEN = {
+    DEBIAN: (
+        (("/usr/bin/at",), "daemon", "daemon", 0o6755, False, False),                # at: setuid daemon
+        (("/usr/lib/mysql/plugin/auth_pam_tool_dir",), "mysql", "root", 0o700, True, False),  # MariaDB's PAM helper
+        (("/etc/landscape",), "root", "landscape", 0o775, True, False),              # Ubuntu's landscape-common
+        # policy: a folder a package makes in /usr/local is root:staff 2775 (staff's members could
+        # put programs ahead of /usr/bin in root's PATH, so no one should be in it)
+        (("/usr/local", "/usr/local/*"), "root", "staff", 0o2775, True, True),
+    ),
+}
 
 
 # --- dpkg: files the box keeps out on purpose ----------------------------------------------

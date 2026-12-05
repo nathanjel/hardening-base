@@ -69,6 +69,14 @@ class ParseTest(unittest.TestCase):
 class ScanTest(unittest.TestCase):
     def setUp(self):
         temp_state(self)
+        # the system folders: a stand-in / with nothing in it (SystemTest fills one), the tester's
+        # own uid counted as root's
+        for name in ("ROOT_UIDS",):
+            self.addCleanup(setattr, integ.sudocheck, name, getattr(integ.sudocheck, name))
+        integ.sudocheck.ROOT_UIDS = frozenset({0, os.getuid()})
+        self.addCleanup(setattr, integ, "SYSTEM_TOP", integ.SYSTEM_TOP)
+        integ.SYSTEM_TOP = self.top = tempfile.mkdtemp()
+        os.chmod(self.top, 0o755)
         self.calls, self.busy_for, self.out, self.rc, self.lists, self.changes = [], 0, RPM, 1, 0, False
         self.packaged, self.now = {}, {}
         self.addCleanup(setattr, integ, "mode_now", integ.mode_now)
@@ -76,8 +84,11 @@ class ScanTest(unittest.TestCase):
         for name, value in (("busy", lambda: "dnf" if self.consume() else None),):
             self.addCleanup(setattr, integ, name, getattr(integ, name))
             setattr(integ, name, value)
-        self.addCleanup(setattr, integ.distro, "package_db", integ.distro.package_db)
+        for name in ("package_db", "family", "SHIPPED_OPEN"):
+            self.addCleanup(setattr, integ.distro, name, getattr(integ.distro, name))
         integ.distro.package_db = lambda: "rpm"
+        integ.distro.family = lambda: distro.REDHAT
+        self.recorded = ""                                # rpm's record of its files' owners and modes
         self.addCleanup(setattr, integ.time, "sleep", integ.time.sleep)
         integ.time.sleep = lambda s: None
 
@@ -93,6 +104,9 @@ class ScanTest(unittest.TestCase):
         integ.subprocess.run = run
 
         def urun(*cmd, **kw):
+            if list(cmd) == distro.owners_command("rpm"):
+                self.calls.append(list(cmd))
+                return 0, self.recorded, ""
             if cmd[:4] == ("rpm", "-qf", "--qf", "[%{FILEMODES} %{FILENAMES}\n]"):
                 return 0, "".join(f"{0o40000 | m} {p}\n" for p, m in self.packaged.items()) + "16877 /other\n", ""
             if cmd[:2] == ("rpm", "-qf"):
@@ -134,7 +148,8 @@ class ScanTest(unittest.TestCase):
         c["integrity"]["allow"].append("/usr/share/locale/*")
         rc, line = integ.verdict(c)
         self.assertEqual(rc, 0, line)
-        self.assertRegex(line, r"^ok: every program and library as installed \(checked \d\d \w{3}, 3 packages\)$")
+        self.assertRegex(line, r"^ok: every program and library as installed, system folders root's alone "
+                               r"\(checked \d\d \w{3}, 3 packages\)$")
 
     def test_what_dpkg_was_told_to_leave_out_isnt_missing(self):
         # Ubuntu's minimized images (docker's, the cloud's minimal) keep man pages and docs out
@@ -277,7 +292,7 @@ class SumsTest(unittest.TestCase):
         self.assertEqual(rc, 0, line)
         self.assertEqual((r["listed"], list(r["sums"])), (2, [self.list]))
         self.assertIn("2 listed files", line)
-        self.assertIn("and every listed file as its list says", "\n".join(rep))
+        self.assertIn(", every listed file as its list says, and every system folder", "\n".join(rep))
 
     def test_a_changed_program_fails(self):
         self.put("buildctl", b"something else\n")
@@ -398,6 +413,148 @@ class SumsTest(unittest.TestCase):
     def test_settings(self):
         self.assertIn("integrity.sums must be a list of full paths", integ.settings_problem(cfg(sums=["bin.sha256"])))
         self.assertIsNone(integ.settings_problem(cfg(sums=[self.list])))
+
+
+class SystemTest(unittest.TestCase):
+    """System folders root's alone, walked in a stand-in / whose files are the tester's, who counts as
+    root here (rpm faked as clean)."""
+    consume = ScanTest.consume
+
+    def setUp(self):
+        ScanTest.setUp(self)
+        self.out, self.rc = "", 0
+        for d in ("etc/apache2", "etc/cron.d", "usr/bin", "usr/local/share/fonts", "boot/efi", "var/lib/dpkg/info",
+                  "var/lib/rpm", "root", "opt/app"):
+            os.makedirs(self.p(d))
+        for f in ("etc/passwd", "usr/bin/tool", "var/lib/dpkg/info/x.postinst", "var/lib/rpm/rpmdb.sqlite"):
+            with open(self.p(f), "w") as fh:
+                fh.write("x\n")
+        for folder, dirs, files in os.walk(self.top):
+            os.chmod(folder, 0o755)
+            for f in files:
+                os.chmod(os.path.join(folder, f), 0o644)
+        os.chmod(self.p("root"), 0o700)
+        os.symlink("usr/bin", self.p("bin"))                     # a merged /usr: walked as /usr's
+        self.me, self.group = integ.sudocheck.name_of(uid=os.getuid()), integ.sudocheck.name_of(gid=os.getgid())
+        for name in ("SYSTEM_AT_MOST", "nobody_in"):
+            self.addCleanup(setattr, integ, name, getattr(integ, name))
+
+    def p(self, rel):
+        return os.path.join(self.top, rel)
+
+    def scan(self, **keys):
+        c = cfg(**keys)
+        rc = integ.do_scan(c, quiet=True)
+        st = util.read_json(integ.state_path(), {})
+        return rc, integ.verdict(c)[1], st["good"], integ.report(st["good"], st.get("prev"), c)
+
+    def test_root_s_alone_passes(self):
+        rc, line, r, lines = self.scan()
+        self.assertEqual(rc, 0, line)
+        self.assertTrue(line.startswith("ok: every program and library as installed, system folders root's alone ("), line)
+        # /, /var, /var/lib, /root; then /etc, /usr, /boot and rpm's /var/lib/rpm whole; not /opt,
+        # nor dpkg's folder on an rpm box
+        self.assertEqual(r["system"], {"entries": 18, "more": 0})
+        self.assertIn("and every system folder and file root's alone", lines[1])
+        self.assertNotIn(distro.owners_command("rpm"), self.calls)   # nothing to ask rpm about
+
+    def test_a_group_or_anyone_that_can_write_fails_sticky_or_not(self):
+        if os.getgid() == 0:
+            self.skipTest("the tester's group is root's")
+        os.chmod(self.p("etc/apache2"), 0o775)
+        os.chmod(self.p("etc/cron.d"), 0o1757)                   # sticky: anyone still adds a cron job
+        os.chmod(self.p("usr/bin/tool"), 0o646)
+        rc, line, r, lines = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertIn(f"fail: not root's alone: /etc/apache2 can be written by group {self.group}, /etc/cron.d can "
+                      "be written by anyone, /usr/bin/tool can be written by anyone (checked ", line)
+        self.assertIn("FAIL  /etc/cron.d", lines)
+        self.assertIn("      can be written by anyone (a system folder: root's alone)", lines)
+        self.assertIn("      can be written by anyone (a system file: root's alone)", lines)
+
+    def test_someone_else_s_and_the_first_ones_kept(self):
+        integ.sudocheck.ROOT_UIDS = frozenset({0})               # now every file here is someone else's
+        integ.SYSTEM_AT_MOST = 5
+        rc, line, r, lines = self.scan()
+        self.assertEqual((rc, r["system"]), (2, {"entries": 18, "more": 13}))
+        # the folders on the way come first, then /etc
+        self.assertEqual([f["path"] for f in r["findings"]], ["/", "/etc", "/root", "/var", "/var/lib"])
+        self.assertIn(f"fail: not root's alone: / is {self.me}'s, /etc is {self.me}'s, /root is {self.me}'s "
+                      "and 15 more (", line)
+        self.assertIn("FAIL  and 13 more in system folders that aren't root's alone (the first 5 are kept)", lines)
+        rc, line, r, lines = self.scan(system_allow=["/*", "/"])  # the ones kept, allowed: the rest still fail
+        self.assertEqual(rc, 2)
+        self.assertIn("fail: 13 files and folders in system folders aren't root's alone (", line)
+        self.assertIn("allowed (integrity.system_allow): 5", lines)
+
+    def test_debians_list_passes_only_exactly_as_shipped_and_only_there(self):
+        distro.SHIPPED_OPEN = {distro.DEBIAN: ((("/etc/apache2",), self.me, self.group, 0o775, True, False),
+                                               (("/usr/local", "/usr/local/*"), self.me, self.group, 0o2775, True, True))}
+        os.chmod(self.p("etc/apache2"), 0o775)
+        os.chmod(self.p("usr/local/share/fonts"), 0o2775)
+        r = self.scan()[2]                                        # a Red Hat box: rpm's record decides, not Debian's list
+        self.assertEqual([f["path"] for f in r["findings"]], ["/etc/apache2", "/usr/local/share/fonts"])
+        integ.distro.package_db, integ.distro.family = (lambda: "dpkg"), (lambda: distro.DEBIAN)
+        rc, line, r, _ = self.scan()
+        self.assertEqual([f["path"] for f in r["findings"]], ["/usr/local/share/fonts"])   # its group has the tester
+        integ.nobody_in = lambda gid: True
+        self.assertEqual(self.scan()[0], 0)
+        os.chmod(self.p("etc/apache2"), 0o777)
+        self.assertEqual([f["path"] for f in self.scan()[2]["findings"]], ["/etc/apache2"])
+
+    def test_rpms_record_decides_on_red_hat(self):
+        os.chmod(self.p("etc/apache2"), 0o775)
+        self.assertEqual(self.scan()[0], 2)
+        self.recorded = f"/etc/passwd\troot\troot\t{0o100644}\n/etc/apache2\t{self.me}\t{self.group}\t{0o40775}\n"
+        self.assertEqual(self.scan()[0], 0)                       # as its package made it
+        for other in (0o40755, 0o100775):                         # another mode, or packaged as a file
+            self.recorded = f"/etc/apache2\t{self.me}\t{self.group}\t{other}\n"
+            self.assertEqual([f["path"] for f in self.scan()[2]["findings"]], ["/etc/apache2"])
+        self.recorded = f"/etc/apache2\t{self.me}\t{self.group}\t{0o40775}\n"
+        integ.distro.package_db = lambda: "dpkg"                  # dpkg keeps no record to ask
+        self.assertEqual([f["path"] for f in self.scan()[2]["findings"]], ["/etc/apache2"])
+
+    def test_the_package_database_is_walked_where_the_box_keeps_it(self):
+        os.chmod(self.p("var/lib/dpkg/info"), 0o777)
+        os.chmod(self.p("var/lib/rpm"), 0o777)
+        self.assertEqual([f["path"] for f in self.scan()[2]["findings"]], ["/var/lib/rpm"])        # Amazon Linux
+        integ.distro.package_db, integ.distro.family = (lambda: "dpkg"), (lambda: distro.DEBIAN)
+        self.assertEqual([f["path"] for f in self.scan()[2]["findings"]], ["/var/lib/dpkg/info"])  # Debian, Ubuntu
+        integ.distro.package_db, integ.distro.family = (lambda: "rpm"), (lambda: distro.REDHAT)
+        shutil.rmtree(self.p("var/lib/rpm"))                       # Fedora: in /usr, /var/lib/rpm a link to it
+        os.makedirs(self.p("usr/lib/sysimage/rpm"), mode=0o777)
+        os.chmod(self.p("usr/lib/sysimage/rpm"), 0o777)
+        os.symlink("../../usr/lib/sysimage/rpm", self.p("var/lib/rpm"))
+        rc, line, r, _ = self.scan()
+        self.assertEqual([f["path"] for f in r["findings"]], ["/usr/lib/sysimage/rpm"])
+        self.assertEqual(r["system"]["entries"], 19)               # /usr/lib, sysimage, rpm: walked once
+
+    def test_a_group_with_someone_in_it(self):
+        self.assertFalse(integ.nobody_in(os.getgid()))           # the tester's own group
+        self.assertFalse(integ.nobody_in(2 ** 31 - 3))           # a group no one knows: can't tell
+
+    def test_allow_doesnt_quiet_a_system_folder_system_allow_does(self):
+        os.chmod(self.p("boot/efi"), 0o777)                      # integrity.allow names /boot/efi by default
+        rc, line, _, _ = self.scan()
+        self.assertEqual(rc, 2)
+        self.assertIn("/boot/efi can be written by anyone", line)
+        rc, line, _, lines = self.scan(system_allow=["/boot/efi"])
+        self.assertEqual(rc, 0, line)
+        self.assertIn("allowed (integrity.system_allow): 1", lines)
+
+    def test_what_is_walked(self):
+        with open(self.p("root/.bashrc"), "w") as f:            # /root alone, not what it holds
+            f.write("x\n")
+        os.chmod(self.p("root/.bashrc"), 0o666)
+        os.chmod(self.p("opt/app"), 0o777)                        # /opt isn't a system folder
+        os.symlink(self.p("opt/app"), self.p("etc/app"))          # a link isn't followed
+        self.assertEqual(self.scan()[0], 0)
+        os.chmod(self.p("root"), 0o777)
+        self.assertEqual([f["path"] for f in self.scan()[2]["findings"]], ["/root"])
+
+    def test_settings(self):
+        self.assertIn("integrity.system_allow must be a list of full paths (globs)",
+                      integ.settings_problem(cfg(system_allow=["boot/efi"])))
 
 
 class DistroTest(unittest.TestCase):

@@ -34,12 +34,33 @@ its hash together). hb reads only through paths that are: a list, file or folder
 could change fails, and isn't read. A list that changed since the check before warns once: the
 programs were upgraded, or someone rewrote it.
 
-Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too), sums.
+System folders must be root's alone: /, /var, /var/lib and /root themselves, and everything in
+/etc, /usr, /boot and the package database (/var/lib/dpkg; rpm's /var/lib/rpm on Amazon Linux,
+/usr/lib/sysimage/rpm on Fedora), and in /bin, /sbin and /lib* where they are folders rather than
+links into /usr. Root reads its settings and runs its programs from them, so a folder or file there
+that another account owns, that another group or anyone can write to (a sticky bit doesn't help:
+one new file in /etc/cron.d is enough), or that has an access ACL, fails: a web server's account
+that owns /etc can replace any file in it. Links aren't followed. What a package makes that way on
+purpose passes when it is exactly so, and that is where the families differ. rpm records each
+file's owner, group and mode: what matches an installed package's record passes (rpm -Va reports
+what doesn't; Fedora's and Amazon Linux's own packages make nothing in these folders open to
+others). dpkg records neither, and dpkg --verify looks at content only, so on Debian and Ubuntu
+this is the only check of them, and hbkit.distro's SHIPPED_OPEN lists what Debian's and Ubuntu's
+packages make so: /usr/bin/at, setuid daemon; MariaDB's PAM helper folder, mysql's; Ubuntu's
+/etc/landscape, which its client's group writes; root:staff 2775 folders in /usr/local, while
+staff has no one in it. integrity.system_allow (globs) names others known to be so;
+integrity.allow doesn't (its default, the EFI partition, would hide that anyone could write the
+boot loader). The first SYSTEM_AT_MOST are kept, the rest counted.
+
+Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too), sums,
+system_allow.
 """
 import datetime
 import fnmatch
+import grp
 import hashlib
 import os
+import pwd
 import re
 import stat
 import subprocess
@@ -64,6 +85,13 @@ SCAN_WARN_DAYS = 2
 OWNERS_AT_MOST = 60                        # findings whose package is looked up
 SUM_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](/.+)$")      # sha256sum's: the hash, a space, " " or "*", the path
 FAILS = ("changed", "unlisted", "unsafe", "bad list")         # the kinds of finding that fail; the others warn
+# where root reads its settings and runs its programs from: walked whole, with the package
+# database's folder (a tree that is a link, as /bin is on a merged /usr, isn't: its target is), and
+# the folders on the way, alone
+SYSTEM_TREES = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32")
+SYSTEM_FOLDERS = ("/", "/var", "/var/lib", "/root")
+SYSTEM_TOP = "/"                           # the tests' stand-in for /
+SYSTEM_AT_MOST = 100                       # findings kept; the rest are counted
 
 
 def settings_problem(cfg):
@@ -71,9 +99,9 @@ def settings_problem(cfg):
     for key in ("enabled", "config_files"):
         if not isinstance(i[key], bool):
             return f"integrity.{key} {i[key]!r} must be true or false"
-    for key in ("allow", "sums"):
+    for key in ("allow", "sums", "system_allow"):
         if not isinstance(i[key], list) or not all(isinstance(g, str) and g.startswith("/") for g in i[key]):
-            return f"integrity.{key} must be a list of full paths" + (" (globs)" if key == "allow" else "")
+            return f"integrity.{key} must be a list of full paths" + (" (globs)" if key != "sums" else "")
     return None
 
 
@@ -288,6 +316,113 @@ def check_list(lst, prev):
     return found, digests, len(want)
 
 
+def nobody_in(gid):
+    """No account has the group, as a member or as its own: no one but root acts with it."""
+    try:
+        members = grp.getgrgid(gid).gr_mem
+    except KeyError:
+        return False
+    return not members and not any(p.pw_gid == gid for p in pwd.getpwall())
+
+
+def shipped(fam, name, path, st):
+    """NAME (PATH, as under /) is one of what the family's packages make open on purpose
+    (distro.SHIPPED_OPEN), exactly so."""
+    for globs, user, group, mode, folder, empty in distro.SHIPPED_OPEN.get(fam, ()):
+        if any(fnmatch.fnmatchcase(name, g) for g in globs) and stat.S_ISDIR(st.st_mode) == folder \
+                and st.st_mode & 0o7777 == mode and sudocheck.name_of(uid=st.st_uid) == user \
+                and sudocheck.name_of(gid=st.st_gid) == group and not sudocheck.has_access_acl(path) \
+                and (not empty or nobody_in(st.st_gid)):
+            return True
+    return False
+
+
+def packaged_owners(db, names):
+    """{path: {(owner, group, mode with its type bits)}} as installed packages recorded them, for
+    the paths NAMES; {} where the database keeps none (dpkg), or with nothing to ask about."""
+    cmd = distro.owners_command(db)
+    if not cmd or not names:
+        return {}
+    rc, out, _ = util.run(*cmd, timeout=600)
+    got = {}
+    for line in out.splitlines() if rc == 0 else []:
+        path, user, group, mode = (line.split("\t") + ["", "", ""])[:4]
+        if path in names and mode.isdigit():
+            got.setdefault(path, set()).add((user, group, int(mode)))
+    return got
+
+
+def as_packaged(recorded, path, st):
+    """The node is exactly as an installed package recorded it (and has no ACL, which none records)."""
+    return any(sudocheck.name_of(uid=st.st_uid) == user and sudocheck.name_of(gid=st.st_gid) == group
+               and stat.S_IFMT(mode) == stat.S_IFMT(st.st_mode) and mode & 0o7777 == st.st_mode & 0o7777
+               for user, group, mode in recorded or ()) and not sudocheck.has_access_acl(path)
+
+
+def check_system(db, fam, top=None):
+    """(findings, entries looked at, findings past SYSTEM_AT_MOST) for the system folders: each
+    folder and file that someone besides root could change, as sudocheck judges a node (and a
+    sticky folder too), unless a package made it so (the database's record, or the family's
+    SHIPPED_OPEN where the database keeps none). Named as under /; sorted."""
+    top = top or SYSTEM_TOP
+    candidates, seen = [], 0
+
+    def look(path, st):
+        nonlocal seen
+        seen += 1
+        problems = sudocheck.node_problems(path, st, sticky_ok=False)
+        if problems:
+            rel = os.path.relpath(path, top)
+            candidates.append(("/" if rel == "." else "/" + rel, path, st, problems))
+
+    def node(rel):
+        p = os.path.join(top, rel.lstrip("/"))
+        try:
+            st = os.lstat(p)
+        except OSError:
+            return None, None
+        return (None, None) if stat.S_ISLNK(st.st_mode) else (p, st)
+
+    for folder in SYSTEM_FOLDERS:
+        p, st = node(folder)
+        if p:
+            look(p, st)
+    trees = SYSTEM_TREES + distro.db_folders(db)
+    for tree in [t for t in trees if not any(t.startswith(u + "/") for u in trees)]:   # Fedora's rpm is in /usr
+        p, st = node(tree)
+        if not p:
+            continue
+        look(p, st)
+        stack = [p] if stat.S_ISDIR(st.st_mode) else []
+        while stack:
+            try:
+                entries = list(os.scandir(stack.pop()))
+            except OSError:
+                continue                                  # gone meanwhile; root reads every folder
+            for e in entries:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                look(e.path, st)
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(e.path)
+    recorded = packaged_owners(db, {c[0] for c in candidates})
+    found, more = [], 0
+    for name, path, st, problems in candidates:
+        if shipped(fam, name, path, st) or as_packaged(recorded.get(name), path, st):
+            continue
+        if len(found) >= SYSTEM_AT_MOST:
+            more += 1
+            continue
+        f = finding(name, "unsafe", [p[len(path) + 1:] for p in problems], None)
+        f["system"] = "folder" if stat.S_ISDIR(st.st_mode) else "file"
+        found.append(f)
+    return sorted(found, key=lambda f: f["path"]), seen, more
+
+
 def scan(cfg, wait=WAIT_SECONDS, prev=None):
     """A result for the state file: {"ts", "db", "packages", "findings", "other"}, or {"ts",
     "skipped": why} when it couldn't run."""
@@ -314,6 +449,8 @@ def scan(cfg, wait=WAIT_SECONDS, prev=None):
     if p.returncode not in (0, 1):                   # 1: some file differs
         return {"ts": now, "skipped": f"{' '.join(distro.verify_command(db))}: exit {p.returncode}: "
                                       + (p.stderr.strip().splitlines() or [''])[-1][:160]}
+    # before the packages are listed again: an install meanwhile voids the walk too
+    system, entries, more = check_system(db, distro.family())
     after = installed(db)
     tool = busy()
     if tool or before != after:
@@ -332,6 +469,8 @@ def scan(cfg, wait=WAIT_SECONDS, prev=None):
     if cfg["integrity"]["sums"]:
         sums_found, r["sums"], r["listed"] = check_sums(cfg, prev)
         found += sums_found
+    found += system
+    r["system"] = {"entries": entries, "more": more}
     return r
 
 
@@ -340,8 +479,10 @@ def state_path():
 
 
 def allowed(f, cfg):
-    """integrity.allow quiets package files known to differ; a hash list's findings, never."""
-    return not f.get("list") and any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"]["allow"])
+    """integrity.allow quiets package files known to differ, integrity.system_allow system files
+    and folders known to be open to others; a hash list's findings, never."""
+    key = "system_allow" if f.get("system") else "allow"
+    return not f.get("list") and any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"][key])
 
 
 def counted(r, cfg):
@@ -353,6 +494,8 @@ def tighter(r, cfg):
 
 
 def described(f):
+    if f.get("system"):
+        return f"{'; '.join(f['what'])} (a system {f['system']}: root's alone)"
     if f["kind"] == "missing":
         return "missing" + (f"; listed in {f['list']}" if f.get("list") else "")
     if f.get("list"):
@@ -377,20 +520,28 @@ def report(r, prev, cfg):
     if "skipped" in r:
         return [f"{when(r['ts'])}: not checked: {r['skipped']}"]
     before = {f["path"] for f in (prev or {}).get("findings", [])}
+    system = r.get("system")
     lines = [f"checked {when(r['ts'])} with {r['db']}: {r.get('packages') or '?'} packages"
-             + (f", and {r['listed']} files in {len(r.get('sums') or {})} list(s)" if "listed" in r else "")]
+             + (f", {r['listed']} files in {len(r.get('sums') or {})} list(s)" if "listed" in r else "")
+             + (f", {system['entries']} files and folders in system folders" if system else "")]
     shown, notes = counted(r, cfg), tighter(r, cfg)
-    if not shown:
-        lines.append("every program and library as its package installed it"
-                     + (", and every listed file as its list says" if "listed" in r else ""))
+    if not shown and not (system or {}).get("more"):
+        said = ["every program and library as its package installed it"] \
+            + (["every listed file as its list says"] if "listed" in r else []) \
+            + (["every system folder and file root's alone"] if system else [])
+        lines.append(said[0] if len(said) == 1 else ", ".join(said[:-1]) + ", and " + said[-1])
     for level, f in [("FAIL" if f["kind"] in FAILS else "warn", f) for f in shown] + [("note", f) for f in notes]:
         lines.append(f"{level:<5} {f['path']}" + ("  (new)" if prev and f["path"] not in before else ""))
         lines.append(f"      {described(f)}" + ("; tighter, not counted" if level == "note" else "")
                      + (f"; package {f['package']}" if f.get("package") else "")
                      + ("; a config file" if f.get("config") else ""))
-    n_allowed = len([f for f in r.get("findings", []) if allowed(f, cfg)])
-    if n_allowed:
-        lines.append(f"allowed (integrity.allow): {n_allowed}")
+    if (system or {}).get("more"):
+        lines.append(f"FAIL  and {system['more']} more in system folders that aren't root's alone "
+                     f"(the first {SYSTEM_AT_MOST} are kept)")
+    for key, system_only in (("allow", False), ("system_allow", True)):
+        n_allowed = len([f for f in r.get("findings", []) if allowed(f, cfg) and bool(f.get("system")) == system_only])
+        if n_allowed:
+            lines.append(f"allowed (integrity.{key}): {n_allowed}")
     if r.get("other"):
         lines.append(f"not checked: {r['other']} (lines {r['db']} wrote that name no file, or a file it couldn't read)")
     return lines
@@ -415,21 +566,28 @@ def verdict(cfg, now=None):
     changed = [f for f in shown if f["kind"] in FAILS]
     missing = [f for f in shown if f["kind"] == "missing"]
     relisted = [f for f in shown if f["kind"] == "relisted"]
+    more = (good.get("system") or {}).get("more", 0)
     text = f"checked {when(good['ts'], '%d %b')}, {good.get('packages') or '?'} packages" \
         + (f", {good['listed']} listed files" if "listed" in good else "")
-    if changed:
+    if changed or more:
         first = changed[:3]
-        pkg = [f"{f['path']}" + (f" ({f['package']})" if f.get("package") else "") for f in first if not f.get("list")]
+        pkg = [f"{f['path']}" + (f" ({f['package']})" if f.get("package") else "")
+               for f in first if not f.get("list") and not f.get("system")]
         listed = [f"{f['path']} ({described(f)})" for f in first if f.get("list")]
-        parts = ([f"changed since installed: {', '.join(pkg)}"] if pkg else []) + listed
-        return 2, "fail: " + "; ".join(parts) + (f" and {len(changed) - 3} more" if len(changed) > 3 else "") \
-            + f" ({text}; sudo hb integrity)"
+        system = [f"{f['path']} {' and '.join(f['what'])}" for f in first if f.get("system")]
+        parts = ([f"changed since installed: {', '.join(pkg)}"] if pkg else []) + listed \
+            + ([f"not root's alone: {', '.join(system)}"] if system else [])
+        rest = len(changed) - len(first) + more
+        if not parts:                                    # the ones kept are allowed, those past them weren't kept
+            parts, rest = [f"{more} files and folders in system folders aren't root's alone"], 0
+        return 2, "fail: " + "; ".join(parts) + (f" and {rest} more" if rest else "") + f" ({text}; sudo hb integrity)"
     if missing:
         noun = "file" if any(f.get("list") for f in missing) else "package file"
         return 1, f"warn: {len(missing)} {noun}{'' if len(missing) == 1 else 's'} missing, e.g. {missing[0]['path']} ({text})"
     if relisted:
         return 1, f"warn: {relisted[0]['path']}: {relisted[0]['what'][0]}, its files match it ({text})"
-    return 0, f"ok: every program and library as installed ({text})"
+    return 0, "ok: every program and library as installed" \
+        + (", system folders root's alone" if "system" in good else "") + f" ({text})"
 
 
 def do_scan(cfg, quiet=False):
