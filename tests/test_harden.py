@@ -1051,6 +1051,22 @@ class NopasswdTest(Accounts):
         self.allow(f"svc ALL=(root) NOPASSWD: {self.helper}", "Defaults:svc !authenticate")
         self.assertIn("hb checks allowed rules of one form only", self.line("nopasswd"))
 
+    def test_a_rule_for_root_alone_grants_nothing(self):
+        # cloud-init on Ubuntu writes "root ALL=(ALL) NOPASSWD:ALL": sudo never asks root anyway
+        os.unlink(f"{self.sudoers_d}/90-cloud-init-users")
+        os.unlink(f"{self.sudoers_d}/svc")
+        for text in ("root ALL=(ALL) NOPASSWD:ALL", "#0 ALL=(ALL) NOPASSWD: ALL", "Defaults:root !authenticate"):
+            with self.subTest(text):
+                self.write(f"{self.sudoers_d}/90-cloud-init-users", text + "\n")
+                self.assertEqual(self.line("nopasswd"), "ok    nopasswd       no NOPASSWD rules beyond files listed for "
+                                                        "removal; 1 for root alone, whom sudo never asks")
+        for text in ("root,bob ALL=(ALL) NOPASSWD: ALL", "rootkit ALL=(ALL) NOPASSWD: ALL", "Defaults:root,bob !authenticate",
+                     "#00 ALL=(ALL) NOPASSWD: ALL"):
+            with self.subTest(text):                                       # someone else too: still theirs to review
+                self.write(f"{self.sudoers_d}/90-cloud-init-users", text + "\n")
+                self.assertIn(f"rules that skip the password: {self.sudoers_d}/90-cloud-init-users: {text}",
+                              self.line("nopasswd"))
+
     def test_sudoers_is_read_as_sudo_reads_it(self):
         # Codex round 6: "#1000" is a uid (not a comment), a backslash goes on in the next line,
         # a comment never does; the one-line grep missed the first three

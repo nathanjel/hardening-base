@@ -592,16 +592,19 @@ gate_and_rule() {
 # continued lines are read as sudo reads them), only in the form
 # lib/hbkit/sudocheck.py can read (USER HOST=(RUNAS) NOPASSWD: /full/path [args], ...: no
 # aliases, ALL, other tags or wildcards), and only while root alone can change each program it
-# runs, walked as written (links one hop at a time, ACLs refused).
+# runs, walked as written (links one hop at a time, ACLs refused). A rule for root alone
+# (root, #0, Defaults:root) grants nothing: sudo never asks root (cloud-init writes one).
+ROOT_RULE='^(Defaults:)?(root|#0)[[:space:]]'
 squash() { tr -s ' \t' '  ' <<< "$1" | sed -E 's/^ //; s/ $//'; }
 chk_nopasswd() {
-  local f n a ok hits=() allowed=0 bad=() out text
+  local f n a ok hits=() allowed=0 forroot=0 bad=() out text
   for f in "$SUDOERS" "$SUDOERS_DIR"/*; do
     [ -f "$f" ] || continue
     listed "$f" "${REMOVE_FILES[@]}" && continue
     text="$(sudoers_lines "$f")" || { bad+=("$text"); continue; }
     while IFS= read -r n; do
       n="${n#*:}"; ok=0
+      [[ $n =~ $ROOT_RULE ]] && { forroot=$((forroot + 1)); continue; }
       for a in "${NOPASSWD_ALLOWED[@]}"; do [ "$n" = "$(squash "$a")" ] && ok=1; done
       if [ $ok = 0 ]; then hits+=("$f: $n"); continue; fi
       allowed=$((allowed + 1))
@@ -610,7 +613,7 @@ chk_nopasswd() {
   done
   [ ${#bad[@]} -gt 0 ] && { out="$(printf '%s; ' "${bad[@]}")"; echo "${out%; }"; return 2; }
   if [ ${#hits[@]} -eq 0 ]; then
-    echo "no NOPASSWD rules beyond files listed for removal$([ $allowed -gt 0 ] && echo " and $allowed allowed in harden.nopasswd_allowed")"
+    echo "no NOPASSWD rules beyond files listed for removal$([ $allowed -gt 0 ] && echo " and $allowed allowed in harden.nopasswd_allowed")$([ $forroot -gt 0 ] && echo "; $forroot for root alone, whom sudo never asks")"
     return 0
   fi
   out="$(printf '%s; ' "${hits[@]}")"
