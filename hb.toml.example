@@ -156,15 +156,24 @@ restic_sha256 = ""            # SHA-256 of restic_<version>_linux_<amd64|arm64>.
                               # release's SHA256SUMS (check its signature: restic's install docs)
 dumps = []                    # hb dump: databases dumped before each backup, by their own tools
                               # (rules: see the end of [backup]; list /var/lib/hb in paths)
-dumps_ignore = []             # hb dump: database images that need no dump (a cache: ["redis"]).
-                              # A container from a database's image (postgres, mysql, mariadb, mongo,
-                              # redis, ...) that no rule dumps and this doesn't name makes the check warn
+dumps_auto = []               # hb dump: ["postgres", "mysql", "redis"]: every one hb finds, dumped by its
+                              # own rules: the box's own servers (Postgres as its own account, MySQL and
+                              # MariaDB as root by its socket login or /root/.my.cnf, Redis and Valkey by
+                              # the requirepass in their config), and containers from the official images
+                              # (by their POSTGRES_PASSWORD, MARIADB_ROOT_PASSWORD or MYSQL_ROOT_PASSWORD,
+                              # REDIS_PASSWORD), in docker, podman or the cluster. hb dump help says more
+dumps_ignore = []             # hb dump: databases that need no dump (a cache: ["redis"]): images, or a
+                              # server on the box (postgres, mariadb, mysql, redis, valkey). A database
+                              # nothing dumps and this doesn't name makes the check warn: a server on the
+                              # box, or a container from a database's image (postgres, mysql, mongo, ...)
 dumps_max_mb = 10240          # all of one run's dumps together; a dump also stops before the disk
                               # has under 10% free (a stopped dump has failed)
 # hb dump's rules, instead of dumps = [] above: one [[backup.dumps]] table each, here, after every
-# other [backup] key. Every running container, on any node, from a rule's images is dumped into
-# /var/lib/hb/dumps/<namespace>/<pod>/<container>.sql; with each, every database the container
-# lists, into .../<container>/<database>.sql. sudo hb dump list shows what is found.
+# other [backup] key. Every running container from a rule's images, in the cluster (on any node)
+# or in docker or podman, is dumped into /var/lib/hb/dumps/<namespace>/<pod>/<container>.sql (or
+# _docker/<name>.sql, _podman/<name>.sql); with each, every database the container lists, into
+# .../<container>/<database>.sql. A rule for an image takes over from dumps_auto for it.
+# sudo hb dump list shows what is found.
 #
 # # Postgres (the official image): every database, then the roles
 # [[backup.dumps]]

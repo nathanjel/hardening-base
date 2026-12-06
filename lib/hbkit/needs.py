@@ -325,7 +325,6 @@ TABLE = [
          instead={"amzn": "not in Amazon Linux's repositories: install snapd as its project describes", "": ""}),
     Need(["microk8s"], None, find=lambda _n: hb_file("/snap/bin/microk8s"), uses=[
         Use("k8s", K8S, why="the cluster's settings"),
-        Use("dump", setting("backup.dumps"), why="database dumps from pods"),
         Use("webshell", setting("webshell.host"), why="the web shell's ingress"),
         Use("machines", setting("machines.label"), why="the worker machines, through a pod on each"),
         Use("certs", setting("certs.cert_manager"), why="cert-manager's Certificates")],

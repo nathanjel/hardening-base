@@ -18,8 +18,8 @@
 # needs to know, into /var/lib/hb/state: installed packages, snaps, accounts,
 # firewall zones, enabled units, disks, Docker containers and, with microk8s,
 # its add-ons and every object (secrets included; the repository is encrypted).
-# Then hb dump run dumps the databases backup.dumps names into /var/lib/hb/dumps
-# (a failed dump is noted there and in hb dump check, and the backup goes on).
+# Then hb dump run dumps the databases backup.dumps and backup.dumps_auto name into
+# /var/lib/hb/dumps (a failed dump is noted there and in hb dump check, and the backup goes on).
 #
 # The repository is a folder (backup.repo = "/mnt/backup/restic", with require_mount
 # for a share) or anything restic reaches, such as S3:
@@ -38,7 +38,7 @@
 # Config ([backup] in hb.toml): repo, password_file, require_mount, paths,
 # exclude, exclude_if_present, keep_daily, keep_weekly, keep_monthly,
 # warn_hours, fail_hours, read_data_percent, restic_version, restic_sha256, dumps,
-# dumps_ignore, dumps_max_mb (the last three are hb dump's).
+# dumps_auto, dumps_ignore, dumps_max_mb (the last four are hb dump's).
 # Nothing happens while repo is "".
 #
 # The password file is the only key to the repository. Keep a copy away from
@@ -112,7 +112,7 @@ dump_state() { "$HB_ROOT/hb" inventory run >/dev/null || log "state dump incompl
 
 # hb dump writes the databases' dumps into /var/lib/hb/dumps; one that failed is in its check.
 dump_databases() {
-  [ -n "$(cfg backup.dumps)" ] || return 0
+  [ -n "$(cfg backup.dumps)$(cfg backup.dumps_auto)" ] || return 0
   "$HB_ROOT/hb" dump run >&2 || log "database dumps incomplete (sudo hb dump status)"
 }
 

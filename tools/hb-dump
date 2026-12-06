@@ -1,43 +1,68 @@
 #!/usr/bin/python3 -IB
-"""hb-dump — the cluster's databases, dumped by their own tools for the backup.
+"""hb-dump — the box's databases, dumped by their own tools for the backup.
 
-  hb dump run       dump every database backup.dumps finds into /var/lib/hb/dumps (hb backup
-                    run does this first, so each snapshot carries that night's dumps)
-  hb dump list      the containers each rule finds, the databases in each, and where their
-                    dumps go; database containers no rule dumps; it dumps nothing
+  hb dump run       dump every database hb finds into /var/lib/hb/dumps (hb backup run does
+                    this first, so each snapshot carries that night's dumps)
+  hb dump list      what is found, the databases in each, and where their dumps go; databases
+                    nothing dumps; it dumps nothing
   hb dump status    the last run: each dump with its size, or why it failed
   hb dump check     one-line verdict (exit 0 ok, 1 attention, 2 broken)
+  hb dump forget WHERE...
+                    a place gone for good (_host/redis, _docker/shop-db, or all of _docker)
+                    taken out of the last run's record: what it had is no longer owed
 
-A copy of a running database's files isn't a backup of it; a dump is. Each rule in
-backup.dumps names container images and a command that writes a dump to its standard
-output. Every pod that should be running, in any namespace and on any node, with a
-container from one of those images gets the command run in that container (kubectl exec),
-and the output is saved as /var/lib/hb/dumps/<namespace>/<pod>/<container><suffix> (root's
-only). A rule with `each` dumps every database in the container instead: `each` runs first
-and prints their names, one a line (taken exactly: nothing is trimmed, only an empty line is
-skipped), then the command runs once for each, the name as its last argument, into
-<namespace>/<pod>/<container>/<name><suffix>. So a database added later, or a
-new deployment's, is found on the next run. Containers are a pod's containers and its native
-sidecars (init containers with restartPolicy Always). The folder holds exactly the last run's good
-dumps, plus hb-dump.json, the run's record, so a snapshot says itself which dumps it has. A
-dump that fails leaves no file (older ones are in older snapshots) and shows here. A pod that
-isn't Running counts as failed, and so do the databases it had when its list can't be read. A
-dump whose kubectl a signal ended that hb didn't send runs once more: snap runs it in a systemd
-scope under root's user manager while one runs, and a sudo or cron session of root's ending
-stops it.
+A copy of a running database's files isn't a backup of it; a dump is. Each run looks in four
+places, and saves each dump below /var/lib/hb/dumps (root's only) by where it was found:
+  the box itself   its own database servers: _host/<server>, the server being postgres, mariadb,
+                   mysql, redis or valkey, with its port after a dash when it isn't the usual one
+                   (_host/postgres-5433), so each keeps its name whatever else runs
+  docker, podman   the containers running on the box (root's podman; paused, restarting or
+                   stopping too), and those stopped that a run had (until they're removed):
+                   _docker/<name>, _podman/<name>
+  the cluster      microk8s' pods that should be running, in any namespace and on any node, and
+                   their containers and native sidecars (init containers with restartPolicy
+                   Always): <namespace>/<pod>/<container>
+A server or container gets <where><suffix> for one dump, and <where>/<database><suffix> for each
+of its databases. The folder holds exactly the last run's good dumps, plus hb-dump.json, the run's
+record, so a snapshot says itself which dumps it has. A dump that fails leaves no file (older
+ones are in older snapshots) and shows here. A pod or container that isn't running counts as
+failed, and so do the databases it had when its list can't be read; so does all that docker, say,
+had when it can't be asked (or isn't running any more), until hb dump forget says it's gone for
+good. A cluster or engine the box doesn't have is simply not looked at.
 
-What a container sends is never trusted to stay small. A run's dumps take at most
-backup.dumps_max_mb together (while it runs, the run before is still there as well), and a dump
-stops before the disk under /var/lib/hb gets under 10% free; a stopped dump has failed. Of a
-dump's error output only the end is kept. A dump has an hour, a list of databases 5 minutes,
-and a whole run 4 hours: what is left when they're up isn't run (and has failed), so a database
-that hangs never holds the backup back for long. A list takes at most 64 KB and 200 names; a
-name is used only when it is letters, digits, _ . and - (not first), at most 128 of them, so it
-can't be read as a path or an option.
+hb's own rules (backup.dumps_auto), each with the database's own tools:
+  postgres  every database it lets in (pg_dump, plain SQL) into <where>/<database>.sql, and its
+            roles (pg_dumpall --globals-only) into <where>.globals.sql. On the box, as the
+            server's own account over its socket, with the tools beside the server (its version).
+            In a container from postgres, postgis, pgvector or timescaledb (the official image's
+            way): as POSTGRES_USER (postgres), by POSTGRES_PASSWORD (or _FILE) when set
+  mysql     MySQL and MariaDB: every database but information_schema, performance_schema and sys
+            (mysqldump or mariadb-dump --single-transaction, with its routines, events and
+            triggers; MySQL's without the server's GTIDs, so each file loads on its own) into
+            <where>/<database>.sql; mysql.sql holds the users, and on MariaDB <where>.users.sql
+            has them as portable SQL too (mariadb-dump --system=users, 10.11 and later). On the
+            box, as root over the server's socket (root's unix_socket login, or /root/.my.cnf);
+            in a container from mysql, mariadb or percona-server, as root by
+            MARIADB_ROOT_PASSWORD or MYSQL_ROOT_PASSWORD (or their _FILE)
+  redis     Redis and Valkey: a snapshot, what a replica gets (redis-cli --rdb), into <where>.rdb.
+            On the box, by the requirepass in the config file its systemd unit starts it with
+            (read as the server sees it, with its account's rights alone, not root's, and
+            given 30 s); in a container from redis,
+            valkey or redis-stack-server, by REDIS_PASSWORD when set
+A server on the box counts when a system account (or root) runs it from a root-owned program
+in the box's own process space; another user's own server is theirs (their files are in the
+backup). hb reaches it by a unix socket only root or its account can have put there, that the
+server itself listens on (the kernel says who: one systemd listens for is reached by its port),
+else a TCP port in the box's own network; the tools it runs as root are those only root can
+change (and every folder and link on the way). Just before each command hb checks the server is
+still the process it looked at, listening there. A login these can't make fails, saying why: a
+rule (below) does it another way.
 
   [backup]
   paths = ["/etc", "/var/lib/hb"]    # with /var/lib/hb: the dumps are backed up with hb's state
-  dumps_ignore = []                  # database images that need no dump (a cache, say)
+  dumps_auto = ["postgres", "mysql", "redis"]   # those hb finds, wherever they run
+  dumps_ignore = []                  # databases that need no dump (a cache, say): images, or
+                                     # the server on the box (postgres, mariadb, mysql, redis, valkey)
   dumps_max_mb = 10240               # all of one run's dumps together
 
   # the rules, after every other [backup] key: every database in a Postgres container (the
@@ -65,25 +90,53 @@ each    (optional) what lists the databases to dump, one name a line, exit 0 mea
         (and has failed)
 suffix  the file's ending, ".sql" unless set
 
-Each run notes the containers that hold a database: those from a database's image (postgres,
-mysql, mariadb, mongo, redis, ...; see DATABASE_IMAGES) and those a rule names. The check warns
-about any of them that no rule dumps and backup.dumps_ignore doesn't name, judged by the config
-as it is now: a rule or an ignore entry taken out counts at once, as does one put in. An image
-a rule or dumps_ignore once named stays known to later runs, so its containers are still noted
-after the rule is gone. With backup.dumps empty hb dump does nothing at all, and the last run's
-dumps stay in /var/lib/hb/dumps (in each backup) until you remove them.
+A rule's command runs in each container, in the cluster or on the box, from one of its images
+(kubectl exec, docker exec, podman exec), and its output is the dump. A container from an image a
+rule names is dumped by the rules alone, never by dumps_auto. With `each`, the rule dumps every
+database in the container instead: `each` runs first and prints their names, one a line (taken
+exactly: nothing is trimmed, only an empty line is skipped), then the command runs once for
+each, the name as its last argument. So a database added later, or a new deployment's, is found
+on the next run (dumps_auto's lists work the same way).
 
-The check warns when the last run is older than backup.warn_hours, when a dump failed, the
-pods couldn't be listed, no container matched or a database container has no rule, and when
+What a container or server sends is never trusted to stay small. A run's dumps take at most
+backup.dumps_max_mb together (while it runs, the run before is still there as well), and a dump
+stops before the disk under /var/lib/hb gets under 10% free; a stopped dump has failed. Of a
+dump's error output only the end is kept. A dump has an hour, a list of databases 5 minutes,
+and a whole run 4 hours: what is left when they're up isn't run (and has failed), so a database
+that hangs never holds the backup back for long. A list takes at most 64 KB and 200 names; a
+name is used only when it is letters, digits, _ . and - (not first), at most 128 of them, so it
+can't be read as a path or an option; so is a container's (docker's and podman's without dots,
+as Kubernetes' have none). A dump whose kubectl a signal ended that hb didn't send runs once
+more: snap runs it in a systemd scope under root's user manager while one runs, and a sudo or
+cron session of root's ending stops it.
+
+Each run notes what holds a database: the servers on the box, and the containers from a
+database's image (postgres, mysql, mariadb, mongo, redis, ...; see DATABASE_IMAGES) or one a rule
+names. The check warns about any of them that nothing dumps and backup.dumps_ignore doesn't name,
+judged by the config as it is now: a rule or an ignore entry taken out counts at once, as does
+one put in. An image a rule or dumps_ignore once named stays known to later runs, so its
+containers are still noted after the rule is gone. With backup.dumps and dumps_auto both empty hb
+dump does nothing at all, and the last run's dumps stay in /var/lib/hb/dumps (in each backup)
+until you remove them.
+
+The check warns when the last run is older than backup.warn_hours, when a dump failed, a place
+couldn't be looked at, nothing was found or a database has nothing dumping it, and when
 /var/lib/hb/dumps isn't in backup.paths. It fails when a dump still owed (its database is still
 there) has had no good run for backup.fail_hours (the backup's own check covers a backup that
 stopped running).
 """
+import errno
+import glob
 import json
 import os
+import pwd
 import re
 import selectors
 import shutil
+import signal
+import socket
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -94,6 +147,15 @@ import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end whe
 from hbkit import config, util  # noqa: E402
 
 KUBECTL = ["/snap/bin/microk8s", "kubectl"]
+ENGINES = {"docker": ["docker"], "podman": ["podman"]}  # the container engines, in this order
+PROC = "/proc"
+PODMAN_STORAGE = ("/var/lib/containers/storage", "/run/containers/storage")   # root's: its containers
+STORAGE_CONF = ("/etc/containers/storage.conf", "/etc/containers/storage.conf.d/*.conf",   # where it may be
+                "/usr/share/containers/storage.conf")                                      # moved to
+LOGIN_DEFS = "/etc/login.defs"
+ROOT_UID = 0                                    # who owns a program hb runs for a server on the box
+TRUST_TOP = "/"                                 # the last folder checked above it (a test's own folder)
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 TIMEOUT = 3600                                  # seconds for one dump
 LIST_TIMEOUT = 300                              # seconds for one container's list of databases
 RUN_SECONDS = 4 * 3600                          # for a whole run: what's left after it isn't run
@@ -101,16 +163,19 @@ RECORD = "hb-dump.json"
 RULE_KEYS = {"images", "command", "suffix", "each"}
 # What Kubernetes allows: namespaces and container names are DNS labels (no dots), pod names
 # DNS subdomains. So <namespace>/<pod>/<container><suffix> is one file per container, and
-# <namespace>/<pod>/<container>/ a folder of its own (a suffix starts with a dot).
+# <namespace>/<pod>/<container>/ a folder of its own (a suffix starts with a dot). Docker's and
+# podman's names may have dots: hb takes those without, so the same holds. No namespace starts
+# with an underscore, so _docker, _podman and _host are never one.
 LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
 POD = re.compile(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?")
+CONTAINER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 SUFFIX = re.compile(r"\.[A-Za-z0-9][A-Za-z0-9.]*")
 # A database's name, from what the container lists: never a path, never an option or a
 # connection string (no = : / or space), never hidden.
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 LIST_MAX = 64 << 10                             # bytes of one container's list of databases
 NAMES_MAX = 200                                 # names in it
-# Images whose containers hold a database, by their own name: one that no rule dumps is noted.
+# Images whose containers hold a database, by their own name: one that nothing dumps is noted.
 DATABASE_IMAGES = {"postgres", "postgresql", "postgis", "timescaledb", "timescaledb-ha", "pgvector",
                    "mysql", "mariadb", "percona-server", "percona-server-mongodb",
                    "mongo", "mongodb", "mongodb-community-server",
@@ -118,10 +183,67 @@ DATABASE_IMAGES = {"postgres", "postgresql", "postgis", "timescaledb", "timescal
                    "clickhouse-server", "cassandra", "scylla", "couchdb", "neo4j", "influxdb",
                    "elasticsearch", "opensearch", "cockroach", "surrealdb", "arangodb", "rethinkdb"}
 MB = 10**6
-CHUNK = 1 << 16                                 # bytes read from kubectl at a time
+CHUNK = 1 << 16                                 # bytes read from a dump at a time
 ERR_KEEP = 4096                                 # bytes of a dump's error output kept (its end)
 MIN_FREE_PERCENT = 10                           # a dump never leaves its disk with less free
 SPACE_EVERY = 16 << 20                          # bytes written between two looks at the free space
+
+# --- what hb dumps by itself (backup.dumps_auto) ---------------------------------------------------
+AUTO = ("postgres", "mysql", "redis")
+# A server's or an image's own way, by its name: the kind of database it is
+FLAVOURS = {"postgres": "postgres", "mariadb": "mysql", "mysql": "mysql", "redis": "redis", "valkey": "redis"}
+# Images whose containers dumps_auto dumps, and which way: those built as the official image is
+AUTO_IMAGES = {"postgres": "postgres", "postgis": "postgres", "pgvector": "postgres", "timescaledb": "postgres",
+               "mysql": "mysql", "percona-server": "mysql", "mariadb": "mariadb",
+               "redis": "redis", "redis-stack-server": "redis", "valkey": "redis"}
+# Every database a server lets in: a backslash written as two, a line break as backslash-n, so
+# one name is one line (and a name with either shows among those hb won't use)
+PG_LIST = ("select replace(replace(datname, chr(92), chr(92) || chr(92)), chr(10), chr(92) || chr(110)) "
+           "from pg_database where datallowconn and not datistemplate order by 1")
+# mysql's batch mode (-B without -r) writes those two the same way
+MY_LIST = ("select schema_name from information_schema.schemata where schema_name not in "
+           "('information_schema', 'performance_schema', 'sys') order by 1")
+MY_DUMP = ["--single-transaction", "--routines", "--events", "--triggers", "--hex-blob",
+           "--default-character-set=utf8mb4"]
+# MySQL's own (mysqldump): a file per database must load on its own, without the server's GTIDs
+MY_GTID = "--set-gtid-purged=OFF"
+# In a container: the official images' settings (a password file that can't be read stops it, saying
+# so), the tools on its PATH
+PW_FILE = ('if [ -z "$p" ] && [ -n "$f" ]; then p=$(cat -- "$f") || '
+           '{ echo "the password file $f can\'t be read" >&2; exit 1; }; fi; ')
+PG_ENV = ('u="${POSTGRES_USER:-postgres}"; p="${POSTGRES_PASSWORD:-}"; f="${POSTGRES_PASSWORD_FILE:-}"; '
+          + PW_FILE + '[ -n "$p" ] && export PGPASSWORD="$p"; ')
+MY_ENV = ('p="${MARIADB_ROOT_PASSWORD:-${MYSQL_ROOT_PASSWORD:-}}"; '
+          'f="${MARIADB_ROOT_PASSWORD_FILE:-${MYSQL_ROOT_PASSWORD_FILE:-}}"; '
+          + PW_FILE + '[ -n "$p" ] && export MYSQL_PWD="$p"; ')
+NO_TOOL = '|| {{ echo "no {0} in the container" >&2; exit 127; }}; '
+MY_CLIENT = 'c=$(command -v mariadb || command -v mysql) ' + NO_TOOL.format("mariadb or mysql client")
+MY_DUMPER = 'c=$(command -v mariadb-dump || command -v mysqldump) ' + NO_TOOL.format("mariadb-dump or mysqldump")
+
+
+def my_recipe(extra):
+    return [(".sql", ["sh", "-c", MY_ENV + MY_CLIENT + f'exec "$c" -uroot --local-infile=0 -N -B -e "{MY_LIST}"'],
+             ["sh", "-c", MY_ENV + MY_DUMPER + f'exec "$c" -uroot {" ".join(MY_DUMP + extra)} --databases "$1"', "sh"])]
+
+
+RECIPES = {   # (suffix, each, command): as rules are
+    "postgres": [
+        (".sql", ["sh", "-c", PG_ENV + f'exec psql -w -AtX -U "$u" -d "${{POSTGRES_DB:-postgres}}" -c "{PG_LIST}"'],
+         ["sh", "-c", PG_ENV + 'exec pg_dump -w -U "$u" -d "$1"', "sh"]),
+        (".globals.sql", None, ["sh", "-c", PG_ENV + 'exec pg_dumpall -w -U "$u" -l "${POSTGRES_DB:-postgres}" --globals-only'])],
+    "mysql": my_recipe([MY_GTID]),
+    "mariadb": my_recipe([]) + [
+        # an older mariadb-dump has no --system: a note says where the users are (a --help that
+        # fails is a failed dump, never that note)
+        (".users.sql", None, ["sh", "-c", MY_ENV + MY_DUMPER
+                              + 'h=$("$c" --help 2>&1) || { echo "${c##*/} --help: exit $?" >&2; exit 1; }; '
+                              'case "$h" in *--system=*) exec "$c" -uroot --system=users ;; esac; '
+                              'echo "-- $("$c" --version): no --system=users, the users are in mysql.sql"'])],
+    "redis": [
+        (".rdb", None, ["sh", "-c", 'c=$(command -v valkey-cli || command -v redis-cli) ' + NO_TOOL.format("redis-cli")
+                        + 'p="${REDIS_PASSWORD:-${VALKEY_PASSWORD:-}}"; [ -n "$p" ] && export REDISCLI_AUTH="$p"; '
+                        'exec "$c" --rdb -'])],
+}
 
 
 def folder():
@@ -185,16 +307,39 @@ def settings_problem(b):
     problem = rules_problem(b["dumps"]) or image_names_problem(b["dumps_ignore"], "backup.dumps_ignore")
     if problem:
         return problem
+    auto = b["dumps_auto"]
+    if not (isinstance(auto, list) and all(isinstance(x, str) for x in auto)):
+        return "backup.dumps_auto must be a list of " + ", ".join(AUTO)
+    odd = [x for x in auto if x not in AUTO]
+    if odd:
+        return f"backup.dumps_auto: {odd[0]!r} isn't one of " + ", ".join(AUTO)
     m = b["dumps_max_mb"]
     if not (isinstance(m, int) and not isinstance(m, bool) and m > 0):
         return "backup.dumps_max_mb must be a whole number of MB above 0"
     return None
 
 
+def configured(b):
+    return bool(b["dumps"] or b["dumps_auto"])
+
+
 def image_name(image):
     """postgres, from docker.io/library/postgres:17-alpine@sha256:..."""
     return image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0]
 
+
+def source_of(where):
+    """Where a place was found, from its <where>: k8s, docker, podman or host."""
+    head = where.split("/", 1)[0]
+    return head[1:] if head in ("_docker", "_podman", "_host") else "k8s"
+
+
+def entry_where(d):
+    """A record entry's place: its where, or (a record from before it) its pod's container."""
+    return d.get("where") or f"{d.get('ns')}/{d.get('pod')}/{d.get('container')}"
+
+
+# --- the cluster ------------------------------------------------------------------------------------
 
 def containers(pods):
     """(namespace, pod, phase, container, image) of every container in pods that should be
@@ -209,37 +354,864 @@ def containers(pods):
             yield meta.get("namespace", ""), meta.get("name", ""), phase, c.get("name", ""), c.get("image", "")
 
 
-def targets(pods, rules):
-    """What each rule finds in the containers of pods that should be running, as dicts: key (the
-    file's path below the folder; for a rule with each, <namespace>/<pod>/<container>/*<suffix>,
-    its list), ns, pod, container, image, command, each (None, or the command that lists the
-    databases), suffix, why (None, or why it can't be dumped), sorted by key."""
-    found, keys = [], set()
+def k8s_places(pods):
+    """The places in pods: dicts with source, where, image, label (what hb dump list shows), why
+    (None, or why nothing in it can be dumped), prefix (how a command runs in it), env, fields
+    (what its record entries carry besides)."""
+    found = []
     for ns, pod, phase, name, image in containers(pods):
-        for rule in rules:
-            if image_name(image) not in rule["images"]:
+        why = None
+        if not (LABEL.fullmatch(ns) and POD.fullmatch(pod) and LABEL.fullmatch(name)):
+            why = "a name hb won't use in a file name"
+        elif phase != "Running":
+            why = f"pod {phase}"
+        found.append({"source": "k8s", "where": f"{ns}/{pod}/{name}", "image": image, "label": name, "why": why,
+                      "prefix": [*KUBECTL, "exec", "-n", ns, pod, "-c", name, "--"], "env": None,
+                      "fields": {"ns": ns, "pod": pod, "container": name}})
+    return found
+
+
+def list_pods():
+    """(pods as kubectl's JSON, None) or (None, why not)."""
+    rc, out, err = util.run(*KUBECTL, "get", "pods", "-A", "-o", "json", timeout=300)
+    if rc:
+        return None, f"kubectl get pods: {(err.strip().splitlines() or [f'exit {rc}'])[-1][:200]}"
+    try:
+        return json.loads(out), None
+    except ValueError as e:
+        return None, f"kubectl get pods: {e}"
+
+
+# --- docker and podman -----------------------------------------------------------------------------
+
+def daemon_runs(name):
+    """Whether root runs a process of that name (its comm)."""
+    try:
+        pids = [e for e in os.listdir(PROC) if e.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        if (read(f"{PROC}/{pid}/comm") or "").strip() == name and status_field(pid, "Uid")[1:2] == ["0"]:
+            return True
+    return False
+
+
+def engine_on(engine):
+    """Whether the engine is there to ask, never starting or setting up anything by asking:
+    docker while root's dockerd runs (asking a socket-started one would start it), and never when
+    it is podman's stand-in; root's podman (it has no daemon) once it has its storage, a user's
+    own whenever installed."""
+    cmd = ENGINES[engine]
+    if not shutil.which(cmd[0], path=os.environ.get("PATH") or SAFE_PATH):
+        return False
+    if engine == "podman":
+        return os.geteuid() != 0 or any(os.path.isdir(p) for p in podman_storage())
+    rc, out, _ = util.run(*cmd, "--version", timeout=30)
+    return rc == 0 and "podman" not in out.lower() and daemon_runs("dockerd")
+
+
+def podman_storage():
+    """Where root's podman keeps its containers: the usual folders, and those its storage.conf
+    (its drop-ins, CONTAINERS_STORAGE_CONF) names (graphroot, runroot)."""
+    found = list(PODMAN_STORAGE)
+    confs = [c for pattern in STORAGE_CONF for c in sorted(glob.glob(pattern))]
+    for conf in confs + [os.environ.get("CONTAINERS_STORAGE_CONF") or ""]:
+        for m in re.finditer(r'^\s*(?:graphroot|runroot)\s*=\s*["\']([^"\']+)["\']', read(conf) or "", re.M):
+            found.append(m.group(1))
+    return found
+
+
+def own_name(names):
+    """A container's own name, of those docker ps shows (its links' too: db,web/db)."""
+    return next((n for n in names.split(",") if "/" not in n), names)
+
+
+def last_line(err, rc):
+    return (err.strip().splitlines() or [f"exit {rc}"])[-1][:200]
+
+
+ACTIVE = ("running", "paused", "restarting", "stopping")
+
+
+def engine_places(engine, tracked=()):
+    """(the places among the engine's containers, None) or (None, why not): those running (or
+    paused, restarting, stopping), and any other a last run had (in tracked, by where): owed until removed.
+    One never seen running (created, a job's) isn't one."""
+    cmd = ENGINES[engine]
+    rc, out, err = util.run(*cmd, "ps", "-a", "--no-trunc", "--format", "{{.ID}}\t{{.Names}}\t{{.State}}", timeout=120)
+    if rc:
+        return None, f"{engine} ps: {last_line(err, rc)}"
+    rows = [line.split("\t") for line in out.splitlines() if line.strip()]
+    if any(len(r) != 3 for r in rows):
+        return None, f"{engine} ps: a line hb can't read: {next(r for r in rows if len(r) != 3)!r:.200}"
+    # docker names a container by its links too (db,web/db): its own name has no slash
+    ids = [cid for cid, names, state in rows
+           if state in ACTIVE or f"_{engine}/{own_name(names)}" in tracked]
+    if not ids:
+        return [], None
+    rc, out, err = util.run(*cmd, "container", "inspect", *ids, timeout=120)
+    try:
+        items = json.loads(out)
+    except ValueError:
+        return None, f"{engine} container inspect: {last_line(err, rc)}"
+    asked = set(ids)
+    items = [c for c in items if isinstance(c, dict) and c.get("Id") in asked] if isinstance(items, list) else []
+    # One removed between the two is left out of inspect's answer (which then exits 1); one it
+    # couldn't answer for that is still there is unknown
+    missing = asked - {c["Id"] for c in items}
+    if missing:
+        rc2, out2, err2 = util.run(*cmd, "ps", "-a", "-q", "--no-trunc", timeout=120)
+        if rc2:
+            return None, f"{engine} ps: {last_line(err2, rc2)}"
+        if missing & set(out2.split()):
+            return None, f"{engine} container inspect: {last_line(err, rc)}"
+    found = []
+    for c in items:
+        name, cid = str(c.get("Name", "")).lstrip("/"), str(c.get("Id", ""))
+        image = str((c.get("Config") or {}).get("Image") or c.get("ImageName") or "")
+        status = str((c.get("State") or {}).get("Status", "unknown"))
+        why = None
+        if not CONTAINER.fullmatch(name):
+            why = "a name hb won't use in a file name"
+        elif status != "running":
+            why = f"container {status}"
+        found.append({"source": engine, "where": f"_{engine}/{name}", "image": image, "label": name, "why": why,
+                      "prefix": [*cmd, "exec", cid], "env": None, "fields": {}})
+    return found, None
+
+
+# --- the box's own servers -------------------------------------------------------------------------
+
+SERVER_PROGRAMS = {"postgres": "postgres", "postmaster": "postgres", "mariadbd": "mariadb", "mysqld": "mysql"}
+# One program does all of Redis' parts, named for each (Debian's redis-server is a link to
+# redis-check-rdb): which one runs is in the process's name
+REDIS_PROGRAM = re.compile(r"((redis|valkey)\d*)-(server|sentinel|check-rdb|check-aof)")
+PG_SOCKET = re.compile(r".*/\.s\.PGSQL\.(\d+)")
+MARIADB_VERSION = re.compile(rb"\d+\.\d+\.\d+-MariaDB")      # in mariadbd's file, and an old mysqld's
+PROGRAM_MAX = 1 << 30                                        # bytes of it read for that at most
+# A server on its kind's usual port is _host/<flavour>; on another, _host/<flavour>-<port>
+USUAL_PORT = {"postgres": 5432, "mysql": 3306, "redis": 6379}
+INCLUDES_MAX = 64                                            # files one include line may name
+
+
+def read(path, limit=1 << 20):
+    try:
+        with open(path, "rb") as f:
+            return f.read(limit).decode(errors="replace")
+    except OSError:
+        return None
+
+
+def uid_min():
+    """The first login account's uid (login.defs' UID_MIN): those below are the system's."""
+    for line in (read(LOGIN_DEFS) or "").splitlines():
+        p = line.split()
+        if len(p) >= 2 and p[0] == "UID_MIN" and p[1].isdigit():
+            return int(p[1])
+    return 1000
+
+
+def status_field(pid, key):
+    for line in (read(f"{PROC}/{pid}/status") or "").splitlines():
+        if line.startswith(key + ":"):
+            return line.split()[1:]
+    return []
+
+
+def program(pid):
+    """(the program a process runs (a deleted one's path too: replaced by an update), None), or
+    (None, why it can't be read: None when the process is gone or a kernel thread)."""
+    try:
+        exe = os.readlink(f"{PROC}/{pid}/exe")
+    except OSError as e:
+        return None, (e.strerror if e.errno in (errno.EACCES, errno.EPERM) else None)
+    return (exe[:-len(" (deleted)")] if exe.endswith(" (deleted)") else exe), None
+
+
+def server_flavour(name):
+    """The flavour a program's name (or a process's comm, the name cut at 15) is a server of; None."""
+    m = REDIS_PROGRAM.fullmatch(name)
+    return SERVER_PROGRAMS.get(name) or (m.group(2) if m else None)
+
+
+def root_alone(st):
+    return st.st_uid == ROOT_UID and not st.st_mode & 0o022
+
+
+def above_top(d):
+    """Whether a folder is above TRUST_TOP (a test's own folder: nothing is above /)."""
+    return d != TRUST_TOP and TRUST_TOP.startswith(d.rstrip("/") + "/")
+
+
+def resolve(path, ok, root=""):
+    """path with its links followed one at a time (40 at most), each folder it goes through (so
+    the folder of each link too) passing ok(its stat): (the path with no link left, its lstat),
+    or None. What it names can then be changed only by those ok lets write the folders. Below
+    root (a process's /proc/<pid>/root) when given: the path as that process sees it, an
+    absolute link starting again from its root, .. never above it."""
+    parts, done, hops = [x for x in path.split("/") if x] + (["."] if path.endswith("/") else []), "/", 0
+    try:
+        if not (above_top("/") or ok(os.stat(root + "/"))):
+            return None
+        while parts:
+            name = parts.pop(0)
+            if name == ".":                          # what came before it must be a folder (checked
+                continue                            # below while parts remain)
+            if name == "..":
+                done = os.path.dirname(done)
                 continue
-            suffix, each = rule.get("suffix", ".sql"), rule.get("each")
-            key = f"{ns}/{pod}/{name}/*{suffix}" if each else f"{ns}/{pod}/{name}{suffix}"
+            step = os.path.join(done, name)
+            st = os.lstat(root + step)
+            if stat.S_ISLNK(st.st_mode):
+                hops += 1
+                target = os.readlink(root + step)
+                if hops > 40:
+                    return None
+                parts = [x for x in target.split("/") if x] + (["."] if target.endswith("/") else []) + parts
+                done = "/" if target.startswith("/") else done
+                continue
+            if parts and not (stat.S_ISDIR(st.st_mode) and (above_top(step) or ok(st))):
+                return None
+            done = step
+        return done, os.lstat(root + done)
+    except OSError:
+        return None
+
+
+def trusted(path):
+    """Whether only root can change what runs at path: the file, and every folder it goes through
+    (the folder of each link too), root's and written by nobody else. Then the path itself, links
+    and all, is as safe to run as where it leads (and a wrapper that reads its own name, Debian's
+    pg_wrapper, still knows it)."""
+    found = resolve(path, root_alone)
+    return bool(found and stat.S_ISREG(found[1].st_mode) and root_alone(found[1]))
+
+
+def tool(names, beside=None):
+    """The first of the tools beside a server's program (its own version) or on the system's
+    path that only root can change; None."""
+    for n in names:
+        for p in ([os.path.join(beside, n)] if beside else []) + [shutil.which(n, path=SAFE_PATH)]:
+            if p and os.access(p, os.X_OK) and trusted(p):
+                return p
+    return None
+
+
+def is_mariadb(pid):
+    """Whether a mysqld is MariaDB (before 10.5 it had that name too): its version, read from the
+    running program's file, never run."""
+    tail = b""
+    try:
+        with open(f"{PROC}/{pid}/exe", "rb") as f:
+            for _ in range(PROGRAM_MAX // CHUNK):
+                chunk = f.read(CHUNK)
+                if not chunk:
+                    break
+                if MARIADB_VERSION.search(tail + chunk):
+                    return True
+                tail = chunk[-32:]
+    except OSError:
+        pass
+    return False
+
+
+def listening(pid):
+    """(unix socket paths, [(address, port)], abstract unix socket names: @...) a process listens
+    on, as the box sees them."""
+    inodes = set()
+    try:
+        fds = os.listdir(f"{PROC}/{pid}/fd")
+    except OSError:
+        fds = []
+    for fd in fds:
+        try:
+            link = os.readlink(f"{PROC}/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if link.startswith("socket:[") and link.endswith("]"):
+            inodes.add(link[8:-1])
+    unix, tcp, abstract = [], [], []
+    for line in (read(f"{PROC}/{pid}/net/unix", 64 << 20) or "").splitlines()[1:]:
+        p = line.split(None, 7)          # Num RefCount Protocol Flags Type St Inode Path
+        if len(p) == 8 and p[6] in inodes and int(p[3], 16) & 0x10000:
+            (unix if p[7].startswith("/") else abstract).append(p[7])
+    for name, family in (("tcp", socket.AF_INET), ("tcp6", socket.AF_INET6)):
+        for line in (read(f"{PROC}/{pid}/net/{name}", 64 << 20) or "").splitlines()[1:]:
+            p = line.split()             # sl local_address rem_address st ... inode (the 10th)
+            if len(p) < 10 or p[3] != "0A" or p[9] not in inodes:
+                continue
+            addr, port = p[1].split(":")
+            raw = bytes.fromhex(addr)    # 32-bit words in the box's order (x86: little-endian)
+            raw = b"".join(raw[i:i + 4][::-1] for i in range(0, len(raw), 4)) if sys.byteorder == "little" else raw
+            tcp.append((socket.inet_ntop(family, raw), int(port, 16)))
+    return sorted(set(unix)), sorted(set(tcp)), sorted(set(abstract))
+
+
+def same_ns(pid, kind):
+    """Whether a process sees the box as hb does: its mount (mnt) or network (net) namespace."""
+    try:
+        return os.readlink(f"{PROC}/{pid}/ns/{kind}") == os.readlink(f"{PROC}/self/ns/{kind}")
+    except OSError:
+        return False
+
+
+def anything(st):
+    return True
+
+
+PEER_SECONDS = 30                                    # a listener whose queue is full, waited for
+
+
+def peer(path):
+    """The pid of the process listening on a unix socket (the one that made it listen: its
+    SO_PEERCRED, in hb's pid namespace), or None. Connected to and closed with nothing sent:
+    Postgres, MySQL and Redis log nothing for that. A queue full for now (a busy server, a short
+    backlog) is tried again for PEER_SECONDS, as its own client would wait."""
+    end = time.monotonic() + PEER_SECONDS
+    while True:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(5)
+                sock.connect(path)
+                creds = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+                return struct.unpack("3i", creds)[0]
+        except BlockingIOError:                     # EAGAIN: its queue is full
+            if time.monotonic() >= end:
+                return None
+            time.sleep(0.1)
+        except OSError:
+            return None
+
+
+def own_socket(pid, path, uid):
+    """The path (no link left) hb reaches a server's unix socket by, when only root or the
+    server's account (and its group) can have put the socket there, and the server itself
+    listens on what that path reaches (peer): None otherwise. Not the server's: one in a private
+    /tmp of its own, or below a root of its own, where hb sees another; one another server took
+    over (two configured with one path); another's at its path, which would get the password. A
+    server systemd starts by its socket isn't the listener itself: hb uses its port instead."""
+    try:
+        gid = pwd.getpwuid(uid).pw_gid
+    except KeyError:
+        gid = None
+
+    def ok(st):     # a folder: theirs, and others may write it only when sticky
+        return (st.st_uid in (uid, ROOT_UID) and not (st.st_mode & 0o020 and st.st_gid not in (0, gid))
+                and not (st.st_mode & 0o002 and not st.st_mode & stat.S_ISVTX))
+    found = resolve(path, ok)
+    if not found or not stat.S_ISSOCK(found[1].st_mode) or found[1].st_uid not in (uid, ROOT_UID):
+        return None
+    if os.path.basename(found[0]) != os.path.basename(path):
+        return None                                 # a server's own socket is never a link
+    return found[0] if peer(found[0]) == pid else None
+
+
+def sockets(pid, paths, uid):
+    """Of a server's socket paths, those hb may reach it by (see own_socket), those outside /tmp
+    first: [(the path hb uses, the one it listens on)]."""
+    found = [(own_socket(pid, p, uid), p) for p in sorted(paths, key=lambda p: p.startswith(("/tmp/", "/var/tmp/")))]
+    return [(mine, theirs) for mine, theirs in found if mine]
+
+
+def ports(pid, tcp, usual):
+    """A server's TCP addresses hb may reach it at (in hb's own network: in one of its own, the
+    same port on the box may be anyone's), its usual port first."""
+    return sorted(tcp, key=lambda a: a[1] != usual) if same_ns(pid, "net") else []
+
+
+def local(addr):
+    return {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(addr, addr)
+
+
+def unit_of(pid):
+    """The systemd service a process runs in (the outermost one: a delegated tree may have names
+    of its own below it), or None."""
+    for line in (read(f"{PROC}/{pid}/cgroup") or "").splitlines():
+        for part in line.split(":", 2)[-1].split("/"):
+            if part.endswith(".service"):
+                return part
+    return None
+
+
+def redis_conf(pid, name):
+    """The config file a Redis or Valkey server (name: redis, valkey, redis6) was started with:
+    its systemd unit's argument, else where its package puts it; None."""
+    unit = unit_of(pid)
+    if unit:
+        rc, out, _ = util.run("systemctl", "show", unit, "-P", "ExecStart")
+        m = re.search(r"argv\[\]=([^;]*)", out) if rc == 0 else None
+        for arg in (m.group(1).split()[1:] if m else []):
+            if not arg.startswith("-"):
+                return arg
+    for p in (f"/etc/{name}/{name}.conf", f"/etc/{name}.conf"):
+        found = resolve(p, anything, root=f"{PROC}/{pid}/root")      # as the server sees it
+        if found and stat.S_ISREG(found[1].st_mode):
+            return p
+    return None
+
+
+CONF_SECONDS = 30                                            # to read a Redis config, includes and all
+CONF_FILES = 256                                             # files read for it at most
+CONF_DEPTH = 8                                               # includes in includes
+CONF_BYTES = 1 << 20                                         # of one file
+HEX = "0123456789abcdefABCDEF"
+
+
+def split_args(line):
+    """A Redis config line's words as Redis reads them (sds.c's sdssplitargs: a quote may start
+    within a word; "..." knows \\xHH, \\n and the like; a closing quote is followed by a space or
+    nothing); None when Redis couldn't read it. Bytes that aren't UTF-8 (and \\xHH over 7f) stay
+    those bytes (surrogateescape)."""
+    words, i, n = [], 0, len(line)
+    escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "a": "\a"}
+    while True:
+        while i < n and line[i] in " \t\n\r\v\f":
+            i += 1
+        if i >= n:
+            return words
+        word, inq, insq = [], False, False
+        while True:
+            c = line[i] if i < n else ""
+            if inq:
+                if c == "\\" and line[i + 1:i + 2] == "x" and len(line[i + 2:i + 4]) == 2 and all(h in HEX for h in line[i + 2:i + 4]):
+                    word.append(bytes([int(line[i + 2:i + 4], 16)]).decode("utf-8", "surrogateescape"))
+                    i += 3
+                elif c == "\\" and i + 1 < n:
+                    i += 1
+                    word.append(escapes.get(line[i], line[i]))
+                elif c == '"':
+                    if i + 1 < n and line[i + 1] not in " \t\n\r\v\f":
+                        return None
+                    i += 1
+                    break
+                elif not c:
+                    return None
+                else:
+                    word.append(c)
+            elif insq:
+                if c == "\\" and line[i + 1:i + 2] == "'":
+                    i += 1
+                    word.append("'")
+                elif c == "'":
+                    if i + 1 < n and line[i + 1] not in " \t\n\r\v\f":
+                        return None
+                    i += 1
+                    break
+                elif not c:
+                    return None
+                else:
+                    word.append(c)
+            elif c in (" ", "\n", "\r", "\t", ""):
+                break
+            elif c == '"':
+                inq = True
+            elif c == "'":
+                insq = True
+            else:
+                word.append(c)
+            i += 1
+        words.append("".join(word))
+
+
+def read_regular(path, limit=CONF_BYTES):
+    """A regular file's text (bytes that aren't UTF-8 kept, surrogateescape), never a FIFO's or a
+    device's (they could hold the run up); None. ValueError when it is over limit bytes."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+        if len(data) > limit:
+            raise ValueError(f"{path} in its config is over {limit >> 10} KB")
+        return data.decode("utf-8", "surrogateescape")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def requirepass(path, budget=None, depth=0):
+    """The requirepass a Redis config file (and those it includes) sets, the last one: None when
+    none sets it, "" when one empties it. Paths as the server sees them (server_password's child
+    is in its root and working folder). ValueError when a limit is reached (files, depth, size,
+    an include's matches): never a password from part of it."""
+    budget = [CONF_FILES] if budget is None else budget
+    budget[0] -= 1
+    if budget[0] < 0:
+        raise ValueError(f"its config includes over {CONF_FILES} files")
+    if depth > CONF_DEPTH:
+        raise ValueError(f"its config's includes go over {CONF_DEPTH} deep")
+    found = None
+    for line in (read_regular(path) or "").split("\n"):
+        words = split_args(line.strip(" \t\r\n")) if not line.strip(" \t\r\n").startswith("#") else None
+        if not words or len(words) != 2:
+            continue                                # a line Redis would refuse, or not one of these
+        if words[0].lower() == "requirepass":
+            found = words[1]
+        elif words[0].lower() == "include":
+            matches = []
+            for m in glob.iglob(words[1]):
+                matches.append(m)
+                if len(matches) > INCLUDES_MAX:
+                    raise ValueError(f"an include in its config names over {INCLUDES_MAX} files")
+            for inc in sorted(matches):
+                got = requirepass(inc, budget, depth + 1)
+                found = found if got is None else got
+    return found
+
+
+def process_groups(pid, account):
+    """(gid, supplementary groups) a process runs with, from its status (whatever set them, in
+    whatever root it did); its account's from the box's own database when that can't be read."""
+    gid, groups = status_field(pid, "Gid"), status_field(pid, "Groups")
+    if len(gid) > 1 and gid[1].isdigit() and all(g.isdigit() for g in groups):
+        return int(gid[1]), [int(g) for g in groups]
+    return account.pw_gid, os.getgrouplist(account.pw_name, account.pw_gid)
+
+
+def server_password(pid, uid, conf):
+    """(the password a Redis server's config sets, or None; None) or (None, why it can't be read).
+    A child process reads it in the server's own root and working folder (as root may, chroot),
+    as the server's account alone (its uid and groups, for good: its config can't make hb read
+    what its account couldn't), holding nothing of hb's (a lock), and is stopped after
+    CONF_SECONDS: a config never holds the run up."""
+    try:
+        account = pwd.getpwuid(uid)
+        gid, groups = process_groups(pid, account)                  # the server's own
+    except (KeyError, OSError):
+        return None, f"its account (uid {uid}) has no name"
+    try:
+        r, w = os.pipe()
+    except OSError as e:
+        return None, f"its config couldn't be read: {e.strerror}"
+    try:
+        child = os.fork()
+    except OSError as e:
+        os.close(r)
+        os.close(w)
+        return None, f"its config couldn't be read: {e.strerror}"
+    if child == 0:
+        code = 1
+        try:
+            os.dup2(w, 3)                           # its answer; nothing else of hb's (its lock,
+            null = os.open(os.devnull, os.O_RDWR)   # even on 0-2 when hb started without them)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            os.closerange(4, os.sysconf("SC_OPEN_MAX"))
+            try:                                    # its working folder, then its root: whatever
+                os.chdir(f"{PROC}/{pid}/cwd")       # the namespace, the very folders it has
+                here = True
+            except OSError:
+                here = False
+            if os.geteuid() == 0:
+                os.chroot(f"{PROC}/{pid}/root")
+            if not here:
+                os.chdir("/")
+            if os.geteuid() == 0 and uid != 0:
+                os.setgroups(groups)
+                os.setgid(gid)
+                os.setuid(uid)
+            try:
+                found = requirepass(conf)
+                out = b"=" + os.fsencode(found) if found else b"-"     # emptied: none
+            except ValueError as e:
+                out = b"!" + str(e).encode(errors="replace")
+            while out:
+                out = out[os.write(3, out):]
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(w)
+    data, done, deadline = b"", False, time.monotonic() + CONF_SECONDS
+    with selectors.DefaultSelector() as sel:
+        sel.register(r, selectors.EVENT_READ)
+        while not done and len(data) <= 1 << 20:
+            left = deadline - time.monotonic()
+            if left <= 0 or not sel.select(left):
+                break
+            chunk = os.read(r, CHUNK)
+            data, done = data + chunk, not chunk
+    os.close(r)
+    if not done:
+        os.kill(child, signal.SIGKILL)
+    status = None
+    for _ in range(100):                            # one stuck in the kernel isn't waited for long
+        pid_, status = os.waitpid(child, os.WNOHANG)
+        if pid_:
+            break
+        status = None
+        time.sleep(0.01)
+    if not done:
+        return None, f"its config ({conf}) couldn't be read in {CONF_SECONDS} s"
+    if status is None or not os.WIFEXITED(status) or os.WEXITSTATUS(status):
+        return None, f"its config ({conf}) couldn't be read"     # what it said may be part of it
+    if data.startswith(b"="):
+        return os.fsdecode(data[1:]), None
+    if data == b"-":
+        return None, None
+    if data.startswith(b"!"):
+        return None, data[1:].decode(errors="replace")
+    return None, f"its config ({conf}) couldn't be read"
+
+
+def server_processes():
+    """([(pid, flavour, program, uid, name)], None) of the database servers the box runs itself
+    (name: the program's own, redis6 for redis6-server, say): in its own process space (not a
+    container's), by a system account or root, from a root-owned program. (None, why) when /proc
+    can't be read, or one that may be such a server can't be looked at (root without
+    CAP_SYS_PTRACE, as in a container): never a server left out unsaid."""
+    own = status_field(1, "NSpid")
+    try:
+        own_ns = os.readlink(f"{PROC}/1/ns/pid")
+    except OSError:
+        own_ns = None
+    least, found = uid_min(), []
+    try:
+        pids = sorted(int(e) for e in os.listdir(PROC) if e.isdigit())
+    except OSError as e:
+        return None, f"{PROC} can't be read: {e.strerror}"
+    for pid in pids:
+        # Who runs it and where, from its status (anyone may read it), before its program
+        uid, nspid = status_field(pid, "Uid"), status_field(pid, "NSpid")
+        if len(uid) < 2 or not uid[1].isdigit() or (0 < int(uid[1]) and int(uid[1]) >= least):
+            continue                                # a login user's own (or gone)
+        if own and nspid and len(nspid) != len(own):
+            continue                                # a container's: hb asks its engine
+        prog, why = program(pid)
+        if not prog:
+            comm = (read(f"{PROC}/{pid}/comm") or "").strip()
+            if why and server_flavour(comm):
+                return None, f"pid {pid} ({comm}) can't be looked at: {why}"
+            continue
+        base = os.path.basename(prog)
+        m = REDIS_PROGRAM.fullmatch(base)
+        flavour, name = server_flavour(base), m.group(1) if m else base
+        if not flavour:
+            continue
+        if not (own and nspid):                     # a kernel without NSpid
+            try:
+                if own_ns and os.readlink(f"{PROC}/{pid}/ns/pid") != own_ns:
+                    continue
+            except OSError:
+                continue
+        try:                                        # the running file itself, deleted or not
+            if not root_alone(os.stat(f"{PROC}/{pid}/exe")):
+                continue
+        except OSError:
+            continue
+        if flavour == "postgres":
+            ppid = status_field(pid, "PPid")
+            if ppid and ppid[0].isdigit() and os.path.basename(program(int(ppid[0]))[0] or "") in SERVER_PROGRAMS:
+                continue                            # one of the server's own workers
+        if m:                                       # the server, not a sentinel (no data) or a check
+            title = (read(f"{PROC}/{pid}/cmdline") or "").replace("\0", " ").split()
+            if (read(f"{PROC}/{pid}/comm") or "").strip() != f"{name}-server" or "[sentinel]" in title:
+                continue
+        if flavour == "mysql" and is_mariadb(pid):  # MariaDB before 10.5 was mysqld too
+            flavour = "mariadb"
+        found.append((pid, flavour, prog, int(uid[1]), name))
+    return found, None
+
+
+def started(pid):
+    """When a process started (ticks since boot, its stat's 22nd field): a pid and this are one
+    process, never another that got the pid later; None."""
+    fields = (read(f"{PROC}/{pid}/stat") or "").rsplit(")", 1)[-1].split()
+    return fields[19] if len(fields) > 19 else None
+
+
+def server_place(pid, flavour, prog, uid, name):
+    """A server's place, but for its where; its recipes in recipe; in port, the port it listens on
+    (or None), its usual one first, whether hb can use it or not (so its name stays); the process
+    it is in in started (see restarted); and in as, None (root) or the account its commands run as
+    ([uid, gid, groups]: started so, never by a tool that would outlive a timeout)."""
+    unix, tcp, abstract = listening(pid)
+    listens = bool(unix or tcp or abstract)
+    kind, usual = FLAVOURS[flavour], USUAL_PORT[FLAVOURS[flavour]]
+    shown = os.path.join(os.path.dirname(prog), f"{name}-server") if kind == "redis" else prog
+    tcp = [(a, p) for a, p in tcp if not (kind == "mysql" and p == 33060)]       # MySQL's X protocol
+    heard = {p for _, p in tcp} | ({int(m.group(1)) for m in map(PG_SOCKET.fullmatch, unix + abstract) if m}
+                                   if kind == "postgres" else set())
+    tcp = ports(pid, tcp, usual)
+    place = {"source": "host", "image": flavour, "label": f"{shown} (pid {pid})", "why": None, "prefix": [],
+             "env": {"PATH": SAFE_PATH, "LC_ALL": "C", "HOME": "/root"}, "fields": {}, "recipe": [],
+             "port": usual if usual in heard else min(heard, default=None), "pid": pid, "listens": listens,
+             "started": (pid, started(pid)), "endpoint": None, "as": None}
+    try:
+        place["env"]["HOME"] = pwd.getpwuid(0).pw_dir
+    except KeyError:
+        pass
+    nowhere = "it listens on no socket hb can reach (only root or its account may have put one there)"
+    if kind == "postgres":
+        socks = sockets(pid, [s for s in unix if PG_SOCKET.fullmatch(s)], uid)
+        if socks:
+            sock = socks[0][0]
+            host, port = os.path.dirname(sock), PG_SOCKET.fullmatch(sock).group(1)
+            place["endpoint"] = ["unix", sock]
+        elif tcp:
+            host, port = local(tcp[0][0]), str(tcp[0][1])
+            place["endpoint"] = ["tcp", *tcp[0]]
+        else:
+            return {**place, "why": nowhere}
+        try:
+            account = pwd.getpwuid(uid)
+        except KeyError:
+            return {**place, "why": f"its account (uid {uid}) has no name"}
+        tools = [tool([t], os.path.dirname(prog)) for t in ("psql", "pg_dump", "pg_dumpall")]
+        if None in tools:
+            return {**place, "why": "psql, pg_dump or pg_dumpall isn't there (root's alone)"}
+        psql, pg_dump, pg_dumpall = tools
+        conn = ["-h", host, "-p", port]
+        place["env"]["HOME"] = account.pw_dir
+        place["as"] = [account.pw_uid, *process_groups(pid, account)]
+        place["recipe"] = [(".sql", [psql, "-X", "-A", "-t", "-w", *conn, "-d", "postgres", "-c", PG_LIST],
+                            [pg_dump, "-w", *conn, "-d"]),
+                           (".globals.sql", None, [pg_dumpall, "-w", *conn, "-l", "postgres", "--globals-only"])]
+        return place
+    if kind == "mysql":
+        socks = sockets(pid, [s for s in unix if "mysqlx" not in os.path.basename(s)], uid)
+        if socks:       # the socket, whatever root's option files say (protocol=tcp, a host)
+            conn = ["--protocol=SOCKET", "--host=localhost", f"--socket={socks[0][0]}"]
+            place["endpoint"] = ["unix", socks[0][0]]
+        elif tcp:
+            conn = ["--protocol=TCP", f"--host={local(tcp[0][0])}", f"--port={tcp[0][1]}"]
+            place["endpoint"] = ["tcp", *tcp[0]]
+        else:
+            return {**place, "why": nowhere}
+        names = (["mariadb", "mysql"], ["mariadb-dump", "mysqldump"]) if flavour == "mariadb" else (["mysql"], ["mysqldump"])
+        client, dumper = tool(names[0]), tool(names[1])
+        if not (client and dumper):
+            return {**place, "why": f"{' or '.join(names[0])} and {' or '.join(names[1])} aren't there (root's alone)"}
+        rc, out, err = util.run(dumper, "--help", timeout=30, env=place["env"])
+        if rc:
+            return {**place, "why": f"{dumper} --help: {last_line(err, rc)}"}
+        extra = [MY_GTID] if MY_GTID.split("=")[0] in out else []      # mysqldump's: each file on its own
+        place["recipe"] = [(".sql", [client, *conn, "--local-infile=0", "-N", "-B", "-e", MY_LIST],
+                            [dumper, *conn, *MY_DUMP, *extra, "--databases"])]
+        if flavour == "mariadb" and "--system=" in out:
+            place["recipe"].append((".users.sql", None, [dumper, *conn, "--system=users"]))
+        return place
+    # Redis or Valkey: its socket, else a port it listens on; the password its config sets
+    socks = sockets(pid, unix, uid)
+    if socks:
+        conn = ["-s", socks[0][0]]
+        place["endpoint"] = ["unix", socks[0][0]]
+    elif tcp:
+        conn = ["-h", local(tcp[0][0]), "-p", str(tcp[0][1])]
+        place["endpoint"] = ["tcp", *tcp[0]]
+    else:
+        return {**place, "why": nowhere}
+    cli = tool([f"{name}-cli"], os.path.dirname(prog)) or tool(["valkey-cli", "redis-cli"])
+    if not cli:
+        return {**place, "why": f"{name}-cli isn't there (root's alone)"}
+    conf = redis_conf(pid, name)
+    secret, why = server_password(pid, uid, conf) if conf else (None, None)
+    if why:
+        return {**place, "why": why}
+    if secret and "\0" in secret:
+        return {**place, "why": f"its requirepass (in {conf}) holds a NUL, which hb can't pass on"}
+    if secret:
+        place["env"]["REDISCLI_AUTH"] = secret
+    place["recipe"] = [(".rdb", None, [cli, *conn, "--rdb", "-"])]
+    return place
+
+
+def host_places():
+    """(the box's own database servers as places, None) or (None, why they can't be listed):
+    _host/<flavour>, or <flavour>-<port> when not on its kind's usual port, so a server keeps its
+    name whatever else runs. One hb can't dump has its recipe's dumps all the same, never run, so
+    they're owed (and fail, saying why); so have two that would share a name."""
+    servers, why = server_processes()
+    if servers is None:
+        return None, why
+    found = [server_place(*s) for s in servers]
+    for p in found:     # starting or stopping: which it is (its port, so its name) can't be told
+        if not p["listens"]:
+            return None, f"{p['label']} listens on nothing (starting or stopping?)"
+    for p in found:
+        port = p["port"]
+        usual = port in (None, USUAL_PORT[FLAVOURS[p["image"]]])
+        p["where"] = f"_host/{p['image']}" if usual else f"_host/{p['image']}-{port}"
+    for p in found:
+        same = [q for q in found if q["where"] == p["where"]]
+        if len(same) > 1:
+            p["why"] = (f"{len(same)} servers would share {p['where']} (pids "
+                        + ", ".join(str(q["pid"]) for q in same)
+                        + "): hb tells them apart by their port alone")
+        if p["why"]:
+            shape = RECIPES[p["image"] if p["image"] in RECIPES else FLAVOURS[p["image"]]]
+            p["recipe"] = [(suffix, ["false"] if each else None, ["false"]) for suffix, each, _ in shape]
+    return sorted(found, key=lambda p: (p["where"], p["label"])), None
+
+
+# --- what is dumped where ---------------------------------------------------------------------------
+
+def plan(place, rules, auto):
+    """What is dumped from a place: [(suffix, each, command)], each the command that lists the
+    databases or None; commands as they run in the place (after its prefix)."""
+    if place["source"] == "host":
+        return place.get("recipe", []) if FLAVOURS[place["image"]] in auto else []
+    name = image_name(place["image"])
+    ruled = [(r.get("suffix", ".sql"), r.get("each"), r["command"]) for r in rules if name in r["images"]]
+    if ruled:
+        return ruled
+    recipe = AUTO_IMAGES.get(name)
+    return RECIPES[recipe] if recipe and FLAVOURS[recipe] in auto else []
+
+
+def targets(places, rules, auto=()):
+    """What is dumped from places, as dicts: key (the file's path below the folder; for a list
+    of databases, <where>/*<suffix>), the place's where, source, image, label, prefix, env and
+    fields, command, each (None, or the command that lists the databases), suffix, why (None, or
+    why it can't be dumped), sorted by key."""
+    found, keys = [], set()
+    for p in places:
+        for suffix, each, command in plan(p, rules, auto):
+            key = f"{p['where']}/*{suffix}" if each else f"{p['where']}{suffix}"
             if key in keys:                     # the same container listed twice: one dump, one record
                 continue
-            why = None
-            if not (LABEL.fullmatch(ns) and POD.fullmatch(pod) and LABEL.fullmatch(name)):
-                why = "a name hb won't use in a file name"
-            elif phase != "Running":
-                why = f"pod {phase}"
             keys.add(key)
-            found.append({"key": key, "ns": ns, "pod": pod, "container": name, "image": image,
-                          "command": rule["command"], "each": each, "suffix": suffix, "why": why})
+            found.append({"key": key, "where": p["where"], "source": p["source"], "image": p["image"],
+                          "label": p["label"], "prefix": p["prefix"], "env": p["env"], "fields": p["fields"],
+                          "command": command, "each": each, "suffix": suffix, "why": p["why"],
+                          "started": p.get("started"), "endpoint": p.get("endpoint"), "as": p.get("as")})
     return sorted(found, key=lambda t: t["key"])
 
 
-def inventory(pods, rules, known=()):
-    """The containers that hold a database, from a database's image, one a rule names or one in
-    known: [<namespace>/<pod>/<container>, image], sorted."""
+def restarted(t):
+    """Why a server on the box is no longer as it was looked at, or None: the same process (its
+    pid and when it started), still listening where hb reaches it (its socket or port could be
+    another's by now). Checked just before each of its commands runs."""
+    if not t.get("started"):
+        return None
+    pid, when = t["started"]
+    if when is None or started(pid) != when:
+        return f"not run: its server (pid {pid}) stopped since hb looked"
+    kind, *where = t.get("endpoint") or [None]
+    if (kind == "unix" and peer(where[0]) != pid) or (kind == "tcp" and tuple(where) not in listening(pid)[1]):
+        return f"not run: its server (pid {pid}) no longer listens where hb looked"
+    if started(pid) != when:                        # the listener's pid, still that process after the wait
+        return f"not run: its server (pid {pid}) stopped since hb looked"
+    return None
+
+
+def holds_database(place, named):
+    return place["source"] == "host" or image_name(place["image"]) in DATABASE_IMAGES | named
+
+
+def inventory(places, rules, known=()):
+    """What holds a database: the box's servers, and containers from a database's image, one a
+    rule names or one in known: [<where>, image], sorted."""
     named = {x for r in rules for x in r["images"]} | set(known)
-    return sorted([list(x) for x in {(f"{ns}/{pod}/{name}", image) for ns, pod, _, name, image in containers(pods)
-                                     if image_name(image) in DATABASE_IMAGES | named}])
+    return sorted([list(x) for x in {(p["where"], p["image"]) for p in places if holds_database(p, named)}])
 
 
 def recorded_inventory(rec):
@@ -266,22 +1238,57 @@ def known_images(rec, rules, ignore):
     return sorted((before | {x for r in rules for x in r["images"]} | set(ignore)) - DATABASE_IMAGES)
 
 
-def uncovered(found, rules, ignore):
-    """Of an inventory, what no rule dumps and ignore doesn't name."""
-    known = {x for r in rules for x in r["images"]} | set(ignore)
-    return [[where, image] for where, image in found if image_name(image) not in known]
+def covered(where, image, rules, ignore, auto):
+    """Whether something dumps what holds a database, or the ignore list names it."""
+    name = image_name(image)
+    if name in ignore:
+        return True
+    if source_of(where) == "host":
+        return FLAVOURS.get(name) in auto
+    recipe = AUTO_IMAGES.get(name)
+    return name in {x for r in rules for x in r["images"]} or bool(recipe and FLAVOURS[recipe] in auto)
 
 
-def list_pods():
-    """(pods as kubectl's JSON, None) or (None, why not)."""
-    rc, out, err = util.run(*KUBECTL, "get", "pods", "-A", "-o", "json", timeout=300)
-    if rc:
-        return None, f"kubectl get pods: {(err.strip().splitlines() or [f'exit {rc}'])[-1][:200]}"
-    try:
-        return json.loads(out), None
-    except ValueError as e:
-        return None, f"kubectl get pods: {e}"
+def uncovered(found, rules, ignore, auto=()):
+    """Of an inventory, what nothing dumps and ignore doesn't name."""
+    return [[where, image] for where, image in found if not covered(where, image, rules, ignore, auto)]
 
+
+SOURCE_WHAT = {"k8s": "the pods", "docker": "docker's containers", "podman": "podman's containers",
+               "host": "the box's servers"}
+
+
+def look(source, before):
+    """(the places a source has, None) or (None, why it couldn't be looked at). A cluster or an
+    engine the box hasn't is nothing to look at, unless the last run found something there (before:
+    the wheres it had)."""
+    before_sources = {source_of(w) for w in before}
+    if source == "host":
+        return host_places()
+    if source == "k8s":
+        if not os.path.exists(KUBECTL[0]):
+            return (None, f"{KUBECTL[0]} isn't there any more") if source in before_sources else ([], None)
+        pods, why = list_pods()
+        return (k8s_places(pods), None) if pods is not None else (None, why)
+    if not engine_on(source):
+        return (None, f"{source} isn't running") if source in before_sources else ([], None)
+    return engine_places(source, before)
+
+
+def look_everywhere(last):
+    """(places, {source: why it couldn't be looked at}) for every source."""
+    before = {w for w, _ in recorded_inventory(last)} | {entry_where(d) for d in last.get("dumps", {}).values()}
+    places, errors = [], {}
+    for source in ("k8s", *ENGINES, "host"):
+        got, why = look(source, before)
+        if why:
+            errors[source] = why
+        else:
+            places += got
+    return places, errors
+
+
+# --- running a dump --------------------------------------------------------------------------------
 
 def disk_room(where):
     """The bytes that may still be written to the disk holding where (a path or an open fd)
@@ -296,15 +1303,18 @@ def write_all(fd, data):
         view = view[os.write(fd, view):]
 
 
-def stream(cmd, fd, limit, over=None, timeout=TIMEOUT):
-    """Run cmd with its standard output into fd: (exit code, the end of its error output, why it
-    was stopped or None, bytes written). It writes at most limit bytes (more is stopped, as over
-    says, or as all that was left of backup.dumps_max_mb), and never more than the disk has above
-    its MIN_FREE_PERCENT reserve (measured first, counted down with each write, measured again
-    every SPACE_EVERY bytes for other writers); it keeps only the last ERR_KEEP bytes of the error
-    output, and stops it after timeout seconds."""
+def stream(cmd, fd, limit, over=None, timeout=TIMEOUT, env=None, creds=None):
+    """Run cmd (in /, with env when given; as creds, [uid, gid, groups], when given: the process
+    itself, so a timeout stops it) with its standard output into fd: (exit code, the end
+    of its error output, why it was stopped or None, bytes written). It writes at most limit bytes
+    (more is stopped, as over says, or as all that was left of backup.dumps_max_mb), and never
+    more than the disk has above its MIN_FREE_PERCENT reserve (measured first, counted down with
+    each write, measured again every SPACE_EVERY bytes for other writers); it keeps only the last
+    ERR_KEEP bytes of the error output, and stops it after timeout seconds."""
     try:
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+        who = {"user": creds[0], "group": creds[1], "extra_groups": creds[2]} if creds else {}
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
+                             cwd="/", env=env, **who)
     except OSError as e:
         return 127, str(e), None, 0
     deadline = time.monotonic() + timeout
@@ -355,7 +1365,7 @@ def stream(cmd, fd, limit, over=None, timeout=TIMEOUT):
     return p.returncode, err.decode(errors="replace"), stop, size
 
 
-def into(part, cmd, limit, over=None, timeout=TIMEOUT):
+def into(part, cmd, limit, over=None, timeout=TIMEOUT, env=None, creds=None):
     """stream(), into a new (emptied) part file: (exit code, error output, stop, bytes)."""
     try:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -363,27 +1373,29 @@ def into(part, cmd, limit, over=None, timeout=TIMEOUT):
         return None, "", f"can't write {part}: {e.strerror}", 0
     try:
         os.fchmod(fd, 0o600)                        # whatever the umask: a dump is root's only
-        return stream(cmd, fd, limit, over, timeout)
+        return stream(cmd, fd, limit, over, timeout, env, creds)
     finally:
         os.close(fd)
 
 
 def exec_cmd(t, command):
-    return [*KUBECTL, "exec", "-n", t["ns"], t["pod"], "-c", t["container"], "--", *command]
+    """How a command runs in a target's place: in its container, or on the box (as its server's
+    account: the target's as)."""
+    return [*t["prefix"], *command]
 
 
-def into_twice(part, cmd, limit, over=None, timeout=TIMEOUT):
+def into_twice(part, cmd, limit, over=None, timeout=TIMEOUT, env=None, creds=None, again=True):
     """into(), once more when a signal hb didn't send ended it: (exit code, error output, stop,
     bytes, why it ran twice or None)."""
     end = time.monotonic() + timeout                # both tries together
-    rc, err, stop, size = into(part, cmd, limit, over, timeout)
+    rc, err, stop, size = into(part, cmd, limit, over, timeout, env=env, creds=creds)
     retried = None
     # A signal hb didn't send: snap runs each kubectl in a systemd scope, under root's user
     # manager while one runs (a sudo or a cron job of root's started it), and that manager
     # stopping ends the scope. A second try gets a scope of its own, and what's left of the time.
-    if stop is None and rc is not None and rc < 0 and end - time.monotonic() > 0:
+    if again and stop is None and rc is not None and rc < 0 and end - time.monotonic() > 0:
         retried = f"killed by {util.signal_name(rc)}"
-        rc, err, stop, size = into(part, cmd, limit, over, end - time.monotonic())
+        rc, err, stop, size = into(part, cmd, limit, over, end - time.monotonic(), env=env, creds=creds)
     return rc, err, stop, size, retried
 
 
@@ -419,7 +1431,8 @@ def dump_one(t, dest, limit, timeout=TIMEOUT):
     make_folders(os.path.dirname(dest))             # <ns>/<pod>, and /<container> for a rule with each
     # Never another dump's file: no published name starts with a dot (names, labels, pod names)
     part = os.path.join(os.path.dirname(dest), "." + os.path.basename(dest) + ".partial")
-    rc, err, stop, size, retried = into_twice(part, exec_cmd(t, t["command"]), limit, timeout=timeout)
+    rc, err, stop, size, retried = into_twice(part, exec_cmd(t, t["command"]), limit, timeout=timeout,
+                                              env=t.get("env"), creds=t.get("as"), again=not t.get("started"))
     if stop is None and rc == 0 and size > 0:
         os.rename(part, dest)
         return None, size, retried
@@ -431,10 +1444,11 @@ def dump_one(t, dest, limit, timeout=TIMEOUT):
 
 
 def list_databases(t, scratch, timeout=LIST_TIMEOUT):
-    """Run the target's each in its container, its output into the scratch file (then removed):
+    """Run the target's each in its place, its output into the scratch file (then removed):
     (the names it listed, as bytes, in order and once each, None) or (None, why not)."""
     rc, err, stop, _, retried = into_twice(scratch, exec_cmd(t, t["each"]), LIST_MAX,
-                                           f"its list is over {LIST_MAX >> 10} KB", timeout)
+                                           f"its list is over {LIST_MAX >> 10} KB", timeout, env=t.get("env"),
+                                           creds=t.get("as"), again=not t.get("started"))
     try:
         with open(scratch, "rb") as f:
             data = f.read(LIST_MAX + 1)
@@ -472,7 +1486,7 @@ def listed(raw):
 
 
 def name_key(t, part):
-    """<namespace>/<pod>/<container>/<part><suffix>, from the target's key (its list's)."""
+    """<where>/<part><suffix>, from the target's key (its list's)."""
     return t["key"][:-len("*" + t["suffix"])] + part + t["suffix"]
 
 
@@ -501,6 +1515,15 @@ def recover():
         os.rename(old, final)                       # back to the run before it
 
 
+def record_errors(rec):
+    """{source: why it couldn't be looked at} of a record (one from before had the pods' alone)."""
+    if not rec:
+        return {}
+    if "errors" in rec:
+        return rec["errors"]
+    return {"k8s": rec["error"]} if rec.get("error") else {}
+
+
 def dump_all(b):
     """One run: dumps into a new folder that then replaces the old one. The record is returned."""
     final = folder()
@@ -510,13 +1533,15 @@ def dump_all(b):
     before = last.get("dumps", {})
     start = int(time.time())
     deadline = time.monotonic() + RUN_SECONDS       # what's left after it isn't run
-    rec = {"ts": start, "error": None, "dumps": {}, "inventory": []}
+    rec = {"ts": start, "error": None, "errors": {}, "dumps": {}, "inventory": []}
     # Left by a run that was interrupted. With the folder in place, both are out of date: the
     # disk holds two generations at most, the folder's and the one this run writes.
     shutil.rmtree(new, ignore_errors=True)
     shutil.rmtree(old, ignore_errors=True)
     os.makedirs(new, mode=0o700)
-    pods, rec["error"] = list_pods()
+    places, errors = look_everywhere(last)
+    rec["errors"], rec["error"] = errors, errors.get("k8s")
+    rules, auto = b["dumps"], b["dumps_auto"]
     room = b["dumps_max_mb"] * MB                   # what this run's dumps may still take
 
     def left():
@@ -539,7 +1564,7 @@ def dump_all(b):
             prev = {"first_seen": base.get("last_ok") or base.get("first_seen", start), "last_ok": None}
         else:
             prev = {}
-        d = {"ns": t["ns"], "pod": t["pod"], "container": t["container"], "image": t["image"],
+        d = {**t["fields"], "where": t["where"], "image": t["image"],
              "first_seen": prev.get("first_seen", start), "last_ok": prev.get("last_ok")}
         if name is not None:
             d.update(name=name, list=t["key"])
@@ -551,7 +1576,9 @@ def dump_all(b):
             why = f"not run: this run's dumps took all of backup.dumps_max_mb ({b['dumps_max_mb']} MB)"
         elif disk_room(new) <= 0:
             why = f"not run: the disk has under {MIN_FREE_PERCENT}% free"
-        elif left() <= 0:
+        elif (moved := restarted(t)):               # asked once: what it said is what counts
+            why = moved
+        elif left() <= 0:                           # after it: asking may have waited
             why = out_of_time()
         else:
             one = t if name is None else {**t, "command": [*t["command"], name]}
@@ -564,68 +1591,86 @@ def dump_all(b):
             d["last_ok"] = start
         rec["dumps"][key] = d
 
-    if pods is None:                                # nothing dumped: what was there is still owed
-        for key, d in before.items():
-            rec["dumps"][key] = {**d, "ok": False, "error": "the pods couldn't be listed", "bytes": 0}
-        # Every list goes unread too: those the record knows, and those a rule with each has now
-        # for a container the last inventory had. Each from now (or when it first went unread,
-        # or what an old rule's dump for the container owed), which a database it names later
-        # owes from, as after a list that failed.
-        unread = {d["list"]: (d["ns"], d["pod"], d["container"], d["image"]) for d in before.values() if d.get("list")}
-        for where, image in recorded_inventory(last):
-            parts = where.split("/")
-            for rule in b["dumps"]:
-                if rule.get("each") and image_name(image) in rule["images"] and len(parts) == 3:
-                    unread.setdefault(f"{where}/*{rule.get('suffix', '.sql')}", (*parts, image))
-        for key, (ns, pod, container, image) in unread.items():
+    # A place that couldn't be looked at: what was there is still owed, nothing is dumped from it
+    last_inventory = recorded_inventory(last)
+    for source, problem in sorted(errors.items()):
+        what = f"{SOURCE_WHAT[source]} couldn't be listed"
+        mine = {k: d for k, d in before.items() if source_of(entry_where(d)) == source}
+        for key, d in mine.items():
+            rec["dumps"][key] = {**d, "ok": False, "error": what, "bytes": 0}
+        # Every list goes unread too: those the record knows, and those a rule with each (or
+        # dumps_auto) has now for a place the last inventory had. Each from now (or when it first
+        # went unread, or what an old rule's dump for the container owed), which a database it
+        # names later owes from, as after a list that failed.
+        unread = {d["list"]: (entry_where(d), d["image"], d) for d in mine.values() if d.get("list")}
+        for where, image in last_inventory:
+            if source_of(where) != source:
+                continue
+            place = {"source": source, "where": where, "image": image}
+            for suffix, each, _ in plan(place, rules, auto):
+                if each:
+                    unread.setdefault(f"{where}/*{suffix}", (where, image, None))
+        for key, (where, image, d) in unread.items():
             if key in rec["dumps"]:
                 continue
             legacy = before.get(key.replace("/*", "", 1))
             since = (legacy.get("last_ok") or legacy.get("first_seen", start)
                      if legacy and "name" not in legacy and "list" not in legacy else start)
-            rec["dumps"][key] = {"ns": ns, "pod": pod, "container": container, "image": image,
-                                 "first_seen": since, "last_ok": None, "ok": False,
-                                 "error": "the pods couldn't be listed", "bytes": 0}
-        rec["inventory"] = recorded_inventory(last)
-        # What runs is unknown: the last run's known stays as it was (config come and gone since
-        # isn't added; what the config names counts in the next run anyway).
-        rec["known"] = last["known"] if "known" in last else known_images(last, [], [])
+            parts = where.split("/")
+            fields = ({"ns": parts[0], "pod": parts[1], "container": parts[2]}
+                      if source == "k8s" and len(parts) == 3 else {})
+            rec["dumps"][key] = {**fields, "where": where, "image": image, "first_seen": since, "last_ok": None,
+                                 "ok": False, "error": what, "bytes": 0}
+        rec["inventory"] += [x for x in last_inventory if source_of(x[0]) == source]
+    known = known_images(last, rules, b["dumps_ignore"])
+    rec["inventory"] = sorted(rec["inventory"] + inventory(places, rules, known))
+    seen_images = {image_name(image) for where, image in rec["inventory"]}
+    if errors:
+        # What runs is partly unknown: what the last run that looked everywhere knew stays known
+        # (as it was: config come and gone since isn't added; what the config names counts in the
+        # next run anyway), with what the places hold now (those that couldn't be looked at, as
+        # they were). Several such runs in a row never pile up what they see.
+        settled = last.get("known_settled", last["known"] if "known" in last else known_images(last, [], []))
+        rec["known_settled"] = sorted(settled)
+        rec["known"] = sorted((set(settled) | seen_images) - DATABASE_IMAGES)
     else:
-        rec["inventory"] = inventory(pods, b["dumps"], known_images(last, b["dumps"], b["dumps_ignore"]))
         # Kept: what the config names, and what still runs. An image whose rule went stays known
         # while its containers run, and goes with them.
-        rec["known"] = sorted(({x for r in b["dumps"] for x in r["images"]} | set(b["dumps_ignore"])
-                               | {image_name(image) for _, image in rec["inventory"]}) - DATABASE_IMAGES)
-        for t in targets(pods, b["dumps"]):
-            if not t["each"]:
-                dump_into(t, t["key"], t["why"])
-                continue
-            # What its databases owe until they have their own record: what its list owed when it
-            # failed last time; or, for a rule that had no each until now, what the container's
-            # dump (<container><suffix>) owed.
-            owing = before.get(t["key"])
-            legacy = before.get(t["key"].replace("/*", "", 1))
-            base = (owing if owing and "name" not in owing else
-                    legacy if legacy and "name" not in legacy and "list" not in legacy else None)
-            if t["why"]:
-                names, why = None, t["why"]
-            elif left() <= 0:
-                names, why = None, out_of_time()
-            else:
-                names, why = list_databases(t, os.path.join(new, ".list.partial"), min(LIST_TIMEOUT, left()))
-            if names is None:
-                # The databases it had are still owed, and so is its list: from when it first
-                # failed, which a database it lists later owes from too (it may have been there).
-                why = why if t["why"] or why.startswith("not run") else f"its databases couldn't be listed: {why}"
-                had = {k: d["name"] for k, d in before.items() if d.get("list") == t["key"] and "name" in d}
-                for key, name in sorted(had.items()):
-                    dump_into(t, key, why, name)
-                dump_into(t, t["key"], why, base=base)
-                continue
-            for raw in names:
-                name, part = listed(raw)
-                dump_into(t, name_key(t, part), None if name else "a database name hb won't use in a file name",
-                          part, base)
+        rec["known"] = sorted(({x for r in rules for x in r["images"]} | set(b["dumps_ignore"]) | seen_images)
+                              - DATABASE_IMAGES)
+        rec["known_settled"] = rec["known"]
+    for t in targets(places, rules, auto):
+        if not t["each"]:
+            dump_into(t, t["key"], t["why"])
+            continue
+        # What its databases owe until they have their own record: what its list owed when it
+        # failed last time; or, for a rule that had no each until now, what the container's
+        # dump (<container><suffix>) owed.
+        owing = before.get(t["key"])
+        legacy = before.get(t["key"].replace("/*", "", 1))
+        base = (owing if owing and "name" not in owing else
+                legacy if legacy and "name" not in legacy and "list" not in legacy else None)
+        if t["why"]:
+            names, why = None, t["why"]
+        elif (moved := restarted(t)):
+            names, why = None, moved
+        elif left() <= 0:
+            names, why = None, out_of_time()
+        else:
+            names, why = list_databases(t, os.path.join(new, ".list.partial"), min(LIST_TIMEOUT, left()))
+        if names is None:
+            # The databases it had are still owed, and so is its list: from when it first
+            # failed, which a database it lists later owes from too (it may have been there).
+            why = why if t["why"] or why.startswith("not run") else f"its databases couldn't be listed: {why}"
+            had = {k: d["name"] for k, d in before.items() if d.get("list") == t["key"] and "name" in d}
+            for key, name in sorted(had.items()):
+                dump_into(t, key, why, name)
+            dump_into(t, t["key"], why, base=base)
+            continue
+        for raw in names:
+            name, part = listed(raw)
+            dump_into(t, name_key(t, part), None if name else "a database name hb won't use in a file name",
+                      part, base)
     rec["seconds"] = int(time.time()) - start
     util.write_json(os.path.join(new, RECORD), rec)
     shutil.rmtree(old, ignore_errors=True)
@@ -644,8 +1689,19 @@ def plural(n, word):
     return f"{n} {word}" + ("" if n == 1 else "s")
 
 
-def covered(paths, path):
+def in_paths(paths, path):
     return any(path == p.rstrip("/") or path.startswith(p.rstrip("/") + "/") for p in paths)
+
+
+def nobody_notes(found):
+    """What uncovered says, a note each for the containers and the box's servers."""
+    notes = []
+    for host, word, where in ((False, "database container", ""), (True, "database server", " on the box")):
+        some = [x for x in found if (source_of(x[0]) == "host") == host]
+        if some:
+            notes.append(f"{plural(len(some), word)}{where} no rule dumps, "
+                         f"{some[0][0]} ({some[0][1]}){' and more' if len(some) > 1 else ''} (sudo hb dump list)")
+    return notes
 
 
 def verdict(cfg, now=None):
@@ -654,9 +1710,9 @@ def verdict(cfg, now=None):
     problem = settings_problem(b)
     if problem:
         return 2, f"fail: {problem}"
-    if not b["dumps"]:
-        return 0, "ok: not configured (backup.dumps is empty)"
-    notes = [] if covered(b["paths"], folder()) else [f"{folder()} isn't in backup.paths"]
+    if not configured(b):
+        return 0, "ok: not configured (backup.dumps and backup.dumps_auto are empty)"
+    notes = [] if in_paths(b["paths"], folder()) else [f"{folder()} isn't in backup.paths"]
     rec = read_record()
     if not rec:
         return 1, "warn: " + "; ".join(["no dumps yet (sudo hb dump run, or the next backup)"] + notes)
@@ -673,17 +1729,16 @@ def verdict(cfg, now=None):
                    " (sudo hb dump status)")
     if hours >= b["warn_hours"]:
         notes.insert(0, f"last dump run {hours:.0f} h ago")
-    if rec.get("error"):
-        notes.append("the pods couldn't be listed (sudo hb dump status)")
-    elif failed:
+    errors = record_errors(rec)
+    for source in sorted(errors):
+        notes.append(f"{SOURCE_WHAT[source]} couldn't be listed (sudo hb dump status)")
+    if failed and not errors:
         notes.append(f"{len(failed)} of {plural(len(dumps), 'dump')} failed (sudo hb dump status)")
-    elif not dumps:
-        notes.append("backup.dumps matched no container (sudo hb dump list)")
+    elif not dumps and not errors:
+        notes.append("backup.dumps matched no container (sudo hb dump list)" if not b["dumps_auto"]
+                     else "no database found to dump (sudo hb dump list)")
     # By the config as it is now; a record from before the inventory has what was uncovered then
-    nobody = uncovered(recorded_inventory(rec), b["dumps"], b["dumps_ignore"])
-    if nobody:
-        notes.append(f"{plural(len(nobody), 'database container')} no rule dumps, "
-                     f"{nobody[0][0]} ({nobody[0][1]}){' and more' if len(nobody) > 1 else ''} (sudo hb dump list)")
+    notes += nobody_notes(uncovered(recorded_inventory(rec), b["dumps"], b["dumps_ignore"], b["dumps_auto"]))
     if notes:
         return 1, "warn: " + "; ".join(notes)
     size = sum(d.get("bytes", 0) for d in dumps.values())
@@ -692,39 +1747,42 @@ def verdict(cfg, now=None):
 
 def do_run(cfg):
     os.umask(0o077)
-    rules = cfg["backup"]["dumps"]
-    if not rules:
-        print("nothing to dump (backup.dumps is empty)")
+    b = cfg["backup"]
+    if not configured(b):
+        print("nothing to dump (backup.dumps and backup.dumps_auto are empty)")
         return 0
     os.makedirs(util.STATE, mode=0o700, exist_ok=True)
     with util.Lock(folder() + ".lock"):
-        rec = dump_all(cfg["backup"])
+        rec = dump_all(b)
     dumps = rec["dumps"]
     bad = {k: d for k, d in dumps.items() if not d["ok"]}
-    if rec["error"]:
-        print(f"no dumps: {rec['error']}")
-    else:
-        print(f"{len(dumps) - len(bad)} of {plural(len(dumps), 'dump')} made into {folder()}, "
-              f"{mb(sum(d['bytes'] for d in dumps.values()))}, {rec['seconds']} s")
+    for source, why in sorted(rec["errors"].items()):
+        print(f"{SOURCE_WHAT[source]} couldn't be listed: {why}")
+    print(f"{len(dumps) - len(bad)} of {plural(len(dumps), 'dump')} made into {folder()}, "
+          f"{mb(sum(d['bytes'] for d in dumps.values()))}, {rec['seconds']} s")
     for k, d in sorted(bad.items()):
         print(f"  FAILED {k}: {d['error']}")
-    for where, image in uncovered(rec["inventory"], rules, cfg["backup"]["dumps_ignore"]):
-        print(f"  NO RULE {where} ({image}): a database's image no rule in backup.dumps dumps"
-              " (or name it in backup.dumps_ignore)")
-    return 1 if rec["error"] or bad or not dumps else 0
+    for where, image in uncovered(rec["inventory"], b["dumps"], b["dumps_ignore"], b["dumps_auto"]):
+        print(f"  NO RULE {where} ({image}): {nothing_says(where)}")
+    return 1 if rec["errors"] or bad or not dumps else 0
+
+
+def nothing_says(where):
+    if source_of(where) == "host":
+        return "a database server on the box backup.dumps_auto leaves out (or name it in backup.dumps_ignore)"
+    return "a database's image no rule in backup.dumps dumps, nor dumps_auto (or name it in backup.dumps_ignore)"
 
 
 def do_list(cfg):
-    pods, err = list_pods()
-    if pods is None:
-        print(f"error: {err}", file=sys.stderr)
-        return 2
     b = cfg["backup"]
-    found, n = targets(pods, b["dumps"]), 0
+    places, errors = look_everywhere(read_record() or {})
+    for source, why in sorted(errors.items()):
+        print(f"error: {SOURCE_WHAT[source]} couldn't be listed: {why}", file=sys.stderr)
+    found, n = targets(places, b["dumps"], b["dumps_auto"]), 0
     if any(t["each"] and not t["why"] for t in found):
         os.makedirs(util.STATE, mode=0o700, exist_ok=True)
     for t in found:
-        head = f"{t['key']:50} {t['container']} ({t['image']})"
+        head = f"{t['key']:50} {t['label']} ({t['image']})"
         if t["why"]:
             print(f"{head}  NOT DUMPED: {t['why']}")
             continue
@@ -744,11 +1802,10 @@ def do_list(cfg):
             print(f"  {name_key(t, part)}" + ("" if name else "  NOT DUMPED: a database name hb won't use in a file name"))
             n += name is not None
     known = known_images(read_record(), b["dumps"], b["dumps_ignore"])
-    for where, image in uncovered(inventory(pods, b["dumps"], known), b["dumps"], b["dumps_ignore"]):
-        print(f"{where + ' (' + image + ')':50}  NO RULE: a database's image no rule in backup.dumps dumps"
-              " (or name it in backup.dumps_ignore)")
+    for where, image in uncovered(inventory(places, b["dumps"], known), b["dumps"], b["dumps_ignore"], b["dumps_auto"]):
+        print(f"{where + ' (' + image + ')':50}  NO RULE: {nothing_says(where)}")
     print(f"{plural(n, 'dump')} to make into {folder()}")
-    return 0
+    return 2 if errors else 0
 
 
 def do_status(cfg):
@@ -756,8 +1813,9 @@ def do_status(cfg):
     if not rec:
         print("no dump run yet")
     else:
+        errors = record_errors(rec)
         print(f"last run: {time.strftime('%Y-%m-%d %H:%M', time.localtime(rec['ts']))}, {rec.get('seconds', 0)} s"
-              + (f", {rec['error']}" if rec.get("error") else ""))
+              + "".join(f", {why}" for _, why in sorted(errors.items())))
         for k, d in sorted(rec.get("dumps", {}).items()):
             if d.get("ok"):
                 print(f"  ok      {k:50} {mb(d['bytes']):>10}  {d.get('seconds', 0)} s"
@@ -768,6 +1826,94 @@ def do_status(cfg):
                 print(f"  FAILED  {k:50} {d.get('error')} (last good: {good})")
     print(verdict(cfg)[1])
     return 0
+
+
+def durable(path):
+    """A file's content, and its name in its folder, on the disk now: a power cut after this
+    keeps both."""
+    for p, flags in ((path, os.O_RDONLY), (os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)):
+        fd = os.open(p, flags)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def do_forget(wheres):
+    """Drop what the last run's record has at each where (a place, or the start of some: _docker):
+    a server, container or engine gone for good is no longer owed. The next run looks again."""
+    if not wheres:
+        print("usage: hb dump forget WHERE...  (a place as hb dump status shows it, or the start of some: _docker)",
+              file=sys.stderr)
+        return 2
+    wheres = [w.rstrip("/") for w in wheres]
+
+    def named(where):
+        return any(where == w or where.startswith(w + "/") for w in wheres)
+    with util.Lock(folder() + ".lock"):
+        recover()
+        path = os.path.join(folder(), RECORD)
+        rec = util.read_json(path, None)
+        if not rec:
+            print("no dump run yet: nothing to forget")
+            return 1
+        gone = sorted(k for k, d in rec.get("dumps", {}).items() if named(entry_where(d)))
+        places = sorted({w for w, _ in recorded_inventory(rec) if named(w)}
+                        | {entry_where(rec["dumps"][k]) for k in gone})
+        if not places:
+            print("the last run's record has nothing at " + ", ".join(wheres))
+            return 1
+        stuck, kept, by_place = [], set(), {}
+        for k in gone:
+            by_place.setdefault(entry_where(rec["dumps"][k]), []).append(k)
+        # Marked first: should hb stop before the record is written again, no dump whose file
+        # went still counts as good.
+        before = {k: rec["dumps"][k] for k in gone}
+        for k in gone:
+            rec["dumps"][k] = {**before[k], "ok": False, "error": "being forgotten (hb dump forget)"}
+        util.write_json(path, rec)
+        durable(path)                               # on the disk before any file goes
+        for where, keys in by_place.items():        # the folder holds the record's good dumps alone
+            for k in keys:
+                try:
+                    os.unlink(os.path.join(folder(), k))
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    stuck.append(f"{k}: {e.strerror}")
+                    kept.add(where)
+            if where in kept:   # all it owed stays: a good dump whose file went is owed again
+                for k in keys:
+                    rec["dumps"][k] = before[k]
+                    if before[k].get("ok") and not os.path.lexists(os.path.join(folder(), k)):
+                        rec["dumps"][k] = {**before[k], "ok": False,
+                                           "error": "its file went with an hb dump forget that couldn't finish"}
+        gone = [k for k in gone if entry_where(rec["dumps"][k]) not in kept]
+        for k in gone:
+            del rec["dumps"][k]
+        places = [w for w in places if w not in kept]
+        for k in gone:
+            d = os.path.dirname(os.path.join(folder(), k))
+            while d != folder():
+                try:
+                    os.rmdir(d)
+                except OSError:
+                    break
+                d = os.path.dirname(d)
+        rec["inventory"] = [x for x in recorded_inventory(rec) if not named(x[0]) or x[0] in kept]
+        rec.pop("unruled", None)
+        left = {source_of(w) for w, _ in rec["inventory"]} | {source_of(entry_where(d)) for d in rec["dumps"].values()}
+        touched = {source_of(w) for w in places}
+        rec["errors"] = {source: why for source, why in record_errors(rec).items()
+                         if source in left or source not in touched}
+        rec["error"] = rec["errors"].get("k8s")
+        util.write_json(path, rec)
+    for w in places:
+        print(f"forgot {w}")
+    print(f"{plural(len(gone), 'dump')} no longer owed; the next run looks again")
+    for line in stuck:
+        print(f"  NOT FORGOTTEN (its file stays): {line}")
+    return 1 if stuck else 0
 
 
 def main(argv):
@@ -793,6 +1939,8 @@ def main(argv):
         return do_list(cfg)
     if verb == "status":
         return do_status(cfg)
+    if verb == "forget":
+        return do_forget(argv[2:])
     print(__doc__.strip(), file=sys.stderr)
     return 2
 
