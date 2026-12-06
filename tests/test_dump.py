@@ -805,6 +805,29 @@ class DumpTest(unittest.TestCase):
         self.assertTrue((stop or "").startswith("timed out"), (rc, stop))
         self.assertLess(time.monotonic() - t0, 0.45)
 
+    def test_a_box_without_backups_hears_its_dumps_stay_there(self):
+        cfg = self.cfg(paths=())
+        self.run_dumps(cfg)
+        cfg["backup"]["repo"] = "/srv/restic"
+        self.assertIn("isn't in backup.paths", dump.verdict(cfg)[1])
+        cfg["backup"]["repo"] = ""
+        self.assertIn("the dumps stay on this box (no backup.repo yet)", dump.verdict(cfg)[1])
+
+    def test_the_timer_stands_aside_where_hb_backup_dumps(self):
+        ran = []
+        c = copy.deepcopy(config.DEFAULTS)
+        with mock.patch.object(dump.os, "geteuid", lambda: 0), \
+                mock.patch.object(dump.config, "load", lambda: c), \
+                mock.patch.object(dump, "do_run", lambda cfg: ran.append(1) or 0), \
+                contextlib.redirect_stdout(io.StringIO()):
+            c["backup"]["repo"] = "s3:somewhere"
+            self.assertEqual(dump.main(["hb-dump", "run", "--timer"]), 0)
+            self.assertEqual(ran, [])
+            self.assertEqual(dump.main(["hb-dump", "run"]), 0)                 # by hand, or the backup's: runs
+            c["backup"]["repo"] = ""
+            self.assertEqual(dump.main(["hb-dump", "run", "--timer"]), 0)     # a box without backups
+            self.assertEqual(ran, [1, 1])
+
     def test_a_retry_gets_only_what_is_left_of_the_time(self):
         calls, clock = [], [1000.0]
 
@@ -1001,7 +1024,9 @@ class DumpTest(unittest.TestCase):
         rc, line = dump.verdict(self.cfg())
         self.assertEqual(rc, 0, line)
         self.assertRegex(line, r"^ok: 3 dumps made 0 h ago, 0\.0 MB$")
-        rc, line = dump.verdict(self.cfg(paths=("/etc",)))
+        cfg = self.cfg(paths=("/etc",))
+        cfg["backup"]["repo"] = "/srv/restic"
+        rc, line = dump.verdict(cfg)
         self.assertEqual(rc, 1)
         self.assertIn("/dumps isn't in backup.paths", line)
 

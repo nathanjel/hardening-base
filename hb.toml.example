@@ -168,6 +168,8 @@ dumps_ignore = []             # hb dump: databases that need no dump (a cache: [
                               # box, or a container from a database's image (postgres, mysql, mongo, ...)
 dumps_max_mb = 10240          # all of one run's dumps together; a dump also stops before the disk
                               # has under 10% free (a stopped dump has failed)
+# A box without hb backup (repo = "") still gets its dumps in /var/lib/hb/dumps from hb-dump.timer
+# (nightly, 03:30): add it to install.timers. Once repo is set, hb backup dumps first instead.
 # hb dump's rules, instead of dumps = [] above: one [[backup.dumps]] table each, here, after every
 # other [backup] key. Every running container from a rule's images, in the cluster (on any node)
 # or in docker or podman, is dumped into /var/lib/hb/dumps/<namespace>/<pod>/<container>.sql (or

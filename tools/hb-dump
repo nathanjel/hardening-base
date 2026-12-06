@@ -2,7 +2,9 @@
 """hb-dump — the box's databases, dumped by their own tools for the backup.
 
   hb dump run       dump every database hb finds into /var/lib/hb/dumps (hb backup run does
-                    this first, so each snapshot carries that night's dumps)
+                    this first, so each snapshot carries that night's dumps); on a box without
+                    hb backup, hb-dump.timer runs it nightly (run --timer, which does nothing
+                    once backup.repo is set: the backup's own dumps are the ones then)
   hb dump list      what is found, the databases in each, and where their dumps go; databases
                     nothing dumps; it dumps nothing
   hb dump status    the last run: each dump with its size, or why it failed
@@ -121,7 +123,8 @@ until you remove them.
 
 The check warns when the last run is older than backup.warn_hours, when a dump failed, a place
 couldn't be looked at, nothing was found or a database has nothing dumping it, and when
-/var/lib/hb/dumps isn't in backup.paths. It fails when a dump still owed (its database is still
+/var/lib/hb/dumps isn't in backup.paths (with no backup.repo yet: that the dumps stay on this
+box). It fails when a dump still owed (its database is still
 there) has had no good run for backup.fail_hours (the backup's own check covers a backup that
 stopped running).
 """
@@ -1712,7 +1715,9 @@ def verdict(cfg, now=None):
         return 2, f"fail: {problem}"
     if not configured(b):
         return 0, "ok: not configured (backup.dumps and backup.dumps_auto are empty)"
-    notes = [] if in_paths(b["paths"], folder()) else [f"{folder()} isn't in backup.paths"]
+    notes = ([] if in_paths(b["paths"], folder()) else
+             [f"{folder()} isn't in backup.paths"] if b["repo"] else
+             ["the dumps stay on this box (no backup.repo yet)"])
     rec = read_record()
     if not rec:
         return 1, "warn: " + "; ".join(["no dumps yet (sudo hb dump run, or the next backup)"] + notes)
@@ -1934,6 +1939,11 @@ def main(argv):
         print(f"error: {problem}", file=sys.stderr)
         return 2
     if verb == "run":
+        if "--timer" in argv[2:] and cfg["backup"]["repo"]:
+            # hb backup dumps first with each backup, and its restic reads the dumps after the lock
+            # is gone: a timer's run then could swap the folder in the middle of that read
+            print("hb backup dumps the databases with each backup: hb-dump.timer isn't needed here")
+            return 0
         return do_run(cfg)
     if verb == "list":
         return do_list(cfg)
