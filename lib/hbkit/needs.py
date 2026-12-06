@@ -216,6 +216,11 @@ def hb(why):
 COREUTILS = ("base32 basename cat chgrp chmod chown cp cut date df dirname du env fold head id install ln mkdir mktemp mv paste "
              "readlink realpath rm rmdir seq sha256sum sleep sort stat tail tee timeout touch tr uname wc").split()
 
+# Debian's and Ubuntu's firewalld starts as it's installed, with its public zone letting in ssh alone
+# (Fedora's and Amazon Linux's waits to be started)
+FIREWALLD_DEBIAN = ("it starts as it's installed, letting in ssh alone: set [fw.zones] first, then "
+                    "apt-get install -y firewalld && hb fw apply")
+
 TABLE = [
     Need(["python 3.11+"], {"fedora": "python3", "amzn": "python3.13", "": "python3"}, find=python_found,
          uses=hb("every Python tool; hb runs the newest /usr/bin/python3.N that is 3.11 or newer")),
@@ -231,7 +236,8 @@ TABLE = [
     Need(["runuser", "flock", "unshare", "findmnt", "lsblk", "nsenter", "mount", "ionice"], "util-linux",
          hb("hb install (runuser), locks (flock), backups (unshare, findmnt, mount), hb k8s (nsenter), hb integrity (ionice)")),
     Need(["pgrep"], {"debian": "procps", "": "procps-ng"}, hb("processes")),
-    Need(["systemctl", "journalctl", "systemd-run", "systemd-analyze", "loginctl", "busctl", "timedatectl"], "systemd",
+    Need(["systemctl", "journalctl", "systemd-run", "systemd-analyze", "systemd-tmpfiles", "loginctl", "busctl", "timedatectl"],
+         "systemd",
          hb("units and timers, revert timers (systemd-run), the journal")),
     Need(["ip", "ss"], {"debian": "iproute2", "": "iproute"}, hb("addresses, routes, listening ports")),
     Need(["getent"], {"debian": "libc-bin", "": "glibc-common"}, hb("accounts and groups")),
@@ -278,7 +284,8 @@ TABLE = [
     Need(["firewall-cmd"], "firewalld", [
         Use("fw", setting("fw.zones"), why="the zones"),
         Use("share", setting("share.user"), why="where the share is open"),
-        Use("webshell", setting("webshell.user"), why="where the web shell is open")]),
+        Use("webshell", setting("webshell.user"), why="where the web shell is open")],
+         instead={"debian": FIREWALLD_DEBIAN, "": ""}),
     Need(["wg", "wg-quick"], "wireguard-tools", [Use("wg", setting("wg.address"), why="the tunnel")],
          installs="hb wg apply"),
     Need(["restic"], lambda cfg, os_id: restic_how(cfg, os_id)[0], installs=lambda cfg, _o: restic_how(cfg, "")[2], uses=[
@@ -443,7 +450,7 @@ def assess(cfg, box):
 
 def install_line(rows, fam=None):
     pkgs = sorted({r.pkg for r in rows if r.pkg})
-    other = [f"{r.what()}: {r.instead}" for r in rows if not r.pkg and r.instead]
+    other = [f"{r.what()}: {r.instead}" for r in rows if r.instead]      # with a package: what to mind
     cmd = " ".join(distro.install_command(fam) or distro.install_command(distro.REDHAT))
     out = [f"{cmd} {' '.join(pkgs)}"] if pkgs else []
     return "; ".join(out + other)

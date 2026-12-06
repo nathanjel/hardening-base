@@ -140,11 +140,12 @@ class ApplyTest(unittest.TestCase):
         os.environ["PATH"] = binDir + os.pathsep + os.environ["PATH"]
         with open(os.path.join(self.etc, "public.xml"), "w") as f:
             f.write(PUBLIC_XML)
-        old = (fw.ETC, fw.LIB, fw.notify, fw.busy)
+        old = (fw.ETC, fw.LIB, fw.notify, fw.busy, fw.UFW_CONF)
         self.addCleanup(lambda: setattr(fw, "ETC", old[0]) or setattr(fw, "LIB", old[1])
-                        or setattr(fw, "notify", old[2]) or setattr(fw, "busy", old[3]))
+                        or setattr(fw, "notify", old[2]) or setattr(fw, "busy", old[3])
+                        or setattr(fw, "UFW_CONF", old[4]))
         self.notes = []
-        fw.ETC, fw.LIB = self.etc, self.lib
+        fw.ETC, fw.LIB, fw.UFW_CONF = self.etc, self.lib, os.path.join(root, "ufw.conf")
         fw.notify = lambda *a: self.notes.append(a)
         fw.busy = lambda: []
         self.cfg = {"fw": {"revert_minutes": 5, "zones": {
@@ -195,6 +196,19 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(fw.do_apply(self.cfg, yes=True), 2)
         self.assertFalse(os.path.exists(self.log) and "systemd-run" in self.calls())
         self.assertEqual(fw.verdict(self.cfg)[0], 2)
+
+    def test_ufw_switched_on_as_well_stops_everything(self):
+        with open(fw.UFW_CONF, "w") as f:                          # Ubuntu's, installed and off
+            f.write("# /etc/ufw/ufw.conf\n#\n\n# Set to yes to start on boot.\nENABLED=no\n\nLOGLEVEL=low\n")
+        self.assertEqual(fw.do_plan(self.cfg), 1)
+        with open(fw.UFW_CONF, "w") as f:                          # ufw enable
+            f.write("ENABLED=yes\nLOGLEVEL=low\n")
+        self.assertEqual(fw.do_plan(self.cfg), 2)
+        self.assertEqual(fw.do_apply(self.cfg, yes=True), 2)
+        self.assertEqual(self.read("public.xml"), PUBLIC_XML)
+        self.assertFalse(os.path.exists(self.log) and "systemd-run" in self.calls())
+        self.assertEqual(fw.verdict(self.cfg), (2, f"fail: ufw is {fw.UFW_ON}"))
+        self.assertIn("sudo ufw disable", fw.UFW_ON)
 
     def test_busy_box_needs_a_human(self):
         fw.busy = lambda: ["1 call in progress"]

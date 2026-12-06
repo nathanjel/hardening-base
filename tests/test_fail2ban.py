@@ -75,6 +75,7 @@ class Box:
     def __init__(self):
         self.calls, self.sshd, self.journal, self.banned = [], {}, [], []
         self.plain, self.routes, self.ip_rc = PLAIN, dict(ROUTES), 0
+        self.socket = None                               # what ssh.socket listens on (Ubuntu), or not there
         self.installed, self.active, self.enabled, self.test_rc = set(fb.PACKAGES), True, True, 0
         self.jail_running, self.reload_rc, self.reload_sshd_rc, self.jail_after_start = True, 0, 0, True
         self.dnf_rc, self.unban_rc, self.systemd_run_rc, self.pings_unanswered = 0, 0, 0, 0
@@ -121,6 +122,10 @@ class Box:
                 return self.dnf_rc, "", "Error: Unable to find a match: fail2ban-systemd\n"
             self.installed |= set(cmd[3:])
             return 0, "", ""
+        if cmd == ("systemctl", "is-active", "ssh.socket"):
+            return (0, "active\n", "") if self.socket else (4, "inactive\n", "")
+        if cmd == ("systemctl", "show", "ssh.socket", "-P", "Listen"):
+            return 0, self.socket or "", ""
         if cmd[:2] == ("systemctl", "is-active"):
             return (0 if self.active else 3), "", ""
         if cmd[:2] == ("systemctl", "is-enabled"):
@@ -313,6 +318,15 @@ class SshdTest(FakeBoxTest):
             self.assertEqual(fb.sshd_facts()[0]["ports"], ports, plain)
             self.assertEqual({spec.rsplit("lport=", 1)[1] for spec in self.specs()}, set(ports), plain)
             self.box.calls.clear()
+
+    def test_where_ssh_socket_listens_its_ports_are_the_jails(self):
+        # Ubuntu: sshd takes its connections on ssh.socket's ports, which follow sshd_config only
+        # once systemd's generator runs again (boot, daemon-reload)
+        self.box.plain = PLAIN + "listenaddress 0.0.0.0:2222\n"
+        self.box.socket = "0.0.0.0:22 (Stream)\n[::]:22 (Stream)\n"            # as a 26.04 box prints it
+        self.assertEqual(fb.sshd_facts()[0]["ports"], ["22"])
+        self.box.socket = "0.0.0.0:2222 (Stream)\n[::]:2222 (Stream)\n0.0.0.0:22 (Stream)\n[::]:22 (Stream)\n"
+        self.assertEqual(fb.sshd_facts()[0]["ports"], ["22", "2222"])
 
     def test_a_family_without_a_route_isnt_asked(self):
         self.box.routes["2001:db8::1"] = None             # no IPv6 here: no stranger comes that way

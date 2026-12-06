@@ -306,6 +306,34 @@ class RebootCheckTest(unittest.TestCase):
         self.assertEqual(self.check(0, rpm=out), (health.OK, f"kernel {running}"))
 
 
+class BtrfsCheckTest(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for name in ("MOUNTS", "run"):
+            self.addCleanup(setattr, health, name, getattr(health, name))
+        self.addCleanup(setattr, health.os, "geteuid", os.geteuid)
+        health.os.geteuid = lambda: 0
+        health.MOUNTS = f"{d}/mounts"
+        self.stats = (1, "ERROR: not a btrfs filesystem: /\n")
+        health.run = lambda *cmd, timeout=30: self.stats
+
+    def mounted(self, kind):
+        with open(health.MOUNTS, "w") as f:
+            f.write(f"rootfs / rootfs rw 0 0\n/dev/vda1 / {kind} rw,relatime 0 0\nproc /proc proc rw 0 0\n")
+
+    def test_only_on_a_btrfs_root(self):
+        self.mounted("ext4")                    # Ubuntu's cloud image: ext4, and btrfs-progs installed
+        self.assertEqual(health.check_btrfs({}), (health.SKIP, "/ is ext4"))
+        self.mounted("btrfs")
+        self.stats = (0, "[/dev/md3].write_io_errs    0\n")
+        self.assertEqual(health.check_btrfs({}), (health.OK, "no device errors"))
+        self.stats = (64, "[/dev/md3].write_io_errs    0\n[/dev/md3].corruption_errs    2\n")
+        self.assertEqual(health.check_btrfs({}), (health.FAIL, "[/dev/md3].corruption_errs    2"))
+        os.unlink(health.MOUNTS)                # no mount table: btrfs is asked, as before
+        self.assertEqual(health.check_btrfs({})[0], health.FAIL)
+
+
 class DebianRebootCheckTest(unittest.TestCase):
     """Ubuntu: /boot/vmlinuz names the kernel the next boot starts; /run/reboot-required asks for one."""
 

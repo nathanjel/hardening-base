@@ -145,7 +145,29 @@ def check_nvme(cfg):
     return sev, ", ".join(notes)
 
 
+MOUNTS = "/proc/self/mounts"
+
+
+def root_fstype():
+    """What / is, or "" when the mount table can't be read: the last line for / (an early rootfs
+    line comes first on some systems)."""
+    kind = ""
+    try:
+        with open(MOUNTS) as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) > 2 and parts[1] == "/":
+                    kind = parts[2]
+    except OSError:
+        pass
+    return kind
+
+
 def check_btrfs(cfg):
+    # first: btrfs-progs comes with Ubuntu's images whatever / is, and on ext4 its stats fail
+    kind = root_fstype()
+    if kind and kind != "btrfs":
+        return SKIP, f"/ is {kind}"
     if os.geteuid() != 0:
         return SKIP, "needs root"
     rc, out = run("btrfs", "device", "stats", "-c", "/")

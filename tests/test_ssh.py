@@ -503,6 +503,31 @@ class TreeTest(unittest.TestCase):
             self.assertIsNone(ssh.unsafe_tree())
 
 
+class SocketTest(unittest.TestCase):
+    """Ubuntu's ssh.socket: sshd takes its connections on the socket's ports, made from sshd_config
+    at boot and daemon-reload only."""
+
+    def setUp(self):
+        saved = (ssh.distro.ssh_socket_ports, ssh.sshd_view)
+        self.addCleanup(lambda: setattr(ssh.distro, "ssh_socket_ports", saved[0]) or setattr(ssh, "sshd_view", saved[1]))
+        self.socket = None
+        ssh.distro.ssh_socket_ports = lambda run: self.socket
+        self.view = {"port": ["22"], "listenaddress": ["[::]:22", "0.0.0.0:22"]}
+        ssh.sshd_view = lambda spec=None: (self.view, None)
+
+    def test_the_socket_and_the_config_agree_or_it_is_said(self):
+        self.assertIsNone(ssh.socket_drift())                              # no socket (Fedora)
+        self.socket = ["22"]
+        self.assertIsNone(ssh.socket_drift())
+        self.view = {"port": ["22", "2222"], "listenaddress": ["[::]:22", "[::]:2222", "0.0.0.0:22", "0.0.0.0:2222"]}
+        self.assertEqual(ssh.socket_drift(), "ssh.socket listens on 22, sshd's config says 22, 2222, which the next "
+                         "boot takes up (sudo systemctl daemon-reload; sudo systemctl restart ssh.socket)")
+        self.socket = ["22", "2222"]
+        self.assertIsNone(ssh.socket_drift())
+        self.view = {"port": ["22"], "listenaddress": ["0.0.0.0:2200 rdomain x"]}   # a ListenAddress with its port
+        self.assertEqual(ssh.listening(self.view), ["2200"])
+
+
 class ApplyTest(unittest.TestCase):
     """apply → revert → apply → confirm, with systemd, sshd and the group tools faked."""
 
@@ -564,7 +589,7 @@ class ApplyTest(unittest.TestCase):
         self.assertIn(f"gpasswd -M {ME} hb-ssh", calls)
         self.assertIn("systemd-run --unit=hb-ssh-revert --on-active=5min", calls)
         self.assertIn("sshd -t", calls)
-        self.assertIn("systemctl reload sshd", calls)
+        self.assertIn("systemctl try-reload-or-restart sshd", calls)
         keyfile = os.path.join(ssh.KEYDIR, ME)
         self.assertEqual(os.stat(keyfile).st_mode & 0o777, 0o644)
         self.assertEqual(os.stat(ssh.KEYDIR).st_mode & 0o777, 0o755)
@@ -820,7 +845,7 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(self.read(self.pam), FEDORA_PAM)
         self.assertFalse(os.path.exists(ssh.DROPIN))
         self.assertIsNone(ssh.GUARD.pending())
-        self.assertEqual(self.calls().count("systemctl reload sshd"), 1)   # only the one after putting back
+        self.assertEqual(self.calls().count("systemctl try-reload-or-restart sshd"), 1)   # only the one after putting back
 
     def test_check_asks_sshd_once_settled(self):
         self.settled()

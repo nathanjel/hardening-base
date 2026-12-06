@@ -226,18 +226,23 @@ sshd_text() {
   [ -n "$X11" ] && printf 'X11Forwarding %s\n' "$X11"
   return 0
 }
-sshd_has() { sshd -T 2>/dev/null | awk -v k="$1" '$1 == k {print $2}'; }
+# Debian's and Ubuntu's sshd won't run as root without /run/sshd, which ssh.service takes away when
+# it stops: made again as the box's packages declare it (hbkit/distro.py sshd_ready)
+sshd_ready() { [ -d /run/sshd ] || systemd-tmpfiles --create --prefix=/run/sshd >/dev/null 2>&1 || true; }
+sshd_has() { sshd_ready; sshd -T 2>/dev/null | awk -v k="$1" '$1 == k {print $2}'; }
 write_sshd_dropin() {
   local before had=0
   [ -e "$SSHD_DROPIN" ] && { had=1; before="$(cat "$SSHD_DROPIN")"; }
   keep_copy "$SSHD_DROPIN"
   sshd_text > "$SSHD_DROPIN" && chmod 600 "$SSHD_DROPIN" || return 1
+  sshd_ready
   if ! sshd -t; then
     log "sshd -t rejected the config; putting $SSHD_DROPIN back as it was"
     if [ $had = 1 ]; then printf '%s\n' "$before" > "$SSHD_DROPIN"; else rm -f "$SSHD_DROPIN"; fi
     return 1
   fi
-  systemctl reload sshd
+  # where sshd doesn't run (Ubuntu's ssh.socket starts it at the next connection) it reads them then
+  systemctl try-reload-or-restart sshd
 }
 
 chk_root_login() {

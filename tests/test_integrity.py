@@ -605,6 +605,36 @@ class DistroTest(unittest.TestCase):
         self.assertTrue(distro.dpkg_excluded("/usr/share/doc/keep/copyright", f))
         self.assertFalse(distro.dpkg_excluded("/usr/bin/x", f))
 
+    def test_sshd_ready_makes_run_sshd_as_the_packages_declare_it(self):
+        calls = []
+
+        def run(*cmd, **kw):
+            calls.append(cmd)
+            return 0, "", ""
+        self.addCleanup(setattr, distro.os, "geteuid", os.geteuid)
+        distro.os.geteuid = lambda: 1000
+        distro.sshd_ready(run)                              # sshd run by anyone else asks for no folder
+        self.assertEqual(calls, [])
+        distro.os.geteuid = lambda: 0
+        distro.sshd_ready(run)
+        self.assertEqual(calls, [("systemd-tmpfiles", "--create", "--prefix=/run/sshd")])
+        os.makedirs(self.root + "/run/sshd")
+        distro.sshd_ready(run)
+        self.assertEqual(len(calls), 1)
+
+    def test_ssh_socket_ports(self):
+        answers = {}
+
+        def run(*cmd, **kw):
+            return answers.get(cmd, (4, "", "Unit ssh.socket could not be found.\n"))
+        self.assertIsNone(distro.ssh_socket_ports(run))                    # Fedora: no ssh.socket
+        answers[("systemctl", "is-active", "ssh.socket")] = (3, "inactive\n", "")
+        self.assertIsNone(distro.ssh_socket_ports(run))
+        answers[("systemctl", "is-active", "ssh.socket")] = (0, "active\n", "")
+        answers[("systemctl", "show", "ssh.socket", "-P", "Listen")] = (
+            0, "0.0.0.0:2222 (Stream)\n[::]:2222 (Stream)\n0.0.0.0:22 (Stream)\n[::]:22 (Stream)\n", "")
+        self.assertEqual(distro.ssh_socket_ports(run), ["22", "2222"])
+
 
 if __name__ == "__main__":
     unittest.main()

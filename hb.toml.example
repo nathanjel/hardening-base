@@ -246,7 +246,10 @@ peers = []                    # "NAME ADDRESS PUBLIC-KEY", the key from the PC's
 [fw]
 revert_minutes = 5            # unconfirmed changes go back after this long
 
-# One table per zone hb fw manages; zones not listed stay as they are.
+# One table per zone hb fw manages; zones not listed stay as they are. firewalld only: hb fw fails
+# while ufw is switched on as well. On Debian and Ubuntu firewalld starts as it's installed, its
+# public zone letting in ssh alone: set the zones here first, then apt-get install -y firewalld &&
+# hb fw apply (hb fw export public shows a zone as it stands, in this form).
 # [fw.zones.public]
 # services = ["ssh", "http", "https", "wireguard"]
 # rules = ["5060/udp from 192.0.2.0/27"]     # PORT/PROTO from NETWORK

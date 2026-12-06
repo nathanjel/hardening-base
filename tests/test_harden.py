@@ -120,7 +120,7 @@ class HardenTest(unittest.TestCase):
         self.assertEqual(self.read(self.dropin), HEADER + "X11Forwarding no\n")
         self.assertEqual(os.stat(self.dropin).st_mode & 0o777, 0o600)
         self.assertIn("sshd -t", self.calls())
-        self.assertIn("systemctl reload sshd", self.calls())
+        self.assertIn("systemctl try-reload-or-restart sshd", self.calls())
         self.assertIn("ok    x11            X11Forwarding no", self.line("x11"))
         self.assertEqual(self.tool("check").returncode, 0)
 
@@ -144,7 +144,7 @@ class HardenTest(unittest.TestCase):
         open(f"{self.d}/bad", "w").close()
         self.tool("apply", "--yes")
         self.assertEqual(self.read(self.dropin), HEADER + "PermitRootLogin no\n")
-        self.assertNotIn("systemctl reload sshd", self.calls())
+        self.assertNotIn("systemctl try-reload-or-restart sshd", self.calls())
         self.assertEqual(self.tool("check").returncode, 1)
 
     def test_x11_takes_yes_or_no(self):

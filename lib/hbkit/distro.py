@@ -102,6 +102,32 @@ def package_tool_running(run):
     return None
 
 
+SSHD_RUN_DIR = "/run/sshd"
+
+
+def sshd_ready(run):
+    """Call before running sshd as root (sshd -t, sshd -T). Debian's and Ubuntu's sshd won't run as
+    root without its privilege separation folder, /run/sshd: tmpfiles makes it at boot, and
+    ssh.service takes it away whenever it stops (on Ubuntu, where ssh.socket listens and starts
+    sshd at the next connection, that's any time). So it's made again as the box's own packages
+    declare it (tmpfiles.d); where none does (Fedora's and Amazon Linux's sshd keep it elsewhere),
+    nothing happens. run: how commands run (hbkit.util.run)."""
+    if os.geteuid() == 0 and not os.path.isdir(ROOT + SSHD_RUN_DIR):
+        run("systemd-tmpfiles", "--create", f"--prefix={SSHD_RUN_DIR}")
+
+
+def ssh_socket_ports(run):
+    """The ports ssh.socket listens on, sorted, where it listens (Ubuntu since 22.10); None where it
+    doesn't. sshd then takes its connections on the socket's ports, not on its own: a generator
+    makes them from sshd_config at boot and at systemctl daemon-reload, never at sshd's reload."""
+    rc, out, _ = run("systemctl", "is-active", "ssh.socket")
+    if rc != 0 or out.strip() != "active":
+        return None
+    rc, out, _ = run("systemctl", "show", "ssh.socket", "-P", "Listen")
+    ports = {int(p) for p in re.findall(r":(\d+) \(Stream\)", out)} if rc == 0 else set()
+    return [str(p) for p in sorted(ports)] or None
+
+
 # --- the family: what hb does differs by it, not by the distribution's name ------------------
 
 def family_of(ident, like=""):

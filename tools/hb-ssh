@@ -37,6 +37,11 @@ sshd -T answers for one connection at a time, and a Match block (for another
 port, address or network) can differ for others: so they also fail when a Match
 block outside hb's drop-in sets anything hb pins, wherever it applies.
 
+On Ubuntu ssh.socket listens and starts sshd at the first connection: where sshd
+doesn't run, there's nothing to reload (it reads the files when it starts), and
+check fails when the socket listens on other ports than sshd's config says (a
+generator makes them at boot or daemon-reload, never at sshd's reload).
+
 apply starts the revert timer before it changes anything, the group included:
 after ssh.revert_minutes the previous files and the group's previous members
 come back unless `hb ssh confirm` runs first (the report account, its shell, and
@@ -407,6 +412,7 @@ def local_addr(peer):
 
 def sshd_view(spec=None):
     """({key: [values]}, None) from sshd -T, or (None, error)."""
+    distro.sshd_ready(util.run)
     rc, out, err = util.run(*SSHD, "-T", *(["-C", spec] if spec else []), timeout=30)
     if rc != 0:
         return None, ((err or out).strip().splitlines() or [f"exit {rc}"])[-1]
@@ -415,6 +421,28 @@ def sshd_view(spec=None):
         key, _, value = line.partition(" ")
         view.setdefault(key, []).append(value.strip())
     return view, None
+
+
+def listening(view):
+    """The ports sshd's own config listens on, from sshd -T: each listenaddress line carries its
+    port, and "port" names only the first when a ListenAddress names another."""
+    ports = {(a.split() or [""])[0].rpartition(":")[2] for a in view.get("listenaddress", [])}
+    ports = {p for p in ports if p.isdigit()} or {p for p in view.get("port", []) if p.isdigit()}
+    return sorted(ports, key=int) or ["22"]
+
+
+def socket_drift():
+    """Where ssh.socket listens for sshd (Ubuntu) on other ports than sshd's config says: text,
+    else None. The socket is what's live; at the next boot (or daemon-reload) its generator moves
+    it to the config's ports, which the firewall may not let in."""
+    socket = distro.ssh_socket_ports(util.run)
+    if not socket:
+        return None
+    plain, err = sshd_view()
+    if err or listening(plain) == socket:
+        return None
+    return (f"ssh.socket listens on {', '.join(socket)}, sshd's config says {', '.join(listening(plain))}, which "
+            "the next boot takes up (sudo systemctl daemon-reload; sudo systemctl restart ssh.socket)")
 
 
 def clients(sv):
@@ -827,8 +855,10 @@ def restore_group(pend):
 
 
 def reload_sshd():
-    rc, _, err = util.run("systemctl", "reload", "sshd", timeout=60)
-    return None if rc == 0 else f"systemctl reload sshd: {err.strip()}"
+    """sshd reads its files again. Where it doesn't run there's nothing to reload: it reads them
+    when it starts (on Ubuntu, ssh.socket starts it at the next connection)."""
+    rc, _, err = util.run("systemctl", "try-reload-or-restart", "sshd", timeout=60)
+    return None if rc == 0 else f"systemctl try-reload-or-restart sshd: {err.strip()}"
 
 
 def put_back(pend, by_timer=False):
@@ -886,6 +916,7 @@ def do_apply(cfg, yes):
                 os.unlink(path)
             else:
                 util.write_atomic(path, new, mode=mode)
+        distro.sshd_ready(util.run)
         rc, out, e = util.run(*SSHD, "-t", timeout=30)
         err = None if rc == 0 else f"sshd -t: {(out + e).strip()}"
     if not err:
@@ -964,6 +995,9 @@ def verdict(cfg):
     bad = sshd_mismatches(cfg, sv)
     if bad:
         return 2, "fail: sshd: " + bad[0] + (f"; and {len(bad) - 1} more (hb ssh status)" if len(bad) > 1 else "")
+    drift = socket_drift()
+    if drift:
+        return 2, f"fail: {drift}"
     return 0, "ok: " + summary(cfg, sv)
 
 

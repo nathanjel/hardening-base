@@ -52,7 +52,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, util  # noqa: E402
+from hbkit import config, distro, util  # noqa: E402
 
 JOB_DONE = "39f53479d3a045ac8e11786248231fbf"       # systemd: a start job finished (JOB_RESULT done)
 JOB_FAILED = "be02cf6855d2428ba40df7e9d022f03d"     # systemd: a start job failed
@@ -476,6 +476,7 @@ def dump_text(name):
 
 
 def sshd_settings():
+    distro.sshd_ready(util.run)
     rc, out, _ = util.run("sshd", "-T", timeout=30)
     if rc:
         return None

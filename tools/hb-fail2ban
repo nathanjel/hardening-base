@@ -40,8 +40,9 @@ A ban of an address that logged in within fail2ban.notify_days (but not within k
 texts the owner, with the unban command; one that fail2ban restores after a restart doesn't
 text again. The other jails are left as they are.
 
-The jail's ports are the ones sshd listens on (its listenaddress lines), and sshd is asked about
-strangers on each port, from each address family the box has a route for.
+The jail's ports are the ones sshd listens on (its listenaddress lines; where ssh.socket listens
+for it, Ubuntu's way, the socket's), and sshd is asked about strangers on each port, from each
+address family the box has a route for.
 
 fail2ban runs `hb fail2ban known` and `banned` as root, so the jail item refuses unless hb's whole
 tree, the folders above it and hb.toml are root's alone (the copy in /opt/hb that hb install
@@ -62,7 +63,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, sudocheck, util  # noqa: E402
+from hbkit import config, distro, sudocheck, util  # noqa: E402
 
 JAIL_FILE = "/etc/fail2ban/jail.d/95-hb-sshd.local"
 ACTION_FILE = "/etc/fail2ban/action.d/hb-notify.conf"
@@ -190,6 +191,7 @@ def pam_code_only(service="sshd"):
 
 def sshd_view(spec=None):
     """({key: [values]}, None) from sshd -T (for a connection like spec), or (None, error)."""
+    distro.sshd_ready(util.run)
     rc, out, err = util.run(*SSHD, "-T", *(["-C", spec] if spec else []), timeout=30)
     if rc != 0:
         return None, f"sshd -T: {last(err or out, rc)}"
@@ -230,7 +232,7 @@ def sshd_facts():
     plain, err = sshd_view()
     if err:
         return None, err
-    ports, after_key, asked = listen_ports(plain), True, 0
+    ports, after_key, asked = distro.ssh_socket_ports(util.run) or listen_ports(plain), True, 0
     for addr in INTERNET:
         laddr = local_addr(addr)
         if laddr == NO_ROUTE:

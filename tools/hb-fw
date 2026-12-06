@@ -17,6 +17,10 @@ out undoes itself. A zone may hold: target, interfaces, sources, services,
 ports ("8088/tcp"), rules ("10000-10200/udp from 192.0.2.0/24") and forward.
 A zone file holding anything else (masquerade, other rich rules) is left for a
 human: hb fw reports it and won't write over it.
+
+firewalld is the only firewall: with ufw switched on as well (Ubuntu's own,
+installed and off), a packet firewalld lets in, ufw's rules can still drop, so
+plan, apply and check fail until it is off (sudo ufw disable).
 """
 import ipaddress
 import json
@@ -40,6 +44,9 @@ TARGETS = ("default", "ACCEPT", "DROP", "%%REJECT%%")
 NAME = re.compile(r"^[A-Za-z0-9_.+-]{1,32}$")
 PORT = re.compile(r"^(\d{1,5})(?:-(\d{1,5}))?/(tcp|udp|sctp|dccp)$")
 RULE = re.compile(r"^(\S+)\s+from\s+(\S+)$")
+UFW_CONF = "/etc/ufw/ufw.conf"
+UFW_ON = (f"switched on as well (ENABLED=yes in {UFW_CONF}): what firewalld lets in, its rules can still "
+          "drop (sudo ufw disable)")
 
 
 class Unmanaged(Exception):
@@ -263,14 +270,25 @@ def current(name):
     return None, None, None
 
 
+def ufw_on():
+    """Whether ufw is switched on (its boot script loads its rules only then; ufw enable and ufw
+    disable set it)."""
+    try:
+        with open(UFW_CONF) as f:
+            return re.search(r"^\s*ENABLED\s*=\s*yes\s*$", f.read(), re.M | re.I) is not None
+    except OSError:
+        return False
+
+
 def survey(cfg):
-    """One dict per configured zone: name, want, have, short, desc, changes, error."""
+    """One dict per configured zone: name, want, have, short, desc, changes, error; one for ufw
+    first when it is on."""
     zones = cfg["fw"]["zones"]
     if not isinstance(zones, dict):
         return [{"name": "fw.zones", "error": "fw.zones must hold one table per zone", "changes": []}]
     rc, out, _ = util.run("firewall-cmd", "--get-services")
     known = set(out.split()) if rc == 0 else None
-    entries, owner = [], {}
+    entries, owner = ([{"name": "ufw", "error": UFW_ON, "changes": []}] if ufw_on() else []), {}
     for name, d in zones.items():
         e = {"name": name, "error": None, "changes": []}
         entries.append(e)
@@ -504,6 +522,8 @@ def do_export(names):
 def verdict(cfg):
     if not cfg["fw"]["zones"]:
         return 0, "ok: not managed"
+    if ufw_on():
+        return 2, f"fail: ufw is {UFW_ON}"
     if util.run("firewall-cmd", "--state")[0] != 0:
         return 2, "fail: firewalld isn't running"
     entries = survey(cfg)

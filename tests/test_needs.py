@@ -184,6 +184,18 @@ class NeedsTest(unittest.TestCase):
         self.assertNotIn("dnf", out.replace("dnf's", ""))
         self.assertRegex(self.section(out, "needed: by what hb does here"), r"ok +libpam-modules +pam_exec.so")
 
+    def test_ubuntus_firewalld_is_said_to_start_as_it_s_installed(self):
+        self.settings('[fw.zones.public]\nservices = ["ssh", "https"]\n')
+        self.gone("firewall-cmd")
+        rc, out = self.run_needs("check")
+        self.assertIn("missing: firewall-cmd (hb fw). Install: dnf install -y firewalld;", out)
+        self.assertNotIn("starts as", out)                     # Fedora's and Amazon Linux's waits
+        write(f"{self.root}/etc/os-release", UBUNTU)
+        rc, out = self.run_needs("check")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("Install: apt-get install -y firewalld; firewall-cmd: it starts as it's installed, letting in "
+                      "ssh alone: set [fw.zones] first, then apt-get install -y firewalld && hb fw apply;", out)
+
     def test_the_code_gate_needs_its_pam_modules(self):
         os.unlink(f"{self.root}/usr/lib64/security/pam_succeed_if.so")
         rc, out = self.run_needs("check")

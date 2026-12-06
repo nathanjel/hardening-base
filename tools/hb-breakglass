@@ -413,6 +413,7 @@ def kit_preflight(cfg):
         rc, line = chk(cfg)
         if rc:
             why.append(f"{name}: {line} (sudo hb breakglass apply)")
+    distro.sshd_ready(util.run)
     rc, out, _ = util.run("sshd", "-T")
     akf = next((l.split(None, 1)[1] for l in out.splitlines() if l.startswith("authorizedkeysfile ")), "")
     if f"{KEYDIR}/%u" not in akf.split():
