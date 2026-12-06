@@ -238,7 +238,8 @@ TABLE = [
     Need(["sudo", "visudo"], "sudo", hb("hb runs as root by sudo; hb harden reads and writes sudo's rules")),
     Need(["rpm", "dnf"], {"fedora": "dnf5", "": "dnf"}, hb("packages: upgrades, health, inventory, integrity"),
          only=distro.REDHAT),
-    Need(["dpkg", "dpkg-query", "apt-get", "apt-mark", "apt-cache"], "apt", hb("packages: upgrades, inventory, integrity"),
+    Need(["dpkg", "dpkg-query", "apt-get", "apt-mark", "apt-cache", "apt-config"], "apt",
+         hb("packages: upgrades, inventory, integrity"),
          only=distro.DEBIAN),
     Need(["useradd", "usermod", "userdel", "groupadd", "groupdel", "gpasswd", "chpasswd"],
          {"debian": "passwd", "": "shadow-utils"}, [
@@ -306,6 +307,8 @@ TABLE = [
         Use("upgrade", setting("upgrade.enabled"), why="whether a reboot is needed"),
         Use("health", always, why="whether a reboot is needed; without it, a warning on every run")],
          only=distro.REDHAT),
+    Need(["unattended-upgrade"], "unattended-upgrades", [
+        Use("upgrade", setting("upgrade.enabled"), why="installs the updates; hb reboots after")], only=distro.DEBIAN),
     Need(["docker"], {"fedora": "moby-engine", "debian": "docker.io", "": "docker"}, [
         Use("health", setting("health.containers", "health.asterisk_container"), why="the containers"),
         Use("clean", setting("clean.docker"), why="old images and containers")]),

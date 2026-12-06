@@ -330,6 +330,8 @@ max_hours = 12                # the longest window hb webshell open allows
 [upgrade]
 # Nightly at start (hb-upgrade.timer, add it to install.timers), retried every 30 minutes until
 # window_end while the box is busy: a snapshot, dnf upgrade, then snap refresh and a reboot only when idle.
+# Debian, Ubuntu: unattended-upgrades installs (its own settings choose what), hb looks at what it did and
+# reboots when idle; release, security_only, repos, extra and after are dnf's, and no snapshot is taken.
 enabled = false
 start = "04:30"               # another start or end: hb install gives the timer those times (a drop-in)
 window_end = "07:00"          # the same day as start

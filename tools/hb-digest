@@ -59,14 +59,15 @@ def detail(cache, key):
 
 def upgrade_line(now):
     st = util.read_json(os.path.join(util.STATE, "upgrade", "state.json"), {})
-    if not isinstance(st, dict) or not st.get("dnf"):
+    if not isinstance(st, dict) or not (st.get("dnf") or st.get("apt")):
         return "", []
-    notes, d = [], st["dnf"]
+    notes, d = [], st.get("dnf") or st["apt"]          # apt: unattended-upgrades' (Debian, Ubuntu)
     if now - d["at"] > 30 * 3600:
         return f"no upgrade since {datetime.datetime.fromtimestamp(d['at']):%d %b}", ["the nightly upgrade didn't run"]
     n = len(d.get("changed", []))
     parts = [f"upgrade: {n} package{'s' if n != 1 else ''}" + (" (FAILED)" if d.get("rc") else "")]
-    kernels = [c for c in d.get("changed", []) if util.KERNEL_RPM.fullmatch(c.rsplit(".", 1)[0])]   # name.arch
+    kernels = [c for c in d.get("changed", []) if util.KERNEL_RPM.fullmatch(c.rsplit(".", 1)[0])   # name.arch
+               or c.startswith("linux-image-")]                                                   # name:arch
     if kernels:
         parts.append("new kernel")
     r = st.get("reboot", {})
@@ -81,7 +82,9 @@ def upgrade_line(now):
             notes.append(f"A REBOOT HAS WAITED {days:.0f} DAYS: {r.get('why', '')}. "
                          "Free the box (or run sudo hb upgrade now) so it can happen.")
     if d.get("rc"):
-        notes.append(f"dnf upgrade failed: {d.get('error', '')}")
+        notes.append(f"{'dnf upgrade' if st.get('dnf') else 'unattended-upgrades'} failed: {d.get('error', '')}")
+    if st.get("dpkg_audit"):
+        notes.append(f"A package is half-installed: {st['dpkg_audit']}")
     if st.get("unfinished"):
         notes.append(f"A dnf upgrade stopped halfway: {st['unfinished'].get('why', '')}")
     for unit, p in (st.get("after_pending") or {}).items():

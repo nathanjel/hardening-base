@@ -1,6 +1,6 @@
 # Managed by hb install from units/; changes made here are overwritten.
 [Unit]
-Description=hb: nightly upgrade (dnf, held snaps), reboot only when needed and idle
+Description=hb: nightly upgrade (dnf, or unattended-upgrades' on Debian; held snaps), reboot only when needed and idle
 Wants=network-online.target
 After=network-online.target
 

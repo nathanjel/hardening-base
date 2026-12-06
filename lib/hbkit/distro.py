@@ -81,9 +81,25 @@ def list_command(db):
     return {"rpm": ["rpm", "-qa"], "dpkg": ["dpkg-query", "-W", "-f", "${Package} ${Version} ${Architecture}\n"]}.get(db)
 
 
-# Package tools a running transaction shows as: a verify then would see half-installed packages.
-PACKAGE_TOOLS = ("dnf", "dnf5", "yum", "rpm", "microdnf", "apt", "apt-get", "aptitude", "dpkg",
-                 "unattended-upgr")
+# Package tools a running transaction shows as: a verify then would see half-installed packages,
+# and a reboot would leave them so. By process name; unattended-upgrade by its command line (pgrep
+# -f): cut to 15 characters, its name is also unattended-upgrade-shutdown's, which waits for the
+# shutdown the whole time the box is up (unattended-upgrades.service).
+PACKAGE_TOOLS = ("dnf", "dnf5", "yum", "rpm", "microdnf", "apt", "apt-get", "aptitude", "dpkg")
+PACKAGE_TOOL_LINES = (("unattended-upgrade", r"/unattended-upgrade( |$)"),)
+
+
+def package_tool_running(run):
+    """The package tool that runs now, or None. run: how commands run (hbkit.util.run)."""
+    for name in PACKAGE_TOOLS:
+        rc, out, _ = run("pgrep", "-x", name)
+        if rc == 0 and out.strip():
+            return name
+    for name, pattern in PACKAGE_TOOL_LINES:
+        rc, out, _ = run("pgrep", "-f", pattern)
+        if rc == 0 and out.strip():
+            return name
+    return None
 
 
 # --- the family: what hb does differs by it, not by the distribution's name ------------------

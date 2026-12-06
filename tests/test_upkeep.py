@@ -5,6 +5,7 @@ import datetime
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -45,10 +46,13 @@ class Fake:
         self.release, self.newest, self.repoquery_rc = "2023.12.20261102", "2023.12.20261116", 0
         self.active, self.tests, self.kw, self.check_rc = set(), {}, [], 0
         self.installed_names, self.extra_rc = {"snapd", "snap-confine"}, 0
+        self.pgrep = None                                   # the package tool running, if one
 
     def __call__(self, *cmd, **kw):
         self.calls.append(cmd)
         self.kw.append((cmd, kw))
+        if cmd[:2] == ("pgrep", "-x"):
+            return (0, "4242\n", "") if cmd[2] == self.pgrep else (1, "", "")
         if cmd[:4] == ("rpm", "-q", "--qf", "%{NAME}\n"):             # which of these are installed
             return 0, "".join(n + "\n" for n in cmd[4:] if n in self.installed_names), ""
         if cmd[:3] == ("dnf", "upgrade", "--refresh") and any(a.startswith("--enablerepo=copr") for a in cmd):
@@ -101,6 +105,8 @@ class UpgradeTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.links, True)
         self.addCleanup(setattr, up, "TIMER_LINK", up.TIMER_LINK)
         up.TIMER_LINK = os.path.join(self.links, "hb-upgrade.timer")
+        self.addCleanup(setattr, up.distro, "family", up.distro.family)   # dnf's night, in any container
+        up.distro.family = lambda: up.distro.REDHAT
 
     def enabled(self, days_ago):
         os.symlink("/etc/systemd/system/hb-upgrade.timer", up.TIMER_LINK)
@@ -287,6 +293,17 @@ class UpgradeTest(unittest.TestCase):
         self.assertEqual(self.notes[0][:2], ("warn", "upgrade.dnf"))
         self.assertEqual(up.verdict(cfg(snaps=["microk8s"]))[0], 2)
 
+    def test_no_reboot_while_a_package_tool_runs_forced_or_not(self):
+        self.fake.pgrep = "rpm"                              # someone's rpm -i, at 05:00
+        up.save_state({"night": datetime.date.today().isoformat(), "dnf": {"at": int(time.time()), "rc": 0},
+                       "snaps": {"at": 1, "rc": 0}, "reboot": {"needed_since": int(time.time()) - 9 * 86400}})
+        self.assertEqual(up.do_run(cfg(force_after_days=8), now=NIGHT), 0)
+        self.assertFalse(self.fake.did("systemctl", "reboot"))
+        self.assertEqual(up.load_state()["reboot"]["busy"], "rpm is running")
+        self.fake.pgrep = None
+        up.do_run(cfg(force_after_days=8), now=NIGHT)
+        self.assertTrue(self.fake.did("systemctl", "reboot"))
+
     def test_outside_the_window_does_nothing(self):
         c = cfg(window_end="04:45")                         # 05:00 is after it
         self.assertEqual(up.do_run(c, now=NIGHT), 0)
@@ -323,6 +340,316 @@ class UpgradeTest(unittest.TestCase):
         up.do_hold("off")
         r = subprocess.run([os.path.join(BUSY, "hold")], env={**os.environ, "HB_STATE": up.util.STATE})
         self.assertEqual(r.returncode, 0)
+
+
+APT_CONFIG = """APT::Periodic "";
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+Unattended-Upgrade::Allowed-Origins "";
+Unattended-Upgrade::Allowed-Origins:: "${distro_id}:${distro_codename}-security";
+"""
+# what dpkg --audit printed (exit 0) for a package whose postinst failed, in the Ubuntu 26.04 container
+AUDIT = """The following packages are only half configured, probably due to problems
+configuring them the first time.  The configuration should be retried using
+dpkg --configure <package> or the configure menu option in dselect:
+ php8.5-fpm           server-side, HTML-embedded scripting language (FPM-CGI binary)
+
+"""
+
+
+class DebFake:
+    """Answers util.run on a Debian or Ubuntu box: unattended-upgrades installs on apt's timer; hb
+    looks, and reboots."""
+
+    def __init__(self):
+        self.calls = []
+        # dpkg-query's ${db:Status-Abbrev}: rc is removed with its settings kept, so not installed
+        self.deb = ["ii bash:amd64 5.3-2ubuntu1", "ii libc6:amd64 2.43-2ubuntu2.6", "rc openssh-server:amd64 1:10.2p1-2"]
+        self.uu_installed, self.aptconf, self.timers = True, APT_CONFIG, "enabled\nenabled\n"
+        self.ran, self.state, self.audit, self.pgrep = 0, "inactive", "", None
+
+    def __call__(self, *cmd, **kw):
+        self.calls.append(cmd)
+        if cmd[:2] == ("pgrep", "-x"):                      # unattended-upgrade-shutdown, always there
+            return (0, "4242\n", "") if cmd[2] in (self.pgrep, "unattended-upgr") else (1, "", "")
+        if cmd[:2] == ("pgrep", "-f"):                      # unattended-upgrade itself, by its command line
+            return (0, "4343\n", "") if self.pgrep == "unattended-upgrade" and "unattended-upgrade" in cmd[2] else (1, "", "")
+        if cmd[:4] == ("dpkg-query", "-W", "-f", "${Status}"):
+            return (0, "install ok installed", "") if self.uu_installed else \
+                (1, "", "dpkg-query: no packages found matching unattended-upgrades")
+        if cmd[:3] == ("dpkg-query", "-W", "-f"):
+            return 0, "\n".join(self.deb) + "\n", ""
+        if cmd == ("apt-config", "dump"):
+            return 0, self.aptconf, ""
+        if cmd[:2] == ("systemctl", "is-enabled"):
+            return (0 if self.timers == "enabled\nenabled\n" else 1), self.timers, ""
+        if cmd[:3] == ("systemctl", "show", up.UU_TIMER):
+            if "LastTriggerUSec" in cmd:
+                return 0, f"@{self.ran}\n" if self.ran else "\n", ""
+            return 0, f"@{int(time.time()) + 3600}\n", ""
+        if cmd[:3] == ("systemctl", "show", up.UU_SERVICE):
+            return 0, self.state + "\n", ""
+        if cmd == ("dpkg", "--audit"):
+            return 0, self.audit, ""
+        if cmd[:2] == ("snap", "list"):
+            return 0, SNAP_LIST, ""
+        return 0, "", ""
+
+    def did(self, *prefix):
+        return any(c[:len(prefix)] == prefix for c in self.calls)
+
+
+class DebianUpgradeTest(unittest.TestCase):
+    """Debian and Ubuntu: unattended-upgrades installs, hb looks at what it did and reboots when idle."""
+
+    def setUp(self):
+        temp_state(self)
+        self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.fake, self.busy, self.notes = DebFake(), [], []
+        for name, val in (("run", self.fake), ("busy", lambda: list(self.busy)), ("ask", lambda q: False),
+                          ("notify", lambda *a: self.notes.append(a)), ("boot_time", lambda: 0),
+                          ("boot_id", lambda: "boot-1")):
+            self.addCleanup(setattr, up.util, name, getattr(up.util, name))
+            setattr(up.util, name, val)
+        self.root = tempfile.mkdtemp()                        # stands in for /: /boot, /run
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for name, val in (("family", lambda: up.distro.DEBIAN), ("ROOT", self.root)):
+            self.addCleanup(setattr, up.distro, name, getattr(up.distro, name))
+            setattr(up.distro, name, val)
+        for name, val in (("UU_STAMP", "upgrade-stamp"), ("UU_LOG", "unattended-upgrades.log"),
+                          ("TIMER_LINK", "hb-upgrade.timer")):
+            self.addCleanup(setattr, up, name, getattr(up, name))
+            setattr(up, name, os.path.join(self.root, val))
+        os.makedirs(os.path.join(self.root, "boot"))
+        os.makedirs(os.path.join(self.root, "run"))
+        self.boots(os.uname().release)
+        # its runs at noon today: before or after the tests run, the days compare the same
+        self.noon = int(datetime.datetime.combine(datetime.date.today(), datetime.time(12, 0)).timestamp())
+
+    def boots(self, version):
+        link = os.path.join(self.root, "boot", "vmlinuz")
+        if os.path.lexists(link):
+            os.unlink(link)
+        os.symlink(f"vmlinuz-{version}", link)
+
+    def uu(self, ok=True, ran=None):
+        """apt's daily upgrade started (noon today); unattended-upgrade succeeded in it, or last the day before."""
+        self.fake.ran = ran or self.noon
+        t = self.fake.ran + 14 if ok else self.fake.ran - 86400
+        open(up.UU_STAMP, "w").close()
+        os.utime(up.UU_STAMP, (t, t))
+
+    def log(self, *entries):
+        """unattended-upgrades.log lines: (seconds after its start, level, message)."""
+        with open(up.UU_LOG, "a") as f:
+            for after, level, text in entries:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.fake.ran + after))},512 {level} {text}\n")
+
+    def reboot_required(self, *pkgs):
+        with open(os.path.join(self.root, "run", "reboot-required"), "w") as f:
+            f.write("*** System restart required ***\n")
+        with open(os.path.join(self.root, "run", "reboot-required.pkgs"), "w") as f:
+            f.write("".join(p + "\n" for p in pkgs))
+
+    def next_night(self):
+        up.save_state({**up.load_state(), "night": "earlier"})
+
+    def test_it_installs_hb_tells_what_changed_and_reboots_when_idle(self):
+        c = cfg(snaps=["microk8s"])
+        self.uu()
+        self.assertEqual(up.do_run(c, now=NIGHT), 0)           # the first look: nothing to compare with yet
+        st = up.load_state()
+        self.assertEqual((st["apt"]["rc"], st["apt"]["changed"], st["apt"]["ok"]), (0, [], self.noon + 14))
+        self.assertFalse(self.fake.did("systemctl", "reboot"))  # nothing asks for one
+        self.assertFalse(self.fake.did("dnf") or self.fake.did(up.util.HB, "snapshot"))   # it installs, not hb
+        # then it installs a libc and a kernel, which ask for a reboot; someone is working
+        self.fake.deb = ["ii bash:amd64 5.3-2ubuntu1", "ii libc6:amd64 2.43-2ubuntu2.7",
+                         "ii linux-image-7.0.0-44-generic:amd64 7.0.0-44.44", "rc openssh-server:amd64 1:10.2p1-2"]
+        self.reboot_required("libc6", "linux-image-7.0.0-44-generic")
+        self.busy = ["tmux session web runs claude"]
+        up.do_run(c, now=NIGHT)
+        st = up.load_state()
+        changed = ["libc6:amd64", "linux-image-7.0.0-44-generic:amd64"]
+        self.assertEqual(st["apt"]["changed"], changed)
+        self.assertEqual(st["reboot"]["why"],
+                         "the packages ask for one (/run/reboot-required: libc6, linux-image-7.0.0-44-generic)")
+        self.assertFalse(self.fake.did("systemctl", "reboot"))
+        self.assertEqual(up.verdict(c), (0, f"ok: unattended-upgrades {datetime.datetime.fromtimestamp(self.noon):%d %b} "
+                                            "12:00: 2 packages changed; snaps: refreshed; reboot waiting "
+                                            "(busy: tmux session web runs claude)"))   # the snaps: on the first run
+        self.busy = []                                         # 30 minutes later: idle
+        up.do_run(c, now=NIGHT)
+        self.assertTrue(self.fake.did("systemctl", "reboot"))
+        self.assertEqual(up.load_state()["apt"]["changed"], changed)      # added up over the night, once each
+        self.next_night()
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(up.load_state()["apt"]["changed"], [])           # a new night counts afresh
+
+    def test_a_failed_run_fails_the_check_and_is_told_once(self):
+        c = cfg(snaps=["microk8s"])
+        self.uu(ok=False)
+        self.log((-7200, "ERROR", "Lock could not be acquired"),            # an earlier run's
+                 (5, "WARNING", "Unclean dpkg state detected, trying to correct"),
+                 (40, "ERROR", "Installing the upgrades failed!"),
+                 (40, "ERROR", "error message: installed php8.5-fpm package post-installation script subprocess "
+                               "returned error exit status 1"),
+                 (9000, "ERROR", "Lock could not be acquired"))             # hours later: apt-daily's download
+        self.reboot_required("libc6")
+        up.do_run(c, now=NIGHT)
+        up.do_run(c, now=NIGHT)
+        self.assertEqual([n[:2] for n in self.notes if n[1] == "upgrade.apt"], [("warn", "upgrade.apt")])
+        error = ("Installing the upgrades failed!; error message: installed php8.5-fpm package post-installation "
+                 "script subprocess returned error exit status 1")
+        self.assertEqual(up.verdict(c), (2, f"fail: unattended-upgrades failed "
+                                            f"{datetime.datetime.fromtimestamp(self.noon):%d %b} 12:00: {error}"))
+        self.assertTrue(self.fake.did("systemctl", "reboot"))   # dpkg is clean: its failure holds nothing back
+        self.next_night()                                       # the same failure the next night: told again
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(len([n for n in self.notes if n[1] == "upgrade.apt"]), 2)
+        open(up.UU_LOG, "w").close()                            # nothing in its log: apt's job stopped first
+        up.do_run(c, now=NIGHT)
+        self.assertIn("may have stopped before running it (sudo apt-get check)", up.load_state()["apt"]["error"])
+        self.uu(ok=True)                                        # it succeeds: ok again
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(up.verdict(c)[0], 0)
+        self.fake.ran = self.noon + 3600                        # started again the same day: skipped, no failure
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(up.load_state()["apt"]["rc"], 0)
+
+    def test_a_half_installed_package_stops_the_snaps_and_the_reboot(self):
+        c = cfg(snaps=["microk8s"])
+        self.uu(ok=False)
+        self.reboot_required("libc6")
+        self.fake.audit = AUDIT
+        self.assertEqual(up.do_run(c, now=NIGHT), 2)
+        self.assertFalse(self.fake.did("snap", "refresh") or self.fake.did("systemctl", "reboot"))
+        self.assertEqual(up.verdict(c), (2, "fail: dpkg left php8.5-fpm half-installed or half-configured "
+                                            "(dpkg --audit; sudo dpkg --configure -a)"))
+        self.fake.audit, self.fake.pgrep = "", "dpkg"           # dpkg runs: half-done by design, not asked
+        self.fake.calls.clear()
+        self.assertEqual(up.do_run(c, now=NIGHT), 2)
+        self.assertFalse(self.fake.did("dpkg", "--audit"))
+        self.fake.pgrep = None                                  # done, and clean
+        self.assertEqual(up.do_run(c, now=NIGHT), 0)
+        self.assertTrue(self.fake.did("snap", "refresh", "microk8s"))
+        self.assertTrue(self.fake.did("systemctl", "reboot"))
+        self.assertNotIn("dpkg_audit", up.load_state())
+
+    def test_no_reboot_while_it_runs_forced_or_not(self):
+        c = cfg(snaps=["microk8s"], force_after_days=1)
+        self.uu(ok=False)                                       # today's run hasn't touched the stamp yet
+        self.fake.state, self.fake.pgrep = "activating", "unattended-upgrade"
+        self.reboot_required()
+        up.save_state({"night": datetime.date.today().isoformat(), "snaps": {"at": 1, "rc": 0},
+                       "reboot": {"needed_since": int(time.time()) - 9 * 86400}})
+        self.assertEqual(up.do_run(c, now=NIGHT), 0)
+        st = up.load_state()
+        self.assertFalse(self.fake.did("systemctl", "reboot"))
+        self.assertEqual(st["reboot"]["busy"], "unattended-upgrade is running")
+        self.assertEqual((st["apt"]["rc"], st["apt"]["running"]), (0, True))   # not judged mid-run
+        self.assertFalse(self.fake.did("dpkg", "--audit"))
+
+    def test_the_shutdown_helper_is_no_package_tool(self):
+        # 5 Dec, a real Ubuntu box: unattended-upgrade-shutdown --wait-for-signal runs the whole time it is up,
+        # and its name, cut to 15 characters, is unattended-upgrade's (unattended-upgr): no reboot, ever
+        self.assertIsNone(up.distro.package_tool_running(self.fake))
+        self.fake.pgrep = "unattended-upgrade"
+        self.assertEqual(up.distro.package_tool_running(self.fake), "unattended-upgrade")
+        (_, pattern), = up.distro.PACKAGE_TOOL_LINES        # the command lines ps showed, there and in the container
+        self.assertIsNone(re.search(pattern, "/usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown "
+                                             "--wait-for-signal"))
+        for line in ("/usr/bin/python3 /usr/bin/unattended-upgrade", "/usr/bin/python3 /usr/bin/unattended-upgrade --download-only"):
+            self.assertTrue(re.search(pattern, line), line)
+
+    def test_reboot_reason(self):
+        D, running = up.distro.DEBIAN, os.uname().release
+        self.assertEqual(up.reboot_reason(D), (None, None))
+        self.boots("7.0.0-44-generic")
+        self.assertEqual(up.reboot_reason(D), (f"kernel 7.0.0-44-generic is set to boot, {running} runs", None))
+        self.boots(running)
+        self.reboot_required("libc6", "linux-base", "dbus", "systemd", "openssl", "libssl3t64")
+        self.assertEqual(up.reboot_reason(D), ("the packages ask for one (/run/reboot-required: dbus, libc6, "
+                                               "libssl3t64, linux-base, openssl, ...)", None))
+        for name in ("boot/vmlinuz", "run/reboot-required"):
+            os.unlink(os.path.join(self.root, name))
+        self.assertEqual(up.reboot_reason(D),
+                         (None, "no /boot/vmlinuz or /vmlinuz link, so the kernel that boots next is unknown"))
+
+    def test_the_unattended_item_says_what_to_change_and_changes_nothing(self):
+        c = cfg(snaps=[])
+        self.assertEqual(up.chk_unattended(c),
+                         (0, "unattended-upgrades installs the updates (apt-daily-upgrade.timer); the reboot is hb's"))
+        self.fake.aptconf = APT_CONFIG + 'Unattended-Upgrade::Automatic-Reboot "true";\n'
+        rc, line = up.chk_unattended(c)
+        self.assertEqual(rc, 1)
+        self.assertIn("reboots the box itself, busy or not (Unattended-Upgrade::Automatic-Reboot)", line)
+        self.fake.aptconf = APT_CONFIG.replace('Unattended-Upgrade "1"', 'Unattended-Upgrade "0"')
+        self.assertEqual(up.chk_unattended(c), (2, "apt's daily job doesn't install updates: "
+                                                   'APT::Periodic::Unattended-Upgrade is "0" '
+                                                   "(sudo dpkg-reconfigure -plow unattended-upgrades sets both to 1)"))
+        self.fake.aptconf = APT_CONFIG.replace('Update-Package-Lists "1"', 'Update-Package-Lists "0"')
+        self.assertIn("doesn't fetch the package lists", up.chk_unattended(c)[1])
+        self.fake.aptconf = APT_CONFIG + 'APT::Periodic::Enable "0";\n'          # Ubuntu's container image
+        self.assertIn('APT::Periodic::Enable is "0"', up.chk_unattended(c)[1])
+        self.fake.aptconf, self.fake.timers = APT_CONFIG, "enabled\ndisabled\n"
+        self.assertEqual(up.chk_unattended(c), (2, "apt's daily timers don't run: apt-daily-upgrade.timer is disabled "
+                                                   "(sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer)"))
+        self.fake.uu_installed = False
+        self.assertEqual(up.verdict(c), (2, "fail: unattended-upgrades isn't installed, so nothing installs updates "
+                                            "(sudo apt-get install unattended-upgrades)"))
+        self.fake.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(up.do_plan(c, apply=True, yes=True), 2)
+        self.assertIn("unattended: unattended-upgrades isn't installed", out.getvalue())
+        self.assertIn("(yours to change: hb doesn't)", out.getvalue())
+        self.assertFalse([cmd for cmd in self.fake.calls if cmd[0] not in ("dpkg-query", "snap")])
+        self.assertEqual(up.chk_unattended(cfg(enabled=False, snaps=["microk8s"]))[0], 0)
+
+    def test_dnfs_settings_are_refused(self):
+        D, R = up.distro.DEBIAN, up.distro.REDHAT
+        for over, words in ((dict(release="latest"), "upgrade.release is dnf's"),
+                            (dict(security_only=True), "upgrade.security_only is dnf's"),
+                            (dict(repos=["amazonlinux"]), "upgrade.repos is dnf's"),
+                            (dict(extra=[{"repo": "copr:x", "packages": ["snapd"]}]), "upgrade.extra is dnf's"),
+                            (dict(after=[{"unit": "php8.5-fpm"}]), "upgrade.after: on Debian and Ubuntu")):
+            self.assertIn(words, up.settings_problem(cfg(**over), D) or "", over)
+            self.assertIsNone(up.settings_problem(cfg(**over), R), over)
+        self.assertIsNone(up.settings_problem(cfg(), D))
+        self.assertIn("a whole number", up.settings_problem(cfg(snapshot_days=-1), D))
+        self.assertEqual(up.verdict(cfg(snaps=[], release="latest"))[0], 2)
+
+    def test_the_check_before_and_after_the_first_look(self):
+        c = cfg(snaps=[])
+        self.assertEqual(up.verdict(c), (1, "warn: hb hasn't looked at unattended-upgrades yet, and hb-upgrade.timer "
+                                            "isn't enabled (sudo hb install apply)"))
+        os.symlink("/etc/systemd/system/hb-upgrade.timer", up.TIMER_LINK)
+        self.assertTrue(up.verdict(c)[1].startswith("ok: hb hasn't looked at unattended-upgrades yet; "
+                                                    "the first look is due at 04:30"))
+        up.do_run(c, now=NIGHT)                                  # its timer hasn't started it yet: ran 0
+        self.assertEqual(up.verdict(c), (0, "ok: unattended-upgrades not run yet: 0 packages changed"))
+        t = time.time() - 3 * 86400
+        os.utime(up.TIMER_LINK, (t, t), follow_symlinks=False)
+        self.assertEqual(up.verdict(c), (1, "warn: apt's daily upgrade hasn't run yet: is apt-daily-upgrade.timer running?"))
+        self.uu(ran=int(time.time()) - 3 * 86400)
+        up.do_run(c, now=NIGHT)
+        self.assertIn("warn: apt's daily upgrade last ran ", up.verdict(c)[1])
+        self.assertIn("is apt-daily-upgrade.timer running?", up.verdict(c)[1])
+        st = up.load_state()
+        st["apt"]["at"] -= 3 * 86400                            # and hb stopped looking
+        up.save_state(st)
+        self.assertIn("warn: hb hasn't looked at unattended-upgrades since ", up.verdict(c)[1])
+
+    def test_status(self):
+        c = cfg(snaps=["microk8s"])
+        self.uu()
+        up.do_run(c, now=NIGHT)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            up.do_status(c)
+        text = out.getvalue()
+        self.assertIn("ok    unattended unattended-upgrades installs the updates", text)
+        self.assertIn("installs: unattended-upgrades, from apt-daily-upgrade.timer (next ", text)
+        self.assertIn("hb looks each night from 04:30 and reboots when needed and idle, until 07:00", text)
+        self.assertNotIn("dnf", text)
 
 
 def can_fake_root():
@@ -918,6 +1245,19 @@ class DigestTest(unittest.TestCase):
         self.assertIn(f"reminder: {yesterday}: clean.dry_run = false", banner)
         stale = status.render({"ts": time.time(), "checks": {}}, [], {"ts": time.time() - 2 * 86400, "short": "x"})
         self.assertNotIn("last night", stale)
+
+    def test_unattended_upgrades_night(self):
+        # Debian, Ubuntu: hb's record of what unattended-upgrades did, in the same words
+        path = os.path.join(self.state, "upgrade", "state.json")
+        with open(path, "w") as f:
+            json.dump({"apt": {"at": time.time() - 600, "rc": 1, "ran": time.time() - 3600, "error": "Installing the upgrades failed!",
+                               "changed": ["libc6:amd64", "linux-image-7.0.0-44-generic:amd64", "linux-image-generic:amd64"]},
+                       "dpkg_audit": "dpkg left php8.5-fpm half-installed or half-configured (dpkg --audit; sudo dpkg --configure -a)"}, f)
+        line, notes = digest.upgrade_line(time.time())
+        self.assertEqual(line, "upgrade: 3 packages (FAILED), new kernel")
+        self.assertEqual(notes, ["unattended-upgrades failed: Installing the upgrades failed!",
+                                 "A package is half-installed: dpkg left php8.5-fpm half-installed or half-configured "
+                                 "(dpkg --audit; sudo dpkg --configure -a)"])
 
     def test_a_boot_since_ends_the_wait(self):
         digest.util.boot_time = lambda: time.time() - 60     # rebooted by hand after the night's run

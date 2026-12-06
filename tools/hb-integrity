@@ -131,11 +131,7 @@ def parse(out, cfg):
 
 def busy():
     """The package tool that runs now, or None."""
-    for name in distro.PACKAGE_TOOLS:
-        rc, out, _ = util.run("pgrep", "-x", name)
-        if rc == 0 and out.strip():
-            return name
-    return None
+    return distro.package_tool_running(util.run)
 
 
 def installed(db):

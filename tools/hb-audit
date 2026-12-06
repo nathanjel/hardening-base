@@ -251,7 +251,7 @@ def jobs(entries):
 def upgrade_facts(start, end):
     st = util.read_json(os.path.join(util.STATE, "upgrade", "state.json"), {})
     out = []
-    dnf = st.get("dnf") if isinstance(st, dict) else None
+    dnf = (st.get("dnf") or st.get("apt")) if isinstance(st, dict) else None   # apt: unattended-upgrades'
     if isinstance(dnf, dict) and start <= dnf.get("at", 0) < end:
         ch = dnf.get("changed") or []
         out.append({"ts": dnf["at"], "what": "upgrade", "rc": dnf.get("rc"), "changed": len(ch) if isinstance(ch, list) else ch,
