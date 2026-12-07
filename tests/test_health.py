@@ -306,6 +306,32 @@ class RebootCheckTest(unittest.TestCase):
         self.assertEqual(self.check(0, rpm=out), (health.OK, f"kernel {running}"))
 
 
+class UnitsCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, health, "run", health.run)
+        self.answer = (0, "")
+        health.run = lambda *cmd, timeout=30: self.answer if cmd[:2] == ("systemctl", "list-units") else (1, "")
+
+    def test_a_unit_that_failed_and_stayed_failed_warns(self):
+        cfg = {"units_ignore": []}
+        self.assertEqual(health.check_units(cfg), (health.OK, "none failed"))
+        self.answer = (0, "cloud-init-main.service loaded failed failed Cloud-init: Single Process\n"   # a real box's
+                          "hb-dump.service loaded failed failed hb: the databases' dumps\n"
+                          "logrotate.service loaded failed failed Rotate log files\n")
+        self.assertEqual(health.check_units(cfg), (health.WARN, "failed: cloud-init-main.service, logrotate.service "
+                                                                "(systemctl status NAME; journalctl -u NAME)"))
+        self.assertEqual(health.check_units({"units_ignore": ["cloud-init-*", "logrotate.service"]}),
+                         (health.OK, "none failed (3 left to hb's own checks or health.units_ignore)"))
+        self.answer = (0, "".join(f"u{i}.service loaded failed failed x\n" for i in range(7)))
+        self.assertEqual(health.check_units(cfg)[1], "failed: u0.service, u1.service, u2.service, u3.service, u4.service "
+                                                     "and 2 more (systemctl status NAME; journalctl -u NAME)")
+        self.answer = (1, "System has not been booted with systemd as init system (PID 1). Can't operate.")
+        self.assertEqual(health.check_units(cfg), (health.SKIP, "systemd isn't running here"))   # a container
+        self.answer = (127, "")
+        self.assertEqual(health.check_units(cfg), (health.SKIP, "no systemctl"))
+        self.assertIn(("units", health.check_units), health.CHECKS)
+
+
 class BtrfsCheckTest(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()

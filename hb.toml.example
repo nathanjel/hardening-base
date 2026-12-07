@@ -62,6 +62,8 @@ cert_warn_days = 14           # warn when a site's certificate expires sooner
 nvme_wear_warn_pct = 80       # warn when an NVMe drive reports this much wear
 pod_grace_minutes = 15        # a pod or node not Ready counts as down only after this long (a deploy, a
                               # move, a machine's reboot); a Job's pods are judged by the Job
+units_ignore = []             # globs: systemd units known to fail, not counted, e.g. ["cloud-init-main.service"]
+                              # (a failed unit warns until it runs well again; hb's own, hb-*, have their checks)
 
 [certs]
 # hb certs: certificates and revocation lists that run out (hb certs status). Nothing here: not managed.
@@ -88,7 +90,8 @@ title = ""                    # the report's heading; empty: the host name
 # --verify), nightly (hb-integrity.timer, 02:30). A changed one fails, a missing one warns. So does
 # anything in /etc, /usr, /boot (and /, /var, /root themselves) that someone besides root could change.
 enabled = false
-allow = ["/boot/efi", "/boot/efi/*"]   # globs: files known to differ (the EFI partition is vfat: no modes)
+allow = ["/boot/efi", "/boot/efi/*"]   # globs: files known to differ (the EFI partition is vfat: no modes), and
+                              # config files left by an upgrade known to stay (/etc/x.dpkg-dist, .rpmnew, ...)
 config_files = false          # true: changed config files count too (hb inventory notes them already)
 sums = []                     # SHA-256 lists for programs no package has, e.g. ["/etc/app/bin.sha256"], as
                               # `sha256sum /opt/app/bin/*` writes them: each file must match, every file in

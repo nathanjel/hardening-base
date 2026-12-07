@@ -55,6 +55,7 @@ DEFAULTS = {
         "cert_warn_days": 14,
         "nvme_wear_warn_pct": 80,
         "pod_grace_minutes": 15,   # a pod or node not Ready this long counts as down (deploys, reboots: less)
+        "units_ignore": [],        # globs: failed systemd units known to fail, not counted
     },
     "snapshot": {
         "dir": "/.hb-snapshots",

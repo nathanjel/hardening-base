@@ -9,11 +9,17 @@ A pod or a node that isn't Ready fails the k8s check only after health.pod_grace
 deploy, a move or a worker machine's reboot leaves them starting for a while); a pod a Job runs is
 judged by its Job; a cordoned node is Ready.
 
+A systemd unit that failed and stayed failed (a timer's job that ended badly, a service that gave
+up restarting) warns until it runs well again or is reset (systemctl reset-failed NAME): nobody
+might look otherwise. hb's own units (hb-*) are left to their own checks; health.units_ignore
+(globs) names others known to fail.
+
 Config ([health] in hb.toml): containers, urls, mounts, registry,
 asterisk_container, disk_warn_pct, disk_fail_pct, reboot_fail_days,
-cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes.
+cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes, units_ignore.
 """
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -188,6 +194,28 @@ def check_disk(cfg):
     if pct >= cfg["disk_warn_pct"]:
         return WARN, detail
     return OK, detail
+
+
+UNITS_SHOWN = 5
+
+
+def check_units(cfg):
+    """systemd units that failed and stayed failed: a job its timer ran that ended badly, a service
+    that gave up restarting. Nobody may be looking, so it would stay so. hb's own (hb-*) are left to
+    their own checks; health.units_ignore (globs) names others known to fail."""
+    rc, out = run("systemctl", "list-units", "--state=failed", "--no-legend", "--plain", "--all")
+    if rc == 127:
+        return SKIP, "no systemctl"
+    if rc != 0:
+        return SKIP, "systemd isn't running here"
+    names = [line.split()[0] for line in out.splitlines() if line.strip()]
+    failed = [n for n in names if not n.startswith("hb-")
+              and not any(fnmatch.fnmatchcase(n, g) for g in cfg["units_ignore"])]
+    if not failed:
+        left = len(names)
+        return OK, "none failed" + (f" ({left} left to hb's own checks or health.units_ignore)" if left else "")
+    shown = ", ".join(failed[:UNITS_SHOWN]) + (f" and {len(failed) - UNITS_SHOWN} more" if len(failed) > UNITS_SHOWN else "")
+    return WARN, f"failed: {shown} (systemctl status NAME; journalctl -u NAME)"
 
 
 def check_mounts(cfg):
@@ -495,6 +523,7 @@ CHECKS = [
     ("nvme", check_nvme),
     ("btrfs", check_btrfs),
     ("disk", check_disk),
+    ("units", check_units),
     ("mounts", check_mounts),
     ("containers", check_containers),
     ("k8s", check_k8s),

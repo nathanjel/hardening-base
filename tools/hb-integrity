@@ -52,6 +52,12 @@ staff has no one in it. integrity.system_allow (globs) names others known to be 
 integrity.allow doesn't (its default, the EFI partition, would hide that anyone could write the
 boot loader). The first SYSTEM_AT_MOST are kept, the rest counted.
 
+An upgrade doesn't replace a config file in /etc that was changed: it leaves the package's newer
+one beside it (.dpkg-dist, .dpkg-new, .ucf-dist, .ucf-new; .rpmnew), and the old settings stay for
+good, a module the program no longer has or a default since made safer among them. Each such file
+warns until it's merged and removed; an old copy an upgrade kept (.dpkg-old, .dpkg-bak, .ucf-old;
+.rpmsave, .rpmorig) is a note, not counted. integrity.allow names either kind known to stay.
+
 Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too), sums,
 system_allow.
 """
@@ -92,6 +98,11 @@ SYSTEM_TREES = ("/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/li
 SYSTEM_FOLDERS = ("/", "/var", "/var/lib", "/root")
 SYSTEM_TOP = "/"                           # the tests' stand-in for /
 SYSTEM_AT_MOST = 100                       # findings kept; the rest are counted
+# In /etc: the package's newer config, left beside the one in use (it was changed, so the upgrade
+# didn't replace it); and an old copy an upgrade kept of the one before
+CONFIG_PENDING = (".dpkg-dist", ".dpkg-new", ".ucf-dist", ".ucf-new", ".rpmnew")
+CONFIG_OLD = (".dpkg-old", ".dpkg-bak", ".ucf-old", ".rpmsave", ".rpmorig")
+CONFIG_AT_MOST = 50
 
 
 def settings_problem(cfg):
@@ -419,6 +430,26 @@ def check_system(db, fam, top=None):
     return sorted(found, key=lambda f: f["path"]), seen, more
 
 
+def config_leftovers(top=None):
+    """{"pending": the package's newer config files waiting beside the ones in use, "old": old
+    copies an upgrade kept}, in /etc, named as under /, the first CONFIG_AT_MOST of each. A merge
+    left undone keeps the old file's settings for good: a module the program no longer has, a
+    default since made safer."""
+    etc = os.path.join(top or SYSTEM_TOP, "etc")
+    out = {"pending": [], "old": []}
+    for d, _, files in os.walk(etc):
+        for name in files:
+            for key, suffixes in (("pending", CONFIG_PENDING), ("old", CONFIG_OLD)):
+                if name.endswith(suffixes):
+                    out[key].append("/" + os.path.relpath(os.path.join(d, name), top or SYSTEM_TOP))
+    return {k: sorted(v)[:CONFIG_AT_MOST] for k, v in out.items()}
+
+
+def config_base(path):
+    """The config file a leftover is beside (/etc/x for /etc/x.dpkg-dist)."""
+    return next(path[:-len(s)] for s in CONFIG_PENDING + CONFIG_OLD if path.endswith(s))
+
+
 def scan(cfg, wait=WAIT_SECONDS, prev=None):
     """A result for the state file: {"ts", "db", "packages", "findings", "other"}, or {"ts",
     "skipped": why} when it couldn't run."""
@@ -467,6 +498,7 @@ def scan(cfg, wait=WAIT_SECONDS, prev=None):
         found += sums_found
     found += system
     r["system"] = {"entries": entries, "more": more}
+    r["configs"] = config_leftovers()
     return r
 
 
@@ -479,6 +511,12 @@ def allowed(f, cfg):
     and folders known to be open to others; a hash list's findings, never."""
     key = "system_allow" if f.get("system") else "allow"
     return not f.get("list") and any(fnmatch.fnmatchcase(f["path"], g) for g in cfg["integrity"][key])
+
+
+def pending(r, cfg, key="pending"):
+    """The config leftovers of a kind that integrity.allow doesn't name."""
+    return [p for p in (r.get("configs") or {}).get(key, [])
+            if not any(fnmatch.fnmatchcase(p, g) for g in cfg["integrity"]["allow"])]
 
 
 def counted(r, cfg):
@@ -531,6 +569,13 @@ def report(r, prev, cfg):
         lines.append(f"      {described(f)}" + ("; tighter, not counted" if level == "note" else "")
                      + (f"; package {f['package']}" if f.get("package") else "")
                      + ("; a config file" if f.get("config") else ""))
+    for p in pending(r, cfg):
+        lines.append(f"warn  {p}")
+        lines.append(f"      the package's newer config, beside {config_base(p)} (changed, so not replaced): "
+                     "diff them, keep what you want, then remove it")
+    for p in pending(r, cfg, "old"):
+        lines.append(f"note  {p}")
+        lines.append(f"      an old copy an upgrade kept of {config_base(p)}: remove it once it isn't needed; not counted")
     if (system or {}).get("more"):
         lines.append(f"FAIL  and {system['more']} more in system folders that aren't root's alone "
                      f"(the first {SYSTEM_AT_MOST} are kept)")
@@ -582,6 +627,10 @@ def verdict(cfg, now=None):
         return 1, f"warn: {len(missing)} {noun}{'' if len(missing) == 1 else 's'} missing, e.g. {missing[0]['path']} ({text})"
     if relisted:
         return 1, f"warn: {relisted[0]['path']}: {relisted[0]['what'][0]}, its files match it ({text})"
+    waiting = pending(good, cfg)
+    if waiting:
+        return 1, (f"warn: {len(waiting)} package config file{'' if len(waiting) == 1 else 's'} waiting to be "
+                   f"merged, e.g. {waiting[0]} beside {config_base(waiting[0])} ({text}; sudo hb integrity)")
     return 0, "ok: every program and library as installed" \
         + (", system folders root's alone" if "system" in good else "") + f" ({text})"
 

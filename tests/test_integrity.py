@@ -124,6 +124,33 @@ class ScanTest(unittest.TestCase):
             return True
         return False
 
+    def test_config_an_upgrade_left_beside_the_one_in_use_warns(self):
+        # a real box after 22.04 -> 26.04: the package's newer files beside changed ones, and old copies
+        for rel in ("etc/apache2/apache2.conf.dpkg-dist", "etc/default/grub.ucf-dist", "etc/ca-certificates.conf.dpkg-old",
+                    "etc/yum.repos.d/fedora.repo.rpmnew", "etc/apache2/apache2.conf"):
+            os.makedirs(os.path.dirname(os.path.join(self.top, rel)), exist_ok=True)
+            open(os.path.join(self.top, rel), "w").close()
+        self.out, self.rc = "", 0                                          # every package file as installed
+        c = cfg()
+        self.assertEqual(integ.do_scan(c, quiet=True), 1)
+        rc, line = integ.verdict(c)
+        self.assertEqual(rc, 1)
+        self.assertRegex(line, r"^warn: 3 package config files waiting to be merged, e\.g\. /etc/apache2/apache2\.conf\.dpkg-dist "
+                               r"beside /etc/apache2/apache2\.conf \(checked .*; sudo hb integrity\)$")
+        lines = integ.report(util.read_json(integ.state_path(), {})["good"], None, c)
+        self.assertIn("warn  /etc/default/grub.ucf-dist", lines)
+        self.assertIn("      the package's newer config, beside /etc/default/grub (changed, so not replaced): "
+                      "diff them, keep what you want, then remove it", lines)
+        self.assertIn("note  /etc/ca-certificates.conf.dpkg-old", lines)               # an old copy: not counted
+        c["integrity"]["allow"] = ["/etc/apache2/*.dpkg-dist", "/etc/default/grub.ucf-dist", "/etc/yum.repos.d/*"]
+        self.assertTrue(integ.verdict(c)[1].startswith("ok: "), integ.verdict(c))
+        for rel in ("etc/apache2/apache2.conf.dpkg-dist", "etc/default/grub.ucf-dist", "etc/yum.repos.d/fedora.repo.rpmnew",
+                    "etc/ca-certificates.conf.dpkg-old"):
+            os.unlink(os.path.join(self.top, rel))
+        c["integrity"]["allow"] = []
+        integ.do_scan(c, quiet=True)
+        self.assertTrue(integ.verdict(c)[1].startswith("ok: "), integ.verdict(c))      # merged and removed
+
     def test_a_scan_kept_and_judged(self):
         c = cfg()
         rc = integ.do_scan(c, quiet=True)
