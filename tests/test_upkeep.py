@@ -368,6 +368,7 @@ class DebFake:
         self.uu_installed, self.aptconf, self.timers = True, APT_CONFIG, "enabled\nenabled\n"
         self.ran, self.state, self.audit, self.pgrep = 0, "inactive", "", None
         self.calendar, self.delay = "*-*-* 06:00:00", "1h"                # apt's own, until a reload reads hb's
+        self.cleared = False                                                # a file after hb's: #clear the list
 
     def reload(self):
         """systemctl daemon-reload: hb's drop-in for apt's daily upgrade, read as systemd would."""
@@ -391,8 +392,13 @@ class DebFake:
                 (1, "", "dpkg-query: no packages found matching unattended-upgrades")
         if cmd[:3] == ("dpkg-query", "-W", "-f"):
             return 0, "\n".join(self.deb) + "\n", ""
-        if cmd == ("apt-config", "dump"):
-            return 0, self.aptconf, ""
+        if cmd == ("apt-config", "dump"):                   # hb's file of bug fixes, read as apt would
+            try:
+                with open(up.UU_FIXES) as f:
+                    extra = "".join(ln for ln in f.read().splitlines(True) if not ln.startswith("//"))
+            except FileNotFoundError:
+                extra = ""
+            return 0, self.aptconf + ("" if self.cleared else extra), ""
         if cmd[:2] == ("systemctl", "is-enabled"):
             return (0 if self.timers == "enabled\nenabled\n" else 1), self.timers, ""
         if cmd == ("systemctl", "daemon-reload"):
@@ -437,9 +443,13 @@ class DebianUpgradeTest(unittest.TestCase):
             setattr(up.distro, name, val)
         for name, val in (("UU_STAMP", "upgrade-stamp"), ("UU_LOG", "unattended-upgrades.log"),
                           ("TIMER_LINK", "hb-upgrade.timer"),
-                          ("UU_DROPIN", "etc/systemd/system/apt-daily-upgrade.timer.d/50-hb.conf")):
+                          ("UU_DROPIN", "etc/systemd/system/apt-daily-upgrade.timer.d/50-hb.conf"),
+                          ("UU_FIXES", "etc/apt/apt.conf.d/52hb-bug-fixes")):
             self.addCleanup(setattr, up, name, getattr(up, name))
             setattr(up, name, os.path.join(self.root, val))
+        os.makedirs(os.path.join(self.root, "etc/apt/apt.conf.d"))
+        with open(os.path.join(self.root, "etc/os-release"), "w") as f:
+            f.write('NAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian\nVERSION_CODENAME=resolute\n')
         self.assertIsNone(up.fix_apt_timer(cfg()))            # apt's daily upgrade before hb's window
         self.fake.calls.clear()
         os.makedirs(os.path.join(self.root, "boot"))
@@ -626,6 +636,49 @@ class DebianUpgradeTest(unittest.TestCase):
         self.assertEqual(up.chk_apt_timer(cfg(snaps=[], enabled=False)),
                          (0, f"not managed (upgrade.enabled is false) ({up.UU_DROPIN} from before still sets its time)"))
 
+    def test_bug_fixes_come_with_the_security_updates_when_asked(self):
+        c = cfg(snaps=[])
+        self.assertEqual(up.chk_bug_fixes(c), (0, "security updates only; the bug fixes (<codename>-updates) wait for "
+                                                  "apt upgrade (upgrade.bug_fixes)"))
+        on = cfg(snaps=[], bug_fixes=True)
+        rc, line = up.chk_bug_fixes(on)
+        self.assertEqual((rc, line), (1, "will let unattended-upgrades take the release's bug fixes too, not only its "
+                                         f"security updates ({up.UU_FIXES})"))
+        self.assertEqual(up.verdict(on), (1, f"warn: {line} (sudo hb upgrade apply)"))
+        self.assertEqual(up.do_plan(on, apply=True, yes=True), 0)
+        with open(up.UU_FIXES) as f:                                        # Ubuntu's: the pocket by its suite
+            self.assertIn('Unattended-Upgrade::Allowed-Origins:: "${distro_id}:${distro_codename}-updates";\n', f.read())
+        self.assertEqual(os.stat(up.UU_FIXES).st_mode & 0o7777, 0o644)
+        self.assertEqual(up.chk_bug_fixes(on), (0, "unattended-upgrades takes the bug fixes too (<codename>-updates), "
+                                                   "not only the security updates"))
+        self.fake.cleared = True                                            # a later file clears the list
+        self.assertIn("but apt doesn't read it as Unattended-Upgrade::Allowed-Origins", up.chk_bug_fixes(on)[1])
+        self.fake.cleared = False
+        with open(up.UU_FIXES, "a") as f:                                   # changed by hand: hb's again
+            f.write('Unattended-Upgrade::Allowed-Origins:: "${distro_id}:${distro_codename}-proposed";\n')
+        self.assertIn("which says otherwise now", up.chk_bug_fixes(on)[1])
+        up.fix_bug_fixes(on)
+        self.assertEqual(up.chk_bug_fixes(on)[0], 0)
+        rc, line = up.chk_bug_fixes(c)                                      # turned off: hb's file goes
+        self.assertEqual((rc, line), (1, f"will remove {up.UU_FIXES}: unattended-upgrades takes no bug fixes from hb "
+                                         "(upgrade.bug_fixes is false)"))
+        self.assertEqual(up.do_plan(c, apply=True, yes=True), 0)
+        self.assertFalse(os.path.exists(up.UU_FIXES))
+        self.fake.aptconf = APT_CONFIG + 'Unattended-Upgrade::Allowed-Origins:: "${distro_id}:${distro_codename}-updates";\n'
+        self.assertEqual(up.chk_bug_fixes(c), (0, "bug fixes too, by this box's own apt settings (upgrade.bug_fixes "
+                                                  "is false: hb adds nothing)"))
+        self.assertIsNone(up.fix_bug_fixes(c))                              # nothing of hb's to remove
+        with open(os.path.join(self.root, "etc/os-release"), "w") as f:     # Debian: by its codename
+            f.write("ID=debian\nVERSION_CODENAME=trixie\n")
+        up.fix_bug_fixes(on)
+        with open(up.UU_FIXES) as f:
+            self.assertIn('Unattended-Upgrade::Origins-Pattern:: "origin=Debian,codename=${distro_codename}-updates,'
+                          'label=Debian";\n', f.read())
+        self.assertEqual(up.chk_bug_fixes(on)[0], 0)
+        self.assertEqual(up.chk_bug_fixes(cfg(snaps=[], enabled=False)),
+                         (0, f"not managed (upgrade.enabled is false) ({up.UU_FIXES} from before still adds the bug fixes)"))
+        self.assertIn("bug_fixes", [name for name, _, _ in up.items()])
+
     def test_the_unattended_item_says_what_to_change_and_changes_nothing(self):
         c = cfg(snaps=[])
         self.assertEqual(up.chk_unattended(c),
@@ -653,8 +706,9 @@ class DebianUpgradeTest(unittest.TestCase):
             self.assertEqual(up.do_plan(c, apply=True, yes=True), 2)
         self.assertIn("unattended: unattended-upgrades isn't installed", out.getvalue())
         self.assertIn("(yours to change: hb doesn't)", out.getvalue())
-        self.assertFalse([cmd for cmd in self.fake.calls                   # read only (apt_timer's look too)
-                          if cmd[0] not in ("dpkg-query", "snap") and cmd[:2] != ("systemctl", "show")])
+        self.assertFalse([cmd for cmd in self.fake.calls                   # read only (apt_timer's and bug_fixes' looks too)
+                          if cmd[0] not in ("dpkg-query", "snap") and cmd[:2] != ("systemctl", "show")
+                          and cmd != ("apt-config", "dump")])
         self.assertEqual(up.chk_unattended(cfg(enabled=False, snaps=["microk8s"]))[0], 0)
 
     def test_dnfs_settings_are_refused(self):
@@ -666,6 +720,9 @@ class DebianUpgradeTest(unittest.TestCase):
                             (dict(after=[{"unit": "php8.5-fpm"}]), "upgrade.after: on Debian and Ubuntu")):
             self.assertIn(words, up.settings_problem(cfg(**over), D) or "", over)
             self.assertIsNone(up.settings_problem(cfg(**over), R), over)
+        self.assertIn("upgrade.bug_fixes is unattended-upgrades'", up.settings_problem(cfg(bug_fixes=True), R))
+        self.assertIsNone(up.settings_problem(cfg(bug_fixes=True), D))
+        self.assertIn("true or false", up.settings_problem(cfg(bug_fixes="yes"), D))
         self.assertIsNone(up.settings_problem(cfg(), D))
         self.assertIn("a whole number", up.settings_problem(cfg(snapshot_days=-1), D))
         self.assertEqual(up.verdict(cfg(snaps=[], release="latest"))[0], 2)

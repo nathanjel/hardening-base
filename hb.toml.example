@@ -364,6 +364,8 @@ release = ""                  # "": the distribution's choice. "latest": the new
                               # passed as --releasever, never another major version (Amazon Linux 2023 stays on its
                               # release otherwise); or one release, e.g. "2023.12.20261102"
 security_only = false         # true: security advisories only (dnf upgrade --security)
+bug_fixes = false             # Debian, Ubuntu: true lets unattended-upgrades take the release's bug fixes
+                              # (<codename>-updates) too, not only its security updates (hb's own apt.conf.d file)
 repos = []                    # only these repositories, e.g. ["amazonlinux"]; []: every enabled one
 extra = []                    # after it, these packages take every update from their repository (all, not only
                               # security ones: one like a COPR publishes no advisories); only these names, and only

@@ -58,7 +58,7 @@ Fedora release upgrades stay manual.
 
 On Debian and Ubuntu, unattended-upgrades installs the updates, as the distribution sets it up
 (apt's daily timers; what it takes: its Allowed-Origins in
-/etc/apt/apt.conf.d/50unattended-upgrades), and hb does the rest. Two more items:
+/etc/apt/apt.conf.d/50unattended-upgrades), and hb does the rest. Three more items:
   unattended  it installs (the package; APT::Periodic::Update-Package-Lists and
               Unattended-Upgrade on; apt-daily.timer and apt-daily-upgrade.timer enabled) and
               leaves the reboot to hb (Unattended-Upgrade::Automatic-Reboot off); hb changes
@@ -68,19 +68,26 @@ On Debian and Ubuntu, unattended-upgrades installs the updates, as the distribut
               apt-daily-upgrade.timer.d/50-hb.conf. At apt's own time (06:00 plus up to an hour)
               it mostly ran after hb's last look, so a reboot it asked for waited a night. The
               package lists keep apt-daily.timer's own times
+  bug_fixes   with upgrade.bug_fixes, unattended-upgrades takes the release's bug-fix updates
+              (<codename>-updates) too, not only its security ones: hb's
+              /etc/apt/apt.conf.d/52hb-bug-fixes, the line the distribution's own
+              50unattended-upgrades carries commented out (Ubuntu's Allowed-Origins, Debian's
+              Origins-Pattern). Without it, hb removes only its own file: what the box's own apt
+              settings allow stays theirs. Fixes otherwise wait for someone's apt upgrade
 Each run in the window looks at its last run (it succeeded when apt's daily job touched
 /var/lib/apt/periodic/upgrade-stamp that day; its log's errors say why not) and at what
 changed since hb last looked, for the check and the digest; then steps 4 and 5, the reboot
 when /run/reboot-required is there or /boot/vmlinuz points at another kernel. A reboot it
 asks for comes at hb's next run in the window: the same night, as apt_timer runs it first.
 No snapshot, and no upgrade.after: its packages restart their own services (and needrestart
-those still on an old library); upgrade.release, security_only, repos and extra are dnf's. A
+those still on an old library); upgrade.release, security_only, repos and extra are dnf's, and
+upgrade.bug_fixes is unattended-upgrades' (dnf takes every update unless security_only). A
 package left half-installed (dpkg --audit) stops the snap refresh and the reboot, as a failed
 dnf transaction does. On both, a reboot waits while a package tool runs
 (dnf, rpm, apt, dpkg, unattended-upgrade), busy or not.
 
 Config ([upgrade] in hb.toml): enabled, start, window_end, snaps, refresh_snaps,
-snapshot_days, force_after_days, release, security_only, repos, after, extra, reboot.
+snapshot_days, force_after_days, release, security_only, bug_fixes, repos, after, extra, reboot.
 The busy checks read [busy]. With enabled false and snaps
 listed, only the hold is managed: no nightly run, and the snaps refresh when you
 refresh them (sudo snap refresh microk8s), at a moment you choose.
@@ -107,6 +114,13 @@ APT_TIMERS = ("apt-daily.timer", UU_TIMER)
 # apt's daily upgrade, moved before hb's first look of the night: a drop-in for its timer
 UU_DROPIN = "/etc/systemd/system/apt-daily-upgrade.timer.d/50-hb.conf"
 UU_LEAD = 45                         # minutes before upgrade.start
+# upgrade.bug_fixes: unattended-upgrades takes the release's bug-fix updates too, not only its
+# security ones. The line each distribution's own 50unattended-upgrades carries, commented out:
+# Ubuntu names the pocket by its suite, Debian by its codename
+UU_FIXES = "/etc/apt/apt.conf.d/52hb-bug-fixes"
+FIXES_LINE = {"ubuntu": ("Unattended-Upgrade::Allowed-Origins", "${distro_id}:${distro_codename}-updates"),
+              "debian": ("Unattended-Upgrade::Origins-Pattern", "origin=Debian,codename=${distro_codename}-updates,label=Debian")}
+FIXES_LINE_KEYS = tuple(sorted({k for k, _ in FIXES_LINE.values()}))
 
 
 def state_path():
@@ -247,11 +261,82 @@ def fix_apt_timer(cfg):
     return f"systemctl daemon-reload: {err.strip()}" if rc else None    # could start a run it calls missed
 
 
+def fixes_line():
+    """(apt list, value) that lets unattended-upgrades take the bug-fix pocket, on this box."""
+    osr = distro.os_release()
+    words = {osr.get("ID", ""), *osr.get("ID_LIKE", "").split()}
+    return FIXES_LINE["ubuntu" if "ubuntu" in words else "debian"]
+
+
+def fixes_file():
+    key, value = fixes_line()
+    return ("// Managed by hb upgrade (upgrade.bug_fixes): unattended-upgrades takes the release's bug-fix\n"
+            "// updates too, not only its security ones; hb reboots for them when the box is idle. Set\n"
+            "// upgrade.bug_fixes false and apply to take it away.\n"
+            f'{key}:: "{value}";\n')
+
+
+def apt_lists(*keys):
+    """{key: [values]} of apt's list settings (as apt-config dump shows them, unsubstituted), or None."""
+    rc, out, _ = util.run("apt-config", "dump")
+    if rc:
+        return None
+    return {k: re.findall(rf'^{re.escape(k)}:: "(.*)";$', out, re.M | re.I) for k in keys}
+
+
+def chk_bug_fixes(cfg):
+    """Debian, Ubuntu: with upgrade.bug_fixes, hb's file adds the release's bug-fix pocket
+    (<codename>-updates) to what unattended-upgrades takes; without it, hb's file is gone (what
+    the box's own apt settings allow stays theirs)."""
+    want = cfg["upgrade"]["bug_fixes"]
+    if not cfg["upgrade"]["enabled"]:
+        left = f" ({UU_FIXES} from before still adds the bug fixes)" if os.path.exists(UU_FIXES) else ""
+        return 0, "not managed (upgrade.enabled is false)" + left
+    try:
+        with open(UU_FIXES) as f:
+            have = f.read()
+    except FileNotFoundError:
+        have = None
+    except OSError as e:
+        return 2, f"can't read {UU_FIXES}: {e.strerror}"
+    if not want and have is not None:
+        return 1, f"will remove {UU_FIXES}: unattended-upgrades takes no bug fixes from hb (upgrade.bug_fixes is false)"
+    key, value = fixes_line()
+    if want and have != fixes_file():
+        return 1, ("will let unattended-upgrades take the release's bug fixes too, not only its security updates "
+                   f"({UU_FIXES}" + (")" if have is None else ", which says otherwise now)"))
+    lists = apt_lists(*FIXES_LINE_KEYS)
+    if lists is None:
+        return 2, "can't read apt's settings (apt-config dump)"
+    if want:
+        if value not in lists[key]:
+            return 1, f"{UU_FIXES} is written, but apt doesn't read it as {key} (another file clears the list?)"
+        return 0, "unattended-upgrades takes the bug fixes too (<codename>-updates), not only the security updates"
+    if any("-updates" in v for k in FIXES_LINE_KEYS for v in lists[k]):
+        return 0, "bug fixes too, by this box's own apt settings (upgrade.bug_fixes is false: hb adds nothing)"
+    return 0, "security updates only; the bug fixes (<codename>-updates) wait for apt upgrade (upgrade.bug_fixes)"
+
+
+
+def fix_bug_fixes(cfg):
+    try:
+        if cfg["upgrade"]["bug_fixes"]:
+            util.write_atomic(UU_FIXES, fixes_file(), mode=0o644)
+        else:
+            os.remove(UU_FIXES)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        return f"can't {'write' if cfg['upgrade']['bug_fixes'] else 'remove'} {UU_FIXES}: {e.strerror}"
+    return None
+
+
 def items(fam=None):
     """(name, check, fix or None: only said, never changed) for this box's family."""
     out = [("snaps", chk_snaps, fix_snaps)]
     if (fam or distro.family()) == distro.DEBIAN:
-        out += [("unattended", chk_unattended, None), ("apt_timer", chk_apt_timer, fix_apt_timer)]
+        out += [("unattended", chk_unattended, None), ("apt_timer", chk_apt_timer, fix_apt_timer),
+                ("bug_fixes", chk_bug_fixes, fix_bug_fixes)]
     return out
 
 
@@ -270,9 +355,14 @@ DNF_ONLY = (("release", ""), ("security_only", False), ("repos", []), ("extra", 
 def settings_problem(cfg, fam=None):
     """What in [upgrade] can't be used as written (on this box's family), or None."""
     problem = settings_shape(cfg)
-    if problem or (fam or distro.family()) != distro.DEBIAN:
+    if problem:
         return problem
     u = cfg["upgrade"]
+    if (fam or distro.family()) != distro.DEBIAN:
+        if u["bug_fixes"]:
+            return ("upgrade.bug_fixes is unattended-upgrades' (Debian, Ubuntu): dnf takes every update already, "
+                    "unless upgrade.security_only")
+        return None
     for key, default in DNF_ONLY:
         if u[key] != default:
             return (f"upgrade.{key} is dnf's: on Debian and Ubuntu unattended-upgrades' own settings choose what "
@@ -286,7 +376,7 @@ def settings_problem(cfg, fam=None):
 def settings_shape(cfg):
     """What in [upgrade] can't be used as written, on any box, or None."""
     u = cfg["upgrade"]
-    for key in ("enabled", "refresh_snaps", "security_only"):
+    for key in ("enabled", "refresh_snaps", "security_only", "bug_fixes"):
         if not isinstance(u[key], bool):
             return f"upgrade.{key}: true or false, not {u[key]!r}"
     for key in ("snaps", "repos", "after", "extra"):
@@ -908,10 +998,10 @@ def first_night(cfg, debian=False):
 
 def verdict_apt(cfg, st):
     """Debian, Ubuntu: (rc, line) when unattended-upgrades or dpkg needs telling about, else None."""
-    for name, chk in (("unattended", chk_unattended), ("apt_timer", chk_apt_timer)):
+    for name, chk in (("unattended", chk_unattended), ("apt_timer", chk_apt_timer), ("bug_fixes", chk_bug_fixes)):
         rc, line = chk(cfg)
         if rc:
-            return rc, f"{['ok', 'warn', 'fail'][rc]}: {line}" + (" (sudo hb upgrade apply)" if name == "apt_timer" and rc == 1 else "")
+            return rc, f"{['ok', 'warn', 'fail'][rc]}: {line}" + (" (sudo hb upgrade apply)" if name != "unattended" and rc == 1 else "")
     if st.get("dpkg_audit"):
         return 2, f"fail: {st['dpkg_audit']}"
     a = st.get("apt")

@@ -218,6 +218,7 @@ DEFAULTS = {
         "force_after_days": 0,
         "release": "",
         "security_only": False,
+        "bug_fixes": False,     # Debian, Ubuntu: unattended-upgrades takes <codename>-updates too
         "repos": [],
         "after": [],
         "extra": [],            # [{repo, packages}]: these packages take every update from that repo too
