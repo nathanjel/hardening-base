@@ -14,12 +14,24 @@ up restarting) warns until it runs well again or is reset (systemctl reset-faile
 might look otherwise. hb's own units (hb-*) are left to their own checks; health.units_ignore
 (globs) names others known to fail.
 
+A web server that lists folders warns: Apache's Options turning Indexes on (Indexes, +Indexes,
+All) while mod_autoindex is loaded, and nginx's autoindex on. A folder without an index page then
+shows every file in it, the ones nobody linked to as well (a backup, a vendor folder, an old
+export). The distributions ship it on for /var/www (Debian, Ubuntu) and /var/www/html (Fedora,
+Amazon Linux). Only a server systemd runs (apache2 or httpd, nginx) is looked at. Read: Apache's enabled config (/etc/apache2: apache2.conf, mods-, conf- and
+sites-enabled; /etc/httpd: conf/httpd.conf, conf.modules.d, conf.d) and nginx's (nginx.conf,
+conf.d, sites-enabled, default.d), not .htaccess files; each line that turns it on, wherever
+later config turns it off again. Only said, never changed: health.listings_allowed (globs, matched
+against the folder or location, or the file) names what is meant to list; by default Apache's own
+icons and users' public_html folders.
+
 Config ([health] in hb.toml): containers, urls, mounts, registry,
 asterisk_container, disk_warn_pct, disk_fail_pct, reboot_fail_days,
-cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes, units_ignore.
+cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes, units_ignore, listings_allowed.
 """
 import datetime
 import fnmatch
+import glob
 import json
 import os
 import re
@@ -216,6 +228,133 @@ def check_units(cfg):
         return OK, "none failed" + (f" ({left} left to hb's own checks or health.units_ignore)" if left else "")
     shown = ", ".join(failed[:UNITS_SHOWN]) + (f" and {len(failed) - UNITS_SHOWN} more" if len(failed) > UNITS_SHOWN else "")
     return WARN, f"failed: {shown} (systemctl status NAME; journalctl -u NAME)"
+
+
+# The web servers' enabled config, as Debian and Ubuntu lay it out and as Fedora and Amazon Linux do
+WEB_TOP = "/"                                # the tests' stand-in for /
+APACHE_FILES = ("etc/apache2/apache2.conf", "etc/apache2/mods-enabled/*.conf", "etc/apache2/conf-enabled/*.conf",
+                "etc/apache2/sites-enabled/*.conf",
+                "etc/httpd/conf/httpd.conf", "etc/httpd/conf.modules.d/*.conf", "etc/httpd/conf.d/*.conf")
+NGINX_FILES = ("etc/nginx/nginx.conf", "etc/nginx/conf.d/*.conf", "etc/nginx/sites-enabled/*", "etc/nginx/default.d/*.conf")
+APACHE_SECTION = re.compile(r"<\s*(/?)\s*(?:Directory|DirectoryMatch|Location|LocationMatch)\b\s*([^>]*)>", re.I)
+LISTINGS_SHOWN = 3
+WEB_UNITS = {"Apache": ("apache2", "httpd"), "nginx": ("nginx",)}
+UNIT_STATES = {"active", "inactive", "failed", "activating", "deactivating", "reloading", "refreshing", "maintenance"}
+
+
+def running(units):
+    """Whether systemd runs one of these units; True when it can't say (no systemctl, no systemd)."""
+    rc, out = run("systemctl", "is-active", *units)
+    states = out.split()
+    if rc == 127 or not states or not set(states) <= UNIT_STATES:
+        return True
+    return "active" in states or "reloading" in states
+
+
+def web_files(patterns):
+    out = []
+    for pattern in patterns:
+        out += sorted(p for p in glob.glob(os.path.join(WEB_TOP, pattern)) if os.path.isfile(p))
+    return out
+
+
+def web_name(path):
+    return "/" + os.path.relpath(path, WEB_TOP)
+
+
+def read_text(path):
+    try:
+        with open(path, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def apache_listings(files):
+    """[(file, line, folder or location)] of the Options lines that turn listings on (Indexes,
+    +Indexes, All), when mod_autoindex is loaded (it lists; without it, nothing does)."""
+    found = []
+    loaded = os.path.exists(os.path.join(WEB_TOP, "etc/apache2/mods-enabled/autoindex.load"))
+    for path in files:
+        text = read_text(path)
+        if text is None:
+            continue
+        where = []
+        for n, line in enumerate(text.splitlines(), 1):
+            s = line.strip()                         # a comment's # matches none of these
+            if not s:
+                continue
+            if re.match(r"LoadModule\s+autoindex_module\b", s, re.I):
+                loaded = True
+            m = APACHE_SECTION.match(s)
+            if m:
+                if m.group(1):
+                    where = where[:-1]
+                else:
+                    where.append(m.group(2).strip().strip("\"'"))
+                continue
+            words = s.split()
+            if words[0].lower() == "options" and any(w.lower() in ("indexes", "+indexes", "all") for w in words[1:]):
+                found.append((web_name(path), n, where[-1] if where else ""))
+    return found if loaded else []
+
+
+def nginx_listings(files):
+    """[(file, line, location)] of nginx's autoindex on."""
+    found = []
+    for path in files:
+        text = read_text(path)
+        if text is None:
+            continue
+        blocks, stmt, n, start = [], "", 1, 1
+        for m in re.finditer(r"#[^\n]*|\n|[{};]|[^#\n{};]+", text):
+            tok = m.group()
+            if tok == "\n":
+                n += 1
+                stmt += " "
+            elif tok.startswith("#"):
+                continue
+            elif tok in ("{", "}", ";"):
+                st, stmt = " ".join(stmt.split()), ""
+                if tok == "{":
+                    blocks.append(st)
+                elif tok == "}":
+                    blocks = blocks[:-1]
+                elif re.fullmatch(r"autoindex\s+on", st):
+                    loc = next((b for b in reversed(blocks) if b.split()[:1] == ["location"]), "")
+                    found.append((web_name(path), start, loc[len("location"):].strip()))
+            else:
+                if tok.strip() and not stmt.strip():
+                    start = n
+                stmt += tok
+    return found
+
+
+def check_listings(cfg):
+    """Folders a web server lists (Apache's Options Indexes with mod_autoindex, nginx's autoindex
+    on): a folder without an index page shows every file in it, the ones nobody linked to as well.
+    Only said, never changed: what a site lists is its owner's call. health.listings_allowed
+    (globs) names the folders, locations or files meant to list."""
+    apache, nginx = web_files(APACHE_FILES), web_files(NGINX_FILES)
+    if not apache and not nginx:
+        return SKIP, "no Apache or nginx config"
+    present = [s for s, files in (("Apache", apache), ("nginx", nginx)) if files]
+    names = [s for s in present if running(WEB_UNITS[s])]          # a stopped one lists nothing
+    if not names:
+        return SKIP, f"{' and '.join(present)}: installed, not running"
+    apache, nginx = (apache if "Apache" in names else []), (nginx if "nginx" in names else [])
+    servers = " and ".join(names) + (" list" if len(names) > 1 else " lists")
+    every = apache_listings(apache) + nginx_listings(nginx)
+    allowed = lambda f: any(fnmatch.fnmatchcase(f[2], g) or fnmatch.fnmatchcase(f[0], g)   # noqa: E731
+                            for g in cfg["listings_allowed"])
+    found = [f for f in every if not allowed(f)]
+    if not found:
+        n = len(every)
+        return OK, f"{servers} no folders" + (f" ({n} allowed by health.listings_allowed)" if n else "")
+    shown = ", ".join(f"{p}:{n}" + (f" ({w})" if w else "") for p, n, w in found[:LISTINGS_SHOWN])
+    more = f" and {len(found) - LISTINGS_SHOWN} more" if len(found) > LISTINGS_SHOWN else ""
+    return WARN, (f"{servers} folders without an index page: {shown}{more} "
+                  "(Options without Indexes, autoindex off; or health.listings_allowed)")
 
 
 def check_mounts(cfg):
@@ -524,6 +663,7 @@ CHECKS = [
     ("btrfs", check_btrfs),
     ("disk", check_disk),
     ("units", check_units),
+    ("listings", check_listings),
     ("mounts", check_mounts),
     ("containers", check_containers),
     ("k8s", check_k8s),

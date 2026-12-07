@@ -56,6 +56,9 @@ DEFAULTS = {
         "nvme_wear_warn_pct": 80,
         "pod_grace_minutes": 15,   # a pod or node not Ready this long counts as down (deploys, reboots: less)
         "units_ignore": [],        # globs: failed systemd units known to fail, not counted
+        # globs: folders, locations or config files a web server is meant to list (the stock icons
+        # folders; users' public_html, listed only where UserDir is on)
+        "listings_allowed": ["/usr/share/apache2/icons", "/usr/share/httpd/icons", "/home/*/public_html"],
     },
     "snapshot": {
         "dir": "/.hb-snapshots",

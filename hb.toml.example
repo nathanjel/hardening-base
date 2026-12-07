@@ -64,6 +64,9 @@ pod_grace_minutes = 15        # a pod or node not Ready counts as down only afte
                               # move, a machine's reboot); a Job's pods are judged by the Job
 units_ignore = []             # globs: systemd units known to fail, not counted, e.g. ["cloud-init-main.service"]
                               # (a failed unit warns until it runs well again; hb's own, hb-*, have their checks)
+listings_allowed = ["/usr/share/apache2/icons", "/usr/share/httpd/icons", "/home/*/public_html"]
+                              # globs: folders, locations or config files a web server is meant to list
+                              # (Apache's Options Indexes, nginx's autoindex on: the rest warns)
 
 [certs]
 # hb certs: certificates and revocation lists that run out (hb certs status). Nothing here: not managed.

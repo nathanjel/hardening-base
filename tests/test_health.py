@@ -332,6 +332,140 @@ class UnitsCheckTest(unittest.TestCase):
         self.assertIn(("units", health.check_units), health.CHECKS)
 
 
+# excerpts of the stock configs: Ubuntu 26.04's apache2 and nginx, Amazon Linux 2023's httpd
+UBUNTU_APACHE = """<Directory />
+	Options FollowSymLinks
+	AllowOverride None
+	Require all denied
+</Directory>
+
+<Directory /usr/share>
+	AllowOverride None
+	Require all granted
+</Directory>
+
+<Directory /var/www/>
+	Options Indexes FollowSymLinks
+	AllowOverride None
+	Require all granted
+</Directory>
+
+#<Directory /srv/>
+#	Options Indexes FollowSymLinks
+#</Directory>
+IncludeOptional sites-enabled/*.conf
+"""
+AL2023_HTTPD = """<Directory "/var/www/html">
+    #
+    # Possible values for the Options directive are "None", "All",
+    # or any combination of:
+    #   Indexes Includes FollowSymLinks SymLinksifOwnerMatch ExecCGI MultiViews
+    #
+    Options Indexes FollowSymLinks
+    AllowOverride None
+</Directory>
+"""
+AL2023_AUTOINDEX = """Alias /icons/ "/usr/share/httpd/icons/"
+
+<Directory "/usr/share/httpd/icons">
+    Options Indexes MultiViews FollowSymlinks
+    AllowOverride None
+    Require all granted
+</Directory>
+"""
+AL2023_WELCOME = """<LocationMatch "^/+$">
+    Options -Indexes
+    ErrorDocument 403 /.noindex.html
+</LocationMatch>
+"""
+NGINX_SITE = """server {
+	listen 80 default_server;
+	root /var/www/html;
+	# autoindex on;
+	location / {
+		try_files $uri $uri/ =404;
+	}
+	# what the shop's customers download
+	location /downloads/ {
+		alias /srv/downloads/;
+		autoindex
+		  on;
+	}
+}
+"""
+
+
+class ListingsCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.top, True)
+        self.addCleanup(setattr, health, "WEB_TOP", health.WEB_TOP)
+        health.WEB_TOP = self.top
+        self.cfg = {"listings_allowed": list(health.config.DEFAULTS["health"]["listings_allowed"])}
+        self.addCleanup(setattr, health, "run", health.run)
+        self.active = {"apache2", "httpd", "nginx"}
+        health.run = lambda *cmd, timeout=30: (0, "".join("active\n" if u in self.active else "inactive\n"
+                                                          for u in cmd[2:])) if cmd[:2] == ("systemctl", "is-active") else (1, "")
+
+    def write(self, rel, text=""):
+        path = os.path.join(self.top, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def test_folders_a_web_server_lists_warn(self):
+        self.assertEqual(health.check_listings(self.cfg), (health.SKIP, "no Apache or nginx config"))
+        self.write("etc/apache2/apache2.conf", UBUNTU_APACHE)                     # Ubuntu's, as shipped
+        self.write("etc/apache2/sites-enabled/000-default.conf", "<VirtualHost *:80>\n\tDocumentRoot /var/www/html\n</VirtualHost>\n")
+        self.assertEqual(health.check_listings(self.cfg), (health.OK, "Apache lists no folders"))   # no mod_autoindex
+        self.write("etc/apache2/mods-enabled/autoindex.load", "LoadModule autoindex_module /usr/lib/apache2/modules/mod_autoindex.so\n")
+        self.assertEqual(health.check_listings(self.cfg),
+                         (health.WARN, "Apache lists folders without an index page: /etc/apache2/apache2.conf:13 (/var/www/) "
+                                       "(Options without Indexes, autoindex off; or health.listings_allowed)"))
+        self.write("etc/apache2/sites-enabled/shop.conf", "<VirtualHost *:443>\n  <Directory /opt/web/>\n    Options +Indexes\n"
+                                                         "  </Directory>\n  <Location /pub>\n    options all\n  </Location>\n"
+                                                         "  Options -Indexes +FollowSymLinks\n</VirtualHost>\n")
+        self.write("etc/nginx/sites-enabled/default", NGINX_SITE)
+        rc, line = health.check_listings(self.cfg)
+        self.assertEqual(rc, health.WARN)
+        self.assertIn("Apache and nginx list folders without an index page: /etc/apache2/apache2.conf:13 (/var/www/), "
+                      "/etc/apache2/sites-enabled/shop.conf:3 (/opt/web/), /etc/apache2/sites-enabled/shop.conf:6 (/pub) "
+                      "and 1 more", line)
+        self.cfg["listings_allowed"] += ["/var/www/", "/opt/*", "/etc/apache2/sites-enabled/shop.conf"]
+        self.assertEqual(health.check_listings(self.cfg)[1], "Apache and nginx list folders without an index page: "
+                         "/etc/nginx/sites-enabled/default:11 (/downloads/) (Options without Indexes, autoindex off; "
+                         "or health.listings_allowed)")                       # over two lines; the comment isn't it
+        self.active = {"apache2"}                                                 # nginx installed, stopped
+        self.assertNotIn("nginx", health.check_listings(self.cfg)[1])
+        self.active = {"httpd"}                                                   # Fedora's name for it
+        self.assertNotIn("nginx", health.check_listings(self.cfg)[1])
+        self.active = set()
+        self.assertEqual(health.check_listings(self.cfg), (health.SKIP, "Apache and nginx: installed, not running"))
+        health.run = lambda *cmd, timeout=30: (1, "System has not been booted with systemd as init system (PID 1).")
+        self.assertIn("/downloads/", health.check_listings(self.cfg)[1])          # systemd can't say: the config is judged
+        self.active = {"apache2", "nginx"}
+        health.run = lambda *cmd, timeout=30: (0, "".join("active\n" if u in self.active else "inactive\n" for u in cmd[2:]))
+        self.cfg["listings_allowed"].append("/downloads/")
+        self.assertEqual(health.check_listings(self.cfg), (health.OK, "Apache and nginx list no folders (4 allowed by "
+                                                                      "health.listings_allowed)"))
+        self.assertIn(("listings", health.check_listings), health.CHECKS)
+
+    def test_amazon_linux_s_stock_httpd_lists_its_document_root(self):
+        self.write("etc/httpd/conf/httpd.conf", AL2023_HTTPD)
+        self.write("etc/httpd/conf.modules.d/00-base.conf", "#LoadModule autoindex_module modules/mod_autoindex.so\n")
+        self.write("etc/httpd/conf.d/autoindex.conf", AL2023_AUTOINDEX)
+        self.write("etc/httpd/conf.d/welcome.conf", AL2023_WELCOME)
+        self.assertEqual(health.check_listings(self.cfg), (health.OK, "Apache lists no folders"))   # commented out
+        self.write("etc/httpd/conf.modules.d/00-base.conf", "LoadModule autoindex_module modules/mod_autoindex.so\n")
+        self.assertEqual(health.check_listings(self.cfg),
+                         (health.WARN, "Apache lists folders without an index page: /etc/httpd/conf/httpd.conf:7 "
+                                       "(/var/www/html) (Options without Indexes, autoindex off; or health.listings_allowed)"))
+        with open(os.path.join(self.top, "etc/httpd/conf/httpd.conf"), "w") as f:
+            f.write(AL2023_HTTPD.replace("Options Indexes FollowSymLinks", "Options FollowSymLinks"))
+        self.assertEqual(health.check_listings(self.cfg), (health.OK, "Apache lists no folders (1 allowed by "
+                                                                      "health.listings_allowed)"))   # its icons
+
+
 class BtrfsCheckTest(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
