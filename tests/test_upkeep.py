@@ -367,6 +367,18 @@ class DebFake:
         self.deb = ["ii bash:amd64 5.3-2ubuntu1", "ii libc6:amd64 2.43-2ubuntu2.6", "rc openssh-server:amd64 1:10.2p1-2"]
         self.uu_installed, self.aptconf, self.timers = True, APT_CONFIG, "enabled\nenabled\n"
         self.ran, self.state, self.audit, self.pgrep = 0, "inactive", "", None
+        self.calendar, self.delay = "*-*-* 06:00:00", "1h"                # apt's own, until a reload reads hb's
+
+    def reload(self):
+        """systemctl daemon-reload: hb's drop-in for apt's daily upgrade, read as systemd would."""
+        try:
+            with open(up.UU_DROPIN) as f:
+                text = f.read()
+        except FileNotFoundError:
+            self.calendar, self.delay = "*-*-* 06:00:00", "1h"
+            return
+        self.calendar = re.findall(r"^OnCalendar=(.+)$", text, re.M)[-1]
+        self.delay = "0" if "RandomizedDelaySec=0" in text else "1h"
 
     def __call__(self, *cmd, **kw):
         self.calls.append(cmd)
@@ -383,6 +395,13 @@ class DebFake:
             return 0, self.aptconf, ""
         if cmd[:2] == ("systemctl", "is-enabled"):
             return (0 if self.timers == "enabled\nenabled\n" else 1), self.timers, ""
+        if cmd == ("systemctl", "daemon-reload"):
+            self.reload()
+            return 0, "", ""
+        if cmd == ("systemctl", "show", up.UU_TIMER, "-P", "TimersCalendar"):
+            return 0, f"{{ OnCalendar={self.calendar} ; next_elapse=Tue 2026-12-08 03:45:00 CET }}\n", ""
+        if cmd == ("systemctl", "show", up.UU_TIMER, "-P", "RandomizedDelayUSec"):
+            return 0, self.delay + "\n", ""
         if cmd[:3] == ("systemctl", "show", up.UU_TIMER):
             if "LastTriggerUSec" in cmd:
                 return 0, f"@{self.ran}\n" if self.ran else "\n", ""
@@ -417,9 +436,12 @@ class DebianUpgradeTest(unittest.TestCase):
             self.addCleanup(setattr, up.distro, name, getattr(up.distro, name))
             setattr(up.distro, name, val)
         for name, val in (("UU_STAMP", "upgrade-stamp"), ("UU_LOG", "unattended-upgrades.log"),
-                          ("TIMER_LINK", "hb-upgrade.timer")):
+                          ("TIMER_LINK", "hb-upgrade.timer"),
+                          ("UU_DROPIN", "etc/systemd/system/apt-daily-upgrade.timer.d/50-hb.conf")):
             self.addCleanup(setattr, up, name, getattr(up, name))
             setattr(up, name, os.path.join(self.root, val))
+        self.assertIsNone(up.fix_apt_timer(cfg()))            # apt's daily upgrade before hb's window
+        self.fake.calls.clear()
         os.makedirs(os.path.join(self.root, "boot"))
         os.makedirs(os.path.join(self.root, "run"))
         self.boots(os.uname().release)
@@ -575,6 +597,35 @@ class DebianUpgradeTest(unittest.TestCase):
         self.assertEqual(up.reboot_reason(D),
                          (None, "no /boot/vmlinuz or /vmlinuz link, so the kernel that boots next is unknown"))
 
+    def test_apt_s_daily_upgrade_runs_before_hb_s_first_look(self):
+        c = cfg(snaps=[])
+        self.assertEqual(up.chk_apt_timer(c), (0, "apt-daily-upgrade.timer runs at 03:45, before hb's first look (04:30)"))
+        with open(up.UU_DROPIN) as f:
+            self.assertIn("OnCalendar=\nOnCalendar=*-*-* 03:45:00\nRandomizedDelaySec=0\n", f.read())
+        os.unlink(up.UU_DROPIN)                                            # apt's own time again
+        self.fake.reload()
+        rc, line = up.chk_apt_timer(c)
+        self.assertEqual((rc, line), (1, "will run apt-daily-upgrade.timer at 03:45, before hb's first look (04:30); "
+                                         "now at apt's own time, so a reboot an update asks for waits a night"))
+        self.assertEqual(up.verdict(c), (1, f"warn: {line} (sudo hb upgrade apply)"))
+        self.assertEqual(up.do_plan(c, apply=True, yes=True), 0)
+        self.assertTrue(self.fake.did("systemctl", "daemon-reload"))
+        self.assertFalse(self.fake.did("systemctl", "restart"))            # a restart could run one it calls missed
+        self.assertEqual(up.chk_apt_timer(c)[0], 0)
+        with open(up.UU_DROPIN, "a") as f:                                 # changed by hand: hb's again
+            f.write("OnCalendar=*-*-* 12:00:00\n")
+        self.assertIn("says otherwise", up.chk_apt_timer(c)[1])
+        up.fix_apt_timer(c)
+        c2 = cfg(snaps=[], start="00:30")                                  # the day before
+        with open(up.UU_DROPIN, "w") as f:
+            f.write(up.uu_dropin(c2))
+        self.assertEqual(up.chk_apt_timer(c2), (1, f"{up.UU_DROPIN} is written, but systemd hasn't read it yet "
+                                                    "(apply reloads it)"))
+        up.fix_apt_timer(c2)
+        self.assertEqual(up.chk_apt_timer(c2), (0, "apt-daily-upgrade.timer runs at 23:45, before hb's first look (00:30)"))
+        self.assertEqual(up.chk_apt_timer(cfg(snaps=[], enabled=False)),
+                         (0, f"not managed (upgrade.enabled is false) ({up.UU_DROPIN} from before still sets its time)"))
+
     def test_the_unattended_item_says_what_to_change_and_changes_nothing(self):
         c = cfg(snaps=[])
         self.assertEqual(up.chk_unattended(c),
@@ -602,7 +653,8 @@ class DebianUpgradeTest(unittest.TestCase):
             self.assertEqual(up.do_plan(c, apply=True, yes=True), 2)
         self.assertIn("unattended: unattended-upgrades isn't installed", out.getvalue())
         self.assertIn("(yours to change: hb doesn't)", out.getvalue())
-        self.assertFalse([cmd for cmd in self.fake.calls if cmd[0] not in ("dpkg-query", "snap")])
+        self.assertFalse([cmd for cmd in self.fake.calls                   # read only (apt_timer's look too)
+                          if cmd[0] not in ("dpkg-query", "snap") and cmd[:2] != ("systemctl", "show")])
         self.assertEqual(up.chk_unattended(cfg(enabled=False, snaps=["microk8s"]))[0], 0)
 
     def test_dnfs_settings_are_refused(self):

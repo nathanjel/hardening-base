@@ -57,21 +57,26 @@ upgrade.window_end), asked just before it starts; one that has started finishes.
 Fedora release upgrades stay manual.
 
 On Debian and Ubuntu, unattended-upgrades installs the updates, as the distribution sets it up
-(apt's daily timers, apt-daily-upgrade at 06:00-07:00; what it takes: its Allowed-Origins in
-/etc/apt/apt.conf.d/50unattended-upgrades), and hb does the rest. One more item:
+(apt's daily timers; what it takes: its Allowed-Origins in
+/etc/apt/apt.conf.d/50unattended-upgrades), and hb does the rest. Two more items:
   unattended  it installs (the package; APT::Periodic::Update-Package-Lists and
               Unattended-Upgrade on; apt-daily.timer and apt-daily-upgrade.timer enabled) and
               leaves the reboot to hb (Unattended-Upgrade::Automatic-Reboot off); hb changes
               none of these, it says what to change
+  apt_timer   apt-daily-upgrade.timer runs 45 minutes before upgrade.start (03:45 with the
+              defaults), with no random delay: a drop-in, /etc/systemd/system/
+              apt-daily-upgrade.timer.d/50-hb.conf. At apt's own time (06:00 plus up to an hour)
+              it mostly ran after hb's last look, so a reboot it asked for waited a night. The
+              package lists keep apt-daily.timer's own times
 Each run in the window looks at its last run (it succeeded when apt's daily job touched
 /var/lib/apt/periodic/upgrade-stamp that day; its log's errors say why not) and at what
 changed since hb last looked, for the check and the digest; then steps 4 and 5, the reboot
 when /run/reboot-required is there or /boot/vmlinuz points at another kernel. A reboot it
-asks for comes at hb's next run in the window (with the defaults the same morning, or the
-next). No snapshot, and no upgrade.after: its packages restart their own services (and
-needrestart those still on an old library); upgrade.release, security_only, repos and extra
-are dnf's. A package left half-installed (dpkg --audit) stops the snap refresh and the
-reboot, as a failed dnf transaction does. On both, a reboot waits while a package tool runs
+asks for comes at hb's next run in the window: the same night, as apt_timer runs it first.
+No snapshot, and no upgrade.after: its packages restart their own services (and needrestart
+those still on an old library); upgrade.release, security_only, repos and extra are dnf's. A
+package left half-installed (dpkg --audit) stops the snap refresh and the reboot, as a failed
+dnf transaction does. On both, a reboot waits while a package tool runs
 (dnf, rpm, apt, dpkg, unattended-upgrade), busy or not.
 
 Config ([upgrade] in hb.toml): enabled, start, window_end, snaps, refresh_snaps,
@@ -99,6 +104,9 @@ UU_TIMER, UU_SERVICE = "apt-daily-upgrade.timer", "apt-daily-upgrade.service"
 UU_STAMP = "/var/lib/apt/periodic/upgrade-stamp"
 UU_LOG = "/var/log/unattended-upgrades/unattended-upgrades.log"
 APT_TIMERS = ("apt-daily.timer", UU_TIMER)
+# apt's daily upgrade, moved before hb's first look of the night: a drop-in for its timer
+UU_DROPIN = "/etc/systemd/system/apt-daily-upgrade.timer.d/50-hb.conf"
+UU_LEAD = 45                         # minutes before upgrade.start
 
 
 def state_path():
@@ -189,11 +197,61 @@ def chk_unattended(cfg):
     return 0, "unattended-upgrades installs the updates (apt-daily-upgrade.timer); the reboot is hb's"
 
 
+def uu_time(cfg):
+    """When apt's daily upgrade runs under hb (HH:MM): UU_LEAD minutes before upgrade.start, so the
+    night's first look sees what it installed."""
+    h, m = (int(x) for x in cfg["upgrade"]["start"].split(":"))
+    t = (h * 60 + m - UU_LEAD) % 1440
+    return f"{t // 60:02d}:{t % 60:02d}"
+
+
+def uu_dropin(cfg):
+    return ("# Managed by hb upgrade from upgrade.start: unattended-upgrades installs before hb's first\n"
+            "# look of the night, so a reboot it asks for comes the same night. Remove this file (then\n"
+            "# systemctl daemon-reload) for apt's own time.\n"
+            f"[Timer]\nOnCalendar=\nOnCalendar=*-*-* {uu_time(cfg)}:00\nRandomizedDelaySec=0\n")
+
+
+def chk_apt_timer(cfg):
+    """Debian, Ubuntu: apt's daily upgrade runs UU_LEAD minutes before hb's first look (a drop-in for
+    its timer), not at apt's own 06:00 plus up to an hour, when hb's window has mostly gone by."""
+    if not cfg["upgrade"]["enabled"]:
+        left = f" ({UU_DROPIN} from before still sets its time)" if os.path.exists(UU_DROPIN) else ""
+        return 0, "not managed (upgrade.enabled is false)" + left
+    when, start = uu_time(cfg), cfg["upgrade"]["start"]
+    try:
+        with open(UU_DROPIN) as f:
+            have = f.read()
+    except FileNotFoundError:
+        have = None
+    except OSError as e:
+        return 2, f"can't read {UU_DROPIN}: {e.strerror}"
+    if have != uu_dropin(cfg):
+        return 1, (f"will run {UU_TIMER} at {when}, before hb's first look ({start}); "
+                   + ("now at apt's own time" if have is None else f"{UU_DROPIN} says otherwise")
+                   + ", so a reboot an update asks for waits a night")
+    rc, cal, _ = util.run("systemctl", "show", UU_TIMER, "-P", "TimersCalendar")
+    rc2, delay, _ = util.run("systemctl", "show", UU_TIMER, "-P", "RandomizedDelayUSec")
+    if rc or rc2 or cal.count("OnCalendar=") != 1 or f"OnCalendar=*-*-* {when}:00 " not in cal or delay.strip() != "0":
+        return 1, f"{UU_DROPIN} is written, but systemd hasn't read it yet (apply reloads it)"
+    return 0, f"{UU_TIMER} runs at {when}, before hb's first look ({start})"
+
+
+def fix_apt_timer(cfg):
+    try:
+        os.makedirs(os.path.dirname(UU_DROPIN), mode=0o755, exist_ok=True)
+        util.write_atomic(UU_DROPIN, uu_dropin(cfg), mode=0o644)
+    except OSError as e:
+        return f"can't write {UU_DROPIN}: {e.strerror}"
+    rc, _, err = util.run("systemctl", "daemon-reload", timeout=120)   # re-arms the timer; a restart
+    return f"systemctl daemon-reload: {err.strip()}" if rc else None    # could start a run it calls missed
+
+
 def items(fam=None):
     """(name, check, fix or None: only said, never changed) for this box's family."""
     out = [("snaps", chk_snaps, fix_snaps)]
     if (fam or distro.family()) == distro.DEBIAN:
-        out.append(("unattended", chk_unattended, None))
+        out += [("unattended", chk_unattended, None), ("apt_timer", chk_apt_timer, fix_apt_timer)]
     return out
 
 
@@ -850,9 +908,10 @@ def first_night(cfg, debian=False):
 
 def verdict_apt(cfg, st):
     """Debian, Ubuntu: (rc, line) when unattended-upgrades or dpkg needs telling about, else None."""
-    rc, line = chk_unattended(cfg)
-    if rc:
-        return rc, f"{['ok', 'warn', 'fail'][rc]}: {line}"
+    for name, chk in (("unattended", chk_unattended), ("apt_timer", chk_apt_timer)):
+        rc, line = chk(cfg)
+        if rc:
+            return rc, f"{['ok', 'warn', 'fail'][rc]}: {line}" + (" (sudo hb upgrade apply)" if name == "apt_timer" and rc == 1 else "")
     if st.get("dpkg_audit"):
         return 2, f"fail: {st['dpkg_audit']}"
     a = st.get("apt")
