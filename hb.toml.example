@@ -137,6 +137,9 @@ smartd = false                # true: install smartd and have it report through 
 repo = ""                     # e.g. "/mnt/backup/restic"; nothing runs while empty. Or S3:
                               # "s3:https://s3.<region>.amazonaws.com/<bucket>/hb", with the
                               # credentials restic finds itself (on EC2: the instance role)
+elsewhere = ""                # with repo empty: what backs this box's disk up instead, e.g. "the provider's
+                              # nightly backups". hb backup's check names it, and hb dump's counts the dumps as backed
+                              # up with the disk (make the provider's backup come after the dumps: hb-dump.timer, 03:30)
 password_file = "/etc/hb/secrets/restic-password"   # created by hb backup init
 require_mount = ""            # e.g. "/mnt/backup": refuse to run unless this is mounted
 paths = []                    # e.g. ["/etc", "/root", "/home", "/usr/local", "/var/lib/hb"]

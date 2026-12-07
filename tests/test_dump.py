@@ -806,12 +806,20 @@ class DumpTest(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 0.45)
 
     def test_a_box_without_backups_hears_its_dumps_stay_there(self):
-        cfg = self.cfg(paths=())
+        cfg = self.cfg()
+        self.pods(PODS[:3])                                                # three good dumps
         self.run_dumps(cfg)
-        cfg["backup"]["repo"] = "/srv/restic"
+        self.assertRegex(dump.verdict(cfg)[1], r"^ok: 3 dumps made 0 h ago, [0-9.]+ MB$")
+        cfg["backup"]["paths"], cfg["backup"]["repo"] = [], "/srv/restic"
         self.assertIn("isn't in backup.paths", dump.verdict(cfg)[1])
         cfg["backup"]["repo"] = ""
-        self.assertIn("the dumps stay on this box (no backup.repo yet)", dump.verdict(cfg)[1])
+        self.assertEqual(dump.verdict(cfg), (1, "warn: the dumps stay on this box (no backup.repo yet)"))
+        cfg["backup"]["elsewhere"] = "the provider's nightly backups"             # the whole disk is, the dumps with it
+        rc, line = dump.verdict(cfg)
+        self.assertEqual(rc, 0, line)
+        self.assertRegex(line, r"^ok: 3 dumps made 0 h ago, [0-9.]+ MB; off the box with the provider's nightly backups$")
+        cfg["backup"]["repo"] = "/srv/restic"                              # hb's own backup: its paths count again
+        self.assertIn("isn't in backup.paths", dump.verdict(cfg)[1])
 
     def test_the_timer_stands_aside_where_hb_backup_dumps(self):
         ran = []

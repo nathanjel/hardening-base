@@ -124,7 +124,7 @@ until you remove them.
 The check warns when the last run is older than backup.warn_hours, when a dump failed, a place
 couldn't be looked at, nothing was found or a database has nothing dumping it, and when
 /var/lib/hb/dumps isn't in backup.paths (with no backup.repo yet: that the dumps stay on this
-box). It fails when a dump still owed (its database is still
+box, unless backup.elsewhere names what backs the whole disk up). It fails when a dump still owed (its database is still
 there) has had no good run for backup.fail_hours (the backup's own check covers a backup that
 stopped running).
 """
@@ -1717,6 +1717,7 @@ def verdict(cfg, now=None):
         return 0, "ok: not configured (backup.dumps and backup.dumps_auto are empty)"
     notes = ([] if in_paths(b["paths"], folder()) else
              [f"{folder()} isn't in backup.paths"] if b["repo"] else
+             [] if b["elsewhere"] else                 # the whole disk is backed up, the dumps with it
              ["the dumps stay on this box (no backup.repo yet)"])
     rec = read_record()
     if not rec:
@@ -1747,7 +1748,8 @@ def verdict(cfg, now=None):
     if notes:
         return 1, "warn: " + "; ".join(notes)
     size = sum(d.get("bytes", 0) for d in dumps.values())
-    return 0, f"ok: {plural(len(dumps), 'dump')} made {hours:.0f} h ago, {mb(size)}"
+    away = f"; off the box with {b['elsewhere']}" if b["elsewhere"] and not b["repo"] else ""
+    return 0, f"ok: {plural(len(dumps), 'dump')} made {hours:.0f} h ago, {mb(size)}{away}"
 
 
 def do_run(cfg):

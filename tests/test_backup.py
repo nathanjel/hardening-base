@@ -109,6 +109,14 @@ class CoverageTest(unittest.TestCase):
         r = self.tool("check", mounts=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("1 of backup.paths don't exist (hb backup status)", r.stdout)
+        with open(f"{d}/hb.toml", "w") as f:                       # no repository: something else backs the disk up
+            f.write('[backup]\nelsewhere = "the provider\'s nightly backups"\n')
+        r = self.tool("check", mounts=False)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok: by the provider's nightly backups, not hb (backup.elsewhere)"))
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write("[backup]\n")
+        self.assertEqual(self.tool("check", mounts=False).stdout.strip(), "ok: not configured")
+        self.config([f"{d}/a", f"{d}/missing", f"{d}/excl"], exclude=[f"{d}/excl/inner2"])
         r = self.tool("status", mounts=False)
         self.assertIn("MISSING:", r.stdout)
         self.assertIn(f"{d}/a/inner, {d}/a/subvol", r.stdout)

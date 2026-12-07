@@ -77,6 +77,7 @@ DEFAULTS = {
     },
     "backup": {
         "repo": "",
+        "elsewhere": "",        # what backs the disk up when hb backup doesn't, e.g. "the provider's nightly backups"
         "password_file": "/etc/hb/secrets/restic-password",
         "require_mount": "",
         "paths": [],

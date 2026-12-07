@@ -299,7 +299,11 @@ cmd_init() {
 hours_since() { echo $(( ($(date +%s) - $1) / 3600 )); }
 
 cmd_check() {
-  [ -n "$REPO" ] || { echo "ok: not configured"; return 0; }
+  if [ -z "$REPO" ]; then
+    local elsewhere; elsewhere="$(cfg backup.elsewhere)"
+    if [ -n "$elsewhere" ]; then echo "ok: by $elsewhere, not hb (backup.elsewhere)"; else echo "ok: not configured"; fi
+    return 0
+  fi
   local ok last rc warn fail h chk
   warn="$(cfg backup.warn_hours)"; fail="$(cfg backup.fail_hours)"
   ok="$(cat "$STATUS/last-ok" 2>/dev/null)"
