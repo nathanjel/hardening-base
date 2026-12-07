@@ -26,6 +26,10 @@ What it manages:
                                    @include common-auth), and nothing in the auth
                                    stack may come before it (the check fails)
 
+sshd (StrictModes, its default) refuses a key file when a folder above it isn't root's or can be
+written by others: plan, apply and check fail when one above /etc/ssh/authorized_keys is so (a
+web user owning /etc would lock everyone out), naming it.
+
 The drop-in also switches off every other way sshd can accept a key: a key
 command, principals, certificate authorities, host-based login. sshd keeps the
 first value it reads, but a Match block in another file still wins, an earlier
@@ -93,6 +97,7 @@ import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end whe
 from hbkit import config, distro, guard, report, sudocheck, sudopam, util  # noqa: E402
 
 KEYDIR = "/etc/ssh/authorized_keys"
+KEY_TOP = "/"                                          # sshd checks every folder above a key file, to here
 SSHD_CONFIG = "/etc/ssh/sshd_config"
 DROPIN = "/etc/ssh/sshd_config.d/10-hb-ssh.conf"
 SSHD = ["sshd"]                                        # tests add -f and -h
@@ -581,6 +586,25 @@ def read(path):
         return None
 
 
+def strict_modes_problem():
+    """Why sshd would refuse every key in KEYDIR, or None: with StrictModes (its default) it takes
+    a key file only when every folder above it, up to /, is root's (or the user's: never all of
+    theirs here) and written by nobody else. A web user owning /etc would lock everyone out."""
+    d = os.path.dirname(os.path.realpath(KEYDIR))
+    while True:
+        try:
+            st = os.stat(d)
+        except OSError:
+            st = None
+        if st is not None and st.st_uid not in sudocheck.ROOT_UIDS:
+            return f"{d} is {sudocheck.name_of(uid=st.st_uid)}'s"
+        if st is not None and st.st_mode & 0o022:
+            return f"{d} can be written by {'its group' if st.st_mode & 0o020 else 'everyone'}"
+        if d == KEY_TOP or d == os.path.dirname(d):
+            return None
+        d = os.path.dirname(d)
+
+
 def loose(path, want=0o644):
     """Why a key file (or, want 0o755, their folder) isn't as hb writes it, or None: root's alone
     (sshd takes a key file its own user owns, who could then rewrite it), and readable by all (sshd
@@ -666,6 +690,11 @@ def survey(cfg):
                 f"{report.USER}: the key {key_label(rep[0])} from {', '.join(rep[1])}, running one command"]))
         elif loose(path):
             out["files"].append((path, have, want, 0o644, [f"{loose(path)}: rewritten as root's, 644"]))
+    above = strict_modes_problem()
+    if above:
+        out["errors"].append(f"sshd would refuse every key in {KEYDIR}: {above} (its StrictModes wants every folder "
+                             "above a key file root's and written by nobody else; locking everyone out): make it "
+                             "root's, 755, then plan again")
     out["keydir"] = loose(KEYDIR, 0o755)
     if out["keydir"] == "a link":                     # where it leads isn't hb's to judge, nor to replace
         out["errors"].append(f"{KEYDIR} is a link: make it a folder of root's by hand")

@@ -553,7 +553,7 @@ class ApplyTest(unittest.TestCase):
             f.write(FEDORA_PAM)
         self.addCleanup(setattr, ssh.sudocheck, "ROOT_UIDS", ssh.sudocheck.ROOT_UIDS)
         ssh.sudocheck.ROOT_UIDS = frozenset({0, os.getuid()})            # the test's files stand in for root's
-        saved = {n: getattr(ssh, n) for n in ("KEYDIR", "DROPIN", "PAM", "totp_missing", "unsafe_tree",
+        saved = {n: getattr(ssh, n) for n in ("KEYDIR", "KEY_TOP", "DROPIN", "PAM", "totp_missing", "unsafe_tree",
                                                "group_members", "sshd_mismatches")}
         self.addCleanup(lambda: [setattr(ssh, n, v) for n, v in saved.items()])
         self.addCleanup(setattr, ssh.util, "notify", ssh.util.notify)
@@ -565,6 +565,7 @@ class ApplyTest(unittest.TestCase):
         ssh.sshd_mismatches = lambda cfg, sv: list(self.mismatch)
         ssh.KEYDIR, ssh.DROPIN, ssh.PAM = (os.path.join(root, "authorized_keys"),
                                            os.path.join(root, "sshd_config.d", "10-hb-ssh.conf"), self.pam)
+        ssh.KEY_TOP = self.root = root                                   # stands in for /
         self.missing = ""
         ssh.totp_missing = lambda users: self.missing
         ssh.unsafe_tree = lambda: None
@@ -580,6 +581,22 @@ class ApplyTest(unittest.TestCase):
     def read(self, path):
         with open(path) as f:
             return f.read()
+
+    def test_a_folder_above_the_keys_that_sshd_would_refuse_stops_it(self):
+        # a real box: /etc was www-data's, and sshd (StrictModes) refused every key in /etc/ssh/authorized_keys
+        ssh.KEYDIR = os.path.join(self.root, "etc", "ssh", "authorized_keys")
+        os.makedirs(os.path.dirname(ssh.KEYDIR))
+        etc = os.path.join(self.root, "etc")
+        os.chmod(etc, 0o775)
+        self.assertEqual(ssh.do_plan(self.cfg), 2)
+        self.assertIn(f"sshd would refuse every key in {ssh.KEYDIR}: {etc} can be written by its group", ssh.verdict(self.cfg)[1])
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 2)
+        self.assertFalse(os.path.exists(self.log) and "gpasswd" in self.calls())   # nothing done
+        os.chmod(etc, 0o755)
+        self.assertIsNone(ssh.strict_modes_problem())
+        with mock.patch.object(ssh.sudocheck, "ROOT_UIDS", frozenset({0})):       # the test's own folders: not root's
+            self.assertIn(f"{os.path.dirname(ssh.KEYDIR)} is ", ssh.strict_modes_problem())
+        self.assertEqual(ssh.do_plan(self.cfg), 1)
 
     def test_cycle(self):
         self.assertEqual(ssh.do_plan(self.cfg), 1)
