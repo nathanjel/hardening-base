@@ -156,6 +156,8 @@ keep_weekly = 5
 keep_monthly = 12
 warn_hours = 26               # warn when the last good backup is older
 fail_hours = 50               # fail (SMS) when it is older: two nights missed
+repo_warn_pct = 80            # a repository that is a folder (a disk, a share): warn when its disk is this full
+repo_fail_pct = 95            # fail when this full: the next backup may not fit
 read_data_percent = 10        # share of the data read back in the first week of each month
 restic_version = ""           # "": the restic on PATH (dnf install restic). A version such as
                               # "0.19.1": hb install puts restic's own release at /usr/local/bin/restic

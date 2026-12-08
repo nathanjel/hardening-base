@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -91,6 +92,43 @@ class CoverageTest(unittest.TestCase):
     def coverage(self):
         with open(f"{self.d}/state/hb-backup/last-coverage") as f:
             return sorted(f.read().splitlines())
+
+    def test_check_says_how_full_the_repository_s_disk_is(self):
+        d = self.d
+        self.config([f"{d}/a"])
+        os.makedirs(f"{d}/state/hb-backup")
+        now = int(time.time())
+        for name, text in (("last-ok", f"{now}\n"), ("last-run", f"{now - 60} {now} 0\n"), ("last-check", f"{now}\n"),
+                           ("last-coverage", f"snapshot {d}/a\n")):
+            with open(f"{d}/state/hb-backup/{name}", "w") as f:
+                f.write(text)
+
+        def check(kb):                  # the repository on a disk of its own, 1 MB, kb of it used
+            mount = f"mount -t tmpfs -o size=1024k tmpfs {d}/repo && head -c {kb}k /dev/zero > {d}/repo/fill && "
+            r = self.tool("check", mounts=False, extra=mount)
+            return r.returncode, r.stdout.strip()
+        rc, line = check(512)
+        self.assertEqual(rc, 0, line)
+        self.assertRegex(line, r"^ok: last backup 0 h ago \(the repository's disk is 5[0-2]% full, \S+ free\)$")
+        rc, line = check(870)
+        self.assertEqual(rc, 1, line)
+        self.assertRegex(line, r"^warn: last backup 0 h ago; the repository's disk is 8[5-7]% full, \S+ free "
+                               r"\(backup.repo_warn_pct; hb backup maintain prunes by keep_\*\)$")
+        rc, line = check(1000)
+        self.assertEqual(rc, 2, line)
+        self.assertRegex(line, r"^fail: last backup 0 h ago; the repository's disk is 9[7-9]% full, \S+ free: "
+                               r"the next one may not fit \(backup.repo_fail_pct\)$")
+        with open(f"{d}/hb.toml") as f:                                    # its own limits
+            text = f.read().replace("[backup]\n", "[backup]\nrepo_warn_pct = 99\nrepo_fail_pct = 100\n")
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write(text)
+        self.assertEqual(check(1000)[0], 0)
+        self.config([f"{d}/a"])
+        with open(f"{d}/hb.toml") as f:                                    # a repository over the network: no disk
+            text = f.read().replace(f'repo = "{d}/repo"', 'repo = "s3:https://s3.amazonaws.com/bucket/hb"')
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write(text)
+        self.assertEqual(check(1000), (0, "ok: last backup 0 h ago"))
 
     def test_run_records_what_it_covered_and_check_warns(self):
         d = self.d

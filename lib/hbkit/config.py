@@ -92,6 +92,8 @@ DEFAULTS = {
         "keep_monthly": 12,
         "warn_hours": 26,
         "fail_hours": 50,
+        "repo_warn_pct": 80,     # a repository that is a folder: its disk this full warns
+        "repo_fail_pct": 95,     # ... and fails (the next backup may not fit)
         "read_data_percent": 10,
         "restic_version": "",   # "": the restic on PATH; a version: restic's own release, by hb install
         "restic_sha256": "",

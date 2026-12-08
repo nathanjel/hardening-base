@@ -35,9 +35,13 @@
 # or something left out that isn't in backup.exclude makes check warn. A path with
 # another listed path below it on a different filesystem is read live, both of them.
 #
+# A repository that is a folder sits on a disk that fills: check warns from repo_warn_pct
+# full (80) and fails from repo_fail_pct (95), where the next backup may not fit; whatever
+# else shares the disk counts too.
+#
 # Config ([backup] in hb.toml): repo, password_file, require_mount, paths,
 # exclude, exclude_if_present, keep_daily, keep_weekly, keep_monthly,
-# warn_hours, fail_hours, read_data_percent, restic_version, restic_sha256, dumps,
+# warn_hours, fail_hours, repo_warn_pct, repo_fail_pct, read_data_percent, restic_version, restic_sha256, dumps,
 # dumps_auto, dumps_ignore, dumps_max_mb (the last four are hb dump's).
 # Nothing happens while repo is "".
 #
@@ -298,6 +302,13 @@ cmd_init() {
 
 hours_since() { echo $(( ($(date +%s) - $1) / 3600 )); }
 
+# How full the filesystem holding a repository that is a folder is ("81 99G"), or nothing: a
+# repository restic reaches over the network (s3:, sftp:, rest:, ...) has no disk of ours to read.
+repo_disk() {
+  [ -d "$REPO" ] || return 0                       # a remote one isn't a folder (nor one not made yet)
+  df -P -h "$REPO" 2>/dev/null | awk 'NR == 2 {sub(/%$/, "", $5); print $5, $4}'
+}
+
 cmd_check() {
   if [ -z "$REPO" ]; then
     local elsewhere; elsewhere="$(cfg backup.elsewhere)"
@@ -311,6 +322,15 @@ cmd_check() {
   h="$(hours_since "$ok")"
   [ "$h" -ge "$fail" ] && { echo "fail: last good backup $h h ago"; return 2; }
   [ "$h" -ge "$warn" ] && { echo "warn: last good backup $h h ago"; return 1; }
+  local pct free disk=""
+  read -r pct free <<< "$(repo_disk)"
+  if [ -n "$pct" ]; then
+    disk="; the repository's disk is $pct% full, $free free"
+    [ "$pct" -ge "$(cfg backup.repo_fail_pct)" ] \
+      && { echo "fail: last backup $h h ago$disk: the next one may not fit (backup.repo_fail_pct)"; return 2; }
+    [ "$pct" -ge "$(cfg backup.repo_warn_pct)" ] \
+      && { echo "warn: last backup $h h ago$disk (backup.repo_warn_pct; hb backup maintain prunes by keep_*)"; return 1; }
+  fi
   read -r _ _ rc 2>/dev/null < "$STATUS/last-run"
   [ "${rc:-0}" -eq 3 ] && { echo "warn: last backup $h h ago skipped unreadable files (see $STATUS/last-run.log)"; return 1; }
   local missing left
@@ -326,7 +346,7 @@ cmd_check() {
     "") ;;
     *) [ "$(hours_since "$chk")" -gt 192 ] && { echo "warn: last backup $h h ago; repository not checked for 8 days"; return 1; } ;;
   esac
-  echo "ok: last backup $h h ago"
+  echo "ok: last backup $h h ago${disk:+ (${disk#; })}"
 }
 
 cmd_status() {
