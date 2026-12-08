@@ -135,6 +135,19 @@ class UnitsTest(unittest.TestCase):
                 self.assertTrue(f.readline().startswith(MARK), f"{os.path.basename(path)}: first line must be {MARK!r}")
 
 
+    def test_heavy_jobs_take_a_small_share_of_the_cpu(self):
+        # Nice orders processes only within one service: between services the CPU goes by weight,
+        # and on a 2-CPU box a backup at the default weight starved the API server
+        heavy = {"hb-audit", "hb-backup", "hb-backup-maintain", "hb-clean", "hb-disk", "hb-dump", "hb-integrity",
+                 "hb-inventory", "hb-restore", "hb-secrets"}
+        for path in glob.glob(os.path.join(REPO, "units", "hb-*.service")):
+            name = os.path.basename(path)[:-len(".service")]
+            with open(path) as f:
+                weights = [ln.strip() for ln in f if ln.startswith("CPUWeight=")]
+            # status and digest run on time; upgrade and machines keep to their windows
+            self.assertEqual(weights, ["CPUWeight=10"] if name in heavy else [], name)
+
+
 def userns_ok():
     return subprocess.run(["unshare", "-r", "true"], capture_output=True).returncode == 0
 

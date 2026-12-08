@@ -110,7 +110,9 @@ name is used only when it is letters, digits, _ . and - (not first), at most 128
 can't be read as a path or an option; so is a container's (docker's and podman's without dots,
 as Kubernetes' have none). A dump whose kubectl a signal ended that hb didn't send runs once
 more: snap runs it in a systemd scope under root's user manager while one runs, and a sudo or
-cron session of root's ending stops it.
+cron session of root's ending stops it. So does one whose kubectl stream to the pod broke (its
+own words, such as "websocket: close", not the dump program's), after 30 seconds: on a busy box
+the API server, in the same process as the leader elections, can miss a lease and restart.
 
 Each run notes what holds a database: the servers on the box, and the containers from a
 database's image (postgres, mysql, mariadb, mongo, redis, ...; see DATABASE_IMAGES) or one a rule
@@ -160,6 +162,13 @@ ROOT_UID = 0                                    # who owns a program hb runs for
 TRUST_TOP = "/"                                 # the last folder checked above it (a test's own folder)
 SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 TIMEOUT = 3600                                  # seconds for one dump
+# kubectl's own words when its stream to the pod broke (the API server restarting, a dropped
+# connection), not the dump program's: a dump that ended so runs once more, after STREAM_WAIT
+STREAM_BROKE = re.compile(r"error (?:reading from|writing to) error stream|websocket: close|unable to upgrade connection"
+                          r"|error dialing backend|error sending request|http2: client connection lost"
+                          r"|The connection to the server .* was refused|net/http: TLS handshake timeout")
+STREAM_WAIT = 30                                # seconds: a restarting kubelite is back by then
+STREAM_LOST = "lost its kubectl stream"         # "(run twice: the first lost its kubectl stream)"
 LIST_TIMEOUT = 300                              # seconds for one container's list of databases
 RUN_SECONDS = 4 * 3600                          # for a whole run: what's left after it isn't run
 RECORD = "hb-dump.json"
@@ -1388,8 +1397,8 @@ def exec_cmd(t, command):
 
 
 def into_twice(part, cmd, limit, over=None, timeout=TIMEOUT, env=None, creds=None, again=True):
-    """into(), once more when a signal hb didn't send ended it: (exit code, error output, stop,
-    bytes, why it ran twice or None)."""
+    """into(), once more when a signal hb didn't send ended it, or kubectl's stream to the pod
+    broke: (exit code, error output, stop, bytes, why it ran twice or None)."""
     end = time.monotonic() + timeout                # both tries together
     rc, err, stop, size = into(part, cmd, limit, over, timeout, env=env, creds=creds)
     retried = None
@@ -1398,6 +1407,13 @@ def into_twice(part, cmd, limit, over=None, timeout=TIMEOUT, env=None, creds=Non
     # stopping ends the scope. A second try gets a scope of its own, and what's left of the time.
     if again and stop is None and rc is not None and rc < 0 and end - time.monotonic() > 0:
         retried = f"killed by {util.signal_name(rc)}"
+        rc, err, stop, size = into(part, cmd, limit, over, end - time.monotonic(), env=env, creds=creds)
+    # kubectl's stream broke: on a busy box the API server, in the same process as the leader
+    # elections, can miss a lease and restart; it is back within seconds
+    elif again and stop is None and rc and rc > 0 and cmd[:len(KUBECTL)] == KUBECTL and STREAM_BROKE.search(err) \
+            and end - time.monotonic() > STREAM_WAIT:
+        retried = STREAM_LOST
+        time.sleep(STREAM_WAIT)
         rc, err, stop, size = into(part, cmd, limit, over, end - time.monotonic(), env=env, creds=creds)
     return rc, err, stop, size, retried
 
@@ -1409,6 +1425,8 @@ def failure(rc, err, stop, retried):
         why = stop
     elif rc < 0:
         why = f"killed by {util.signal_name(rc)}" + (" (twice)" if retried else "")
+    elif rc and retried == STREAM_LOST:
+        why = f"exit {rc} (twice; the first {STREAM_LOST})"
     elif rc:
         why = f"exit {rc}"
     else:

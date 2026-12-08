@@ -56,6 +56,7 @@ case "$1" in
         [ -e "$d/noisy-$ns-$pod" ] && {{ head -c "$(cat "$d/noisy-$ns-$pod")" /dev/zero | tr '\\0' e; echo; }} >&2
         [ -e "$d/fail-$ns-$pod" ] && {{ echo "pg_dump: warning: something"; echo "pg_dump: error: connection failed" >&2; exit 1; }}
         [ -e "$d/term-$ns-$pod" ] && {{ n=$(cat "$d/term-$ns-$pod"); [ "$n" -gt 0 ] && {{ echo $((n - 1)) > "$d/term-$ns-$pod"; kill -TERM $$; }}; }}
+        [ -e "$d/broke-$ns-$pod" ] && {{ n=$(cat "$d/broke-$ns-$pod"); [ "$n" -gt 0 ] && {{ echo $((n - 1)) > "$d/broke-$ns-$pod"; echo "partial"; echo "error: error reading from error stream: read message: websocket: close 1006 (abnormal closure): unexpected EOF" >&2; exit 1; }}; }}
         [ -e "$d/code-$ns-$pod" ] && exit "$(cat "$d/code-$ns-$pod")"
         [ -e "$d/empty-$ns-$pod" ] && exit 0
         [ -e "$d/big-$ns-$pod" ] && {{ head -c "$(cat "$d/big-$ns-$pod")" /dev/zero; exit 0; }}
@@ -225,6 +226,27 @@ class DumpTest(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             dump.do_status(self.cfg())
         self.assertIn("(run twice: the first killed by SIGTERM)", out.getvalue())
+
+    def test_a_dump_whose_kubectl_stream_broke_runs_once_more(self):
+        # a 2-CPU box's backup starved the API server: it missed a lease and restarted mid-dump
+        self.addCleanup(setattr, dump, "STREAM_WAIT", dump.STREAM_WAIT)
+        dump.STREAM_WAIT = 0
+        self.pods(PODS[:3])
+        self.touch("broke-shop-postgres-0", "1")
+        self.touch("broke-team-a-postgresql-0", "2")
+        self.touch("fail-team-b-postgresql-0")                              # pg_dump's own error: not retried
+        d = self.run_dumps()["dumps"]
+        self.assertEqual((d[SHOP]["ok"], d[SHOP]["retried"]), (True, "lost its kubectl stream"))
+        self.assertEqual(d[TEAM_A]["error"], "exit 1 (twice; the first lost its kubectl stream): error: error reading "
+                                             "from error stream: read message: websocket: close 1006 (abnormal "
+                                             "closure): unexpected EOF")
+        self.assertNotIn("retried", d[TEAM_B])
+        self.assertEqual(self.files(), ["hb-dump.json", SHOP])                # the first try's partial output: gone
+        self.assertEqual(self.execs(), 2 + 2 + 1)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            dump.do_status(self.cfg())
+        self.assertIn("(run twice: the first lost its kubectl stream)", out.getvalue())
 
     def test_the_folder_holds_only_the_last_run(self):
         self.run_dumps()
@@ -849,6 +871,17 @@ class DumpTest(unittest.TestCase):
             calls.clear()
             self.assertEqual(dump.into_twice("p", ["x"], 10, timeout=5), (-15, "", None, 0, None))
             self.assertEqual(calls, [5])                                   # no time left: no second try
+            broke = "error: error reading from error stream: websocket: close 1006"
+            calls.clear()
+            with mock.patch.object(dump, "into", lambda *a, **k: (calls.append(k.get("env")), (1, broke, None, 0))[1]), \
+                    mock.patch.object(dump.time, "sleep", lambda s: None):
+                self.assertEqual(dump.into_twice("p", [*dump.KUBECTL, "exec"], 10, timeout=dump.STREAM_WAIT + 60)[4],
+                                 "lost its kubectl stream")
+                self.assertEqual(len(calls), 2)
+                calls.clear()                                              # less than the wait left: once
+                self.assertIsNone(dump.into_twice("p", [*dump.KUBECTL, "exec"], 10, timeout=dump.STREAM_WAIT - 1)[4])
+                self.assertIsNone(dump.into_twice("p", ["docker", "exec"], 10, timeout=600)[4])   # not kubectl's
+                self.assertEqual(len(calls), 2)
             # a server on the box: never a second try (what was checked before the first may not hold)
             calls.clear()
             t = {"prefix": [], "command": ["x"], "started": (300, "500")}

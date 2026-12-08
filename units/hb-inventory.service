@@ -7,5 +7,8 @@ Type=oneshot
 Environment=HOME=/root
 ExecStart=/opt/hb/hb inventory run --timer
 Nice=10
+# a small share of the CPU when others want it (Nice orders only within one
+# service): on a 2-CPU box a backup at full speed starved the API server
+CPUWeight=10
 IOSchedulingClass=idle
 TimeoutStartSec=1h
