@@ -466,6 +466,49 @@ class ListingsCheckTest(unittest.TestCase):
                                                                       "health.listings_allowed)"))   # its icons
 
 
+def killed(when, how, pid, name, kb, uid):
+    """A kernel log line, as journalctl -o short-unix shows it."""
+    t = datetime.datetime(2026, 12, 7, *when).timestamp()
+    return (f"{t:.6f} box kernel: {how}: Killed process {pid} ({name}) total-vm:1298132kB, anon-rss:{kb}kB, "
+            f"file-rss:16kB, shmem-rss:0kB, UID:{uid} pgtables:260kB oom_score_adj:999\n")
+
+
+class MemoryCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(setattr, health, "run", health.run)
+        self.answer, self.cmds, self.newest = (0, ""), [], "Linux version 7.3.7-200.fc44.x86_64\n"
+
+        def run(*cmd, timeout=30):
+            self.cmds.append(cmd)
+            return (0, self.newest) if "-n" in cmd else self.answer
+        health.run = run
+
+    def test_the_box_running_out_of_memory_warns(self):
+        self.assertEqual(health.check_oom({}), (health.OK, "the box hasn't run out of memory in 24 h"))
+        self.assertIn("_TRANSPORT=kernel", self.cmds[0])                    # every boot's, not this one's (-k)
+        limited = killed((9, 0, 0), "Memory cgroup out of memory", 77, "traefik", 900000, 65532)
+        self.answer = (0, "1796670000.000000 box kernel: eth0: link up\n" + limited)
+        self.assertEqual(health.check_oom({}), (health.OK, "the box hasn't run out of memory in 24 h "
+                                                           "(1 killed within a container's own memory limit)"))
+        self.answer = (0, limited                                           # a real night, shortened
+                       + killed((19, 58, 30), "Out of memory", 2036138, "python", 123760384, 0)
+                       + killed((20, 4, 45), "Out of memory", 2040253, "nginx", 1976, 101)
+                       + killed((20, 4, 45), "Out of memory", 2040282, "postgres", 30212, 999))
+        self.assertEqual(health.check_oom({}), (health.WARN, "the box ran out of memory 07 Dec 19:58-20:04: the kernel "
+                                                             "killed 3 processes, the biggest python (root, 118.0 GB) "
+                                                             "(1 killed within a container's own memory limit) (journalctl -k)"))
+        self.answer = (0, killed((20, 4, 45), "Out of memory", 9, "python", 2 ** 20, 4242424))
+        self.assertEqual(health.check_oom({})[1], "the box ran out of memory 07 Dec 20:04: the kernel killed 1 process, "
+                                                  "the biggest python (uid 4242424, 1.0 GB) (journalctl -k)")
+        self.answer = (1, "Failed to open journal")
+        self.assertEqual(health.check_oom({}), (health.SKIP, "can't read the kernel's log (run with sudo)"))
+        self.answer, self.newest = (0, ""), ""                              # not in the journal's group: no lines at all
+        self.assertEqual(health.check_oom({}), (health.SKIP, "can't read the kernel's log (run with sudo)"))
+        self.answer = (127, "")
+        self.assertEqual(health.check_oom({}), (health.SKIP, "no journalctl"))
+        self.assertIn(("memory", health.check_oom), health.CHECKS)
+
+
 class BtrfsCheckTest(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()

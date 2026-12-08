@@ -9,6 +9,11 @@ A pod or a node that isn't Ready fails the k8s check only after health.pod_grace
 deploy, a move or a worker machine's reboot leaves them starting for a while); a pod a Job runs is
 judged by its Job; a cordoned node is Ready.
 
+The box running out of memory in the last 24 hours warns, with how many processes the kernel
+killed and the biggest: which it picks isn't up to you (a database, the pod network), and what
+it leaves can look healthy while it isn't. A kill within a container's own memory limit is
+counted, not warned about (the k8s check judges pods).
+
 A systemd unit that failed and stayed failed (a timer's job that ended badly, a service that gave
 up restarting) warns until it runs well again or is reset (systemctl reset-failed NAME): nobody
 might look otherwise. hb's own units (hb-*) are left to their own checks; health.units_ignore
@@ -34,6 +39,7 @@ import fnmatch
 import glob
 import json
 import os
+import pwd
 import re
 import shutil
 import socket
@@ -357,6 +363,54 @@ def check_listings(cfg):
                   "(Options without Indexes, autoindex off; or health.listings_allowed)")
 
 
+OOM_HOURS = 24
+KILLED = re.compile(r"^(\d+)(?:\.\d+)?\s+\S+\s+kernel:\s+(Memory cgroup out of memory|Out of memory): Killed process \d+ "
+                    r"\((.*?)\).*?anon-rss:(\d+)kB.*?UID:(\d+)")
+
+
+def user_of(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid {uid}"
+
+
+def check_oom(cfg):
+    """The box ran out of memory in the last OOM_HOURS: the kernel killed processes to go on, and
+    which it picks isn't up to you (a database, the pod network). Kills within a container's own
+    memory limit are counted, not warned about (the k8s check judges pods)."""
+    rc, out = run("journalctl", "_TRANSPORT=kernel", "--since", f"-{OOM_HOURS}h", "-o", "short-unix",
+                  "--no-pager", "-q", timeout=60)
+    if rc == 127:
+        return SKIP, "no journalctl"
+    if rc == 0 and not out.strip():         # nothing, or nothing it may read: every boot logs kernel lines
+        rc, out = run("journalctl", "_TRANSPORT=kernel", "-n", "1", "-q", "-o", "cat", "--no-pager", timeout=60)
+        rc = rc or (0 if out.strip() else 1)
+        out = ""
+    if rc != 0:
+        return SKIP, "can't read the kernel's log (run with sudo)"
+    box, limited = [], 0
+    for line in out.splitlines():
+        m = KILLED.match(line)
+        if not m:
+            continue
+        if m.group(2).startswith("Memory cgroup"):
+            limited += 1
+            continue
+        box.append((int(m.group(1)), m.group(3), int(m.group(4)), int(m.group(5))))
+    note = f" ({limited} killed within a container's own memory limit)" if limited else ""
+    if not box:
+        return OK, f"the box hasn't run out of memory in {OOM_HOURS} h{note}"
+    at = lambda t: datetime.datetime.fromtimestamp(t).strftime("%d %b %H:%M")   # noqa: E731
+    first, last = box[0][0], box[-1][0]
+    when = at(first) + (f"-{at(last)[-5:]}" if at(last)[:6] == at(first)[:6] and last != first
+                        else f" to {at(last)}" if last != first else "")
+    _, name, kb, uid = max(box, key=lambda k: k[2])
+    return WARN, (f"the box ran out of memory {when}: the kernel killed {len(box)} "
+                  f"process{'' if len(box) == 1 else 'es'}, the biggest {name} ({user_of(uid)}, {kb / 2**20:.1f} GB)"
+                  f"{note} (journalctl -k)")
+
+
 def check_mounts(cfg):
     if not cfg["mounts"]:
         return SKIP, "none configured"
@@ -663,6 +717,7 @@ CHECKS = [
     ("btrfs", check_btrfs),
     ("disk", check_disk),
     ("units", check_units),
+    ("memory", check_oom),
     ("listings", check_listings),
     ("mounts", check_mounts),
     ("containers", check_containers),
