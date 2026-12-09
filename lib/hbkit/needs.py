@@ -244,8 +244,8 @@ TABLE = [
     Need(["sudo", "visudo"], "sudo", hb("hb runs as root by sudo; hb harden reads and writes sudo's rules")),
     Need(["rpm", "dnf"], {"fedora": "dnf5", "": "dnf"}, hb("packages: upgrades, health, inventory, integrity"),
          only=distro.REDHAT),
-    Need(["dpkg", "dpkg-query", "apt-get", "apt-mark", "apt-cache", "apt-config"], "apt",
-         hb("packages: upgrades, inventory, integrity"),
+    Need(["dpkg", "dpkg-query", "apt", "apt-get", "apt-mark", "apt-cache", "apt-config"], "apt",
+         hb("packages: upgrades, health, inventory, integrity"),
          only=distro.DEBIAN),
     Need(["useradd", "usermod", "userdel", "groupadd", "groupdel", "gpasswd", "chpasswd"],
          {"debian": "passwd", "": "shadow-utils"}, [

@@ -67,6 +67,10 @@ units_ignore = []             # globs: systemd units known to fail, not counted,
 listings_allowed = ["/usr/share/apache2/icons", "/usr/share/httpd/icons", "/home/*/public_html"]
                               # globs: folders, locations or config files a web server is meant to list
                               # (Apache's Options Indexes, nginx's autoindex on: the rest warns)
+release_warn_days = 90        # warn this long before the release's end of support (it fails after)
+obsolete_allowed = []         # globs: installed packages no repository has any more, kept on purpose
+mac = "enforcing"             # SELinux or AppArmor at least this: "enforcing", "permissive" or "off"
+                              # (a box that runs with it off or permissive on purpose says so here)
 
 [certs]
 # hb certs: certificates and revocation lists that run out (hb certs status). Nothing here: not managed.

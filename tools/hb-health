@@ -9,6 +9,16 @@ A pod or a node that isn't Ready fails the k8s check only after health.pod_grace
 deploy, a move or a worker machine's reboot leaves them starting for a while); a pod a Job runs is
 judged by its Job; a cordoned node is Ready.
 
+The release's end of support warns health.release_warn_days before it (90) and fails after it:
+from os-release's SUPPORT_END (Fedora, Amazon Linux), else distro-info-data (Ubuntu: standard
+support for servers, Ubuntu Pro's date beside it; Debian: its free LTS). Installed packages that
+no enabled repository has any more (an upgrade's leftovers, a removed repository's) warn too:
+nothing updates them. health.obsolete_allowed (globs) names those kept on purpose.
+
+SELinux (Fedora, Amazon Linux) or AppArmor (Ubuntu, Debian) weaker than health.mac warns
+("enforcing", the default; "permissive" or "off" accept what a box runs on purpose). Only said:
+changing the mode takes a relabel and a reboot.
+
 The box running out of memory in the last 24 hours warns, with how many processes the kernel
 killed and the biggest: which it picks isn't up to you (a database, the pod network), and what
 it leaves can look healthy while it isn't. A kill within a container's own memory limit is
@@ -32,8 +42,10 @@ icons and users' public_html folders.
 
 Config ([health] in hb.toml): containers, urls, mounts, registry,
 asterisk_container, disk_warn_pct, disk_fail_pct, reboot_fail_days,
-cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes, units_ignore, listings_allowed.
+cert_warn_days, nvme_wear_warn_pct, pod_grace_minutes, units_ignore, listings_allowed,
+release_warn_days, obsolete_allowed, mac.
 """
+import csv
 import datetime
 import fnmatch
 import glob
@@ -361,6 +373,138 @@ def check_listings(cfg):
     more = f" and {len(found) - LISTINGS_SHOWN} more" if len(found) > LISTINGS_SHOWN else ""
     return WARN, (f"{servers} folders without an index page: {shown}{more} "
                   "(Options without Indexes, autoindex off; or health.listings_allowed)")
+
+
+# --- mandatory access control: SELinux (Fedora, Amazon Linux) or AppArmor (Ubuntu, Debian) -----
+SYS = "/sys"                                 # the tests' stand-in
+MAC_LEVELS = ("off", "permissive", "enforcing")
+
+
+def mac_state():
+    """(which, level, detail): SELinux when its filesystem is there, else AppArmor when the kernel
+    has it on, else off."""
+    try:
+        with open(os.path.join(SYS, "fs/selinux/enforce")) as f:
+            on = f.read().strip() == "1"
+        return "SELinux", "enforcing" if on else "permissive", \
+            "SELinux enforcing" if on else "SELinux permissive: it logs what it would block, and blocks nothing"
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(SYS, "module/apparmor/parameters/enabled")) as f:
+            enabled = f.read().strip() == "Y"
+    except OSError:
+        enabled = False
+    if enabled:
+        try:
+            with open(os.path.join(SYS, "kernel/security/apparmor/profiles")) as f:
+                modes = [ln.rsplit("(", 1)[-1].rstrip(")\n") for ln in f if ln.strip()]
+        except OSError:
+            return "AppArmor", "enforcing", "AppArmor on (its profiles are root's to read: run with sudo)"
+        n = modes.count("enforce")
+        if n:
+            return "AppArmor", "enforcing", f"AppArmor on, {n} profile{'' if n == 1 else 's'} enforcing"
+        return "AppArmor", "permissive", f"AppArmor on, but no profile enforcing ({len(modes)} complaining or off)"
+    which = "SELinux" if distro.family() == distro.REDHAT else "AppArmor"
+    return which, "off", f"{which} off"
+
+
+def check_mac(cfg):
+    """SELinux or AppArmor as health.mac wants it: a process they confine can't reach past its
+    profile even when it's taken over. Only said: changing the mode needs a relabel and a reboot."""
+    want = cfg["mac"]
+    if want not in MAC_LEVELS:
+        return FAIL, f"health.mac {want!r}: one of {', '.join(MAC_LEVELS)}"
+    _, have, detail = mac_state()
+    if MAC_LEVELS.index(have) >= MAC_LEVELS.index(want):
+        return OK, detail + (f" (health.mac accepts {want})" if want != "enforcing" else "")
+    return WARN, f"{detail}; health.mac wants {want} (or set it to {have} if that's on purpose)"
+
+
+# --- the release's end of support, and packages nothing updates ---------------------------------
+DISTRO_INFO = "/usr/share/distro-info"       # distro-info-data: Ubuntu's and Debian's dates
+APT_LISTS = "/var/lib/apt/lists"             # without them, apt calls every installed package obsolete
+OBSOLETE_SHOWN = 3
+
+
+def support_end():
+    """(name, end date, extra or "") of this release, or (name, None, why not)."""
+    osr = distro.os_release()
+    name = osr.get("PRETTY_NAME") or f"{osr.get('NAME', '?')} {osr.get('VERSION_ID', '')}".strip()
+    end = osr.get("SUPPORT_END", "")
+    if end:                                  # Fedora, Amazon Linux: in os-release itself
+        try:
+            return name, datetime.date.fromisoformat(end), ""
+        except ValueError:
+            return name, None, f"os-release's SUPPORT_END {end!r} isn't a date"
+    ident, version, codename = osr.get("ID", ""), osr.get("VERSION_ID", ""), osr.get("VERSION_CODENAME", "")
+    if ident not in ("ubuntu", "debian"):
+        return name, None, "os-release has no SUPPORT_END"
+    try:
+        with open(os.path.join(DISTRO_INFO, f"{ident}.csv"), newline="") as f:
+            rows = list(csv.DictReader(f))
+    except OSError:
+        return name, None, f"no {DISTRO_INFO}/{ident}.csv (sudo apt-get install distro-info-data)"
+    row = next((r for r in rows if (codename and r.get("series") == codename)
+                or (version and r.get("version", "").split()[0] == version)), None)
+    if row is None:
+        return name, None, f"{ident} {version or codename} isn't in {DISTRO_INFO}/{ident}.csv (an old distro-info-data?)"
+    # Ubuntu: standard support for servers, then paid ESM; Debian: security team, then free LTS
+    key, more, label = (("eol-server", "eol-esm", "with Ubuntu Pro") if ident == "ubuntu" else ("eol-lts", "", ""))
+    date = row.get(key) or row.get("eol") or ""
+    try:
+        end = datetime.date.fromisoformat(date)
+    except ValueError:
+        return name, None, f"{DISTRO_INFO}/{ident}.csv has no end date for it yet"
+    try:
+        extra = f"{datetime.date.fromisoformat(row.get(more) or ''):%d %b %Y} {label}" if more else ""
+    except ValueError:
+        extra = ""
+    return name, end, extra
+
+
+def obsolete_packages():
+    """Installed packages no enabled repository has (none get updates): (names, None), or (None,
+    why it can't say)."""
+    if distro.family() == distro.DEBIAN:
+        if not glob.glob(os.path.join(APT_LISTS, "*Packages*")):
+            return None, "apt has no package lists yet (sudo apt-get update)"
+        rc, out = run("apt", "list", "?obsolete", timeout=120)
+        names = [ln.split("/", 1)[0] for ln in out.splitlines() if "/" in ln]
+    else:
+        rc, out = run("dnf", "repoquery", "--extras", "-C", "-q", "--qf", "%{name}\n", timeout=120)
+        names = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    return (sorted(set(names)), None) if rc == 0 else (None, "the package tool couldn't say (no cached metadata?)")
+
+
+def check_release(cfg):
+    name, end, extra = support_end()
+    parts, sev = [], OK
+    if end is None:
+        parts.append(f"{name}: end of support unknown: {extra}")
+        sev = SKIP
+    else:
+        days = (end - datetime.date.today()).days
+        later = f" ({extra})" if extra else ""
+        if days < 0:
+            sev = FAIL
+            parts.append(f"{name}: support ended {end:%d %b %Y}{later}: no security updates; upgrade the release")
+        elif days <= cfg["release_warn_days"]:
+            sev = WARN
+            parts.append(f"{name}: support ends {end:%d %b %Y}, in {days} days{later}: plan the release upgrade")
+        else:
+            parts.append(f"{name}: supported until {end:%d %b %Y}{later}")
+    names, why = obsolete_packages()
+    if why:
+        parts.append(f"packages not checked: {why}")
+    if names:
+        left = [n for n in names if not any(fnmatch.fnmatchcase(n, g) for g in cfg["obsolete_allowed"])]
+        if left:
+            sev = max(sev, WARN)
+            more = f" and {len(left) - OBSOLETE_SHOWN} more" if len(left) > OBSOLETE_SHOWN else ""
+            parts.append(f"{len(left)} installed package{'' if len(left) == 1 else 's'} no repository updates: "
+                         f"{', '.join(left[:OBSOLETE_SHOWN])}{more} (remove them, or health.obsolete_allowed)")
+    return sev, "; ".join(parts)
 
 
 OOM_HOURS = 24
@@ -717,6 +861,8 @@ CHECKS = [
     ("btrfs", check_btrfs),
     ("disk", check_disk),
     ("units", check_units),
+    ("release", check_release),
+    ("mac", check_mac),
     ("memory", check_oom),
     ("listings", check_listings),
     ("mounts", check_mounts),

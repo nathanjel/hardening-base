@@ -59,6 +59,9 @@ DEFAULTS = {
         # globs: folders, locations or config files a web server is meant to list (the stock icons
         # folders; users' public_html, listed only where UserDir is on)
         "listings_allowed": ["/usr/share/apache2/icons", "/usr/share/httpd/icons", "/home/*/public_html"],
+        "release_warn_days": 90,   # warn this long before the release's end of support
+        "obsolete_allowed": [],    # globs: installed packages no repository has, kept on purpose
+        "mac": "enforcing",        # SELinux or AppArmor at least: "enforcing", "permissive" or "off"
     },
     "snapshot": {
         "dir": "/.hb-snapshots",

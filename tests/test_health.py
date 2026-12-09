@@ -509,6 +509,134 @@ class MemoryCheckTest(unittest.TestCase):
         self.assertIn(("memory", health.check_oom), health.CHECKS)
 
 
+UBUNTU_CSV = """version,codename,series,created,release,eol,eol-server,eol-esm,eol-legacy
+14.04 LTS,Trusty Tahr,trusty,2013-10-17,2014-04-17,2019-04-25,2019-04-25,2024-04-25,2026-04-25
+16.10,Yakkety Yak,yakkety,2016-04-21,2016-10-13,2017-07-20,2040-07-20,,
+24.04 LTS,Noble Numbat,noble,2023-10-26,2024-04-25,2029-05-31,2029-05-31,2034-04-25,2036-04-25
+26.04 LTS,Resolute Raccoon,resolute,2025-10-09,2026-04-23,2031-05-29,2031-05-29,2036-04-23,2041-04-30
+"""
+DEBIAN_CSV = """version,codename,series,created,release,eol,eol-lts,eol-elts
+13,Trixie,trixie,2023-06-10,2025-08-09,2028-08-09,2030-06-30,
+"""
+
+
+class ReleaseAndMacCheckTest(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for name in ("SYS", "DISTRO_INFO", "APT_LISTS", "run"):
+            self.addCleanup(setattr, health, name, getattr(health, name))
+        health.SYS, health.DISTRO_INFO, health.APT_LISTS = f"{self.d}/sys", f"{self.d}/distro-info", f"{self.d}/lists"
+        self.write("lists/archive.ubuntu.com_ubuntu_dists_resolute_main_binary-amd64_Packages", "Package: bash\n")
+        for name in ("ROOT", "family"):
+            self.addCleanup(setattr, health.distro, name, getattr(health.distro, name))
+        health.distro.ROOT = f"{self.d}/root"
+        self.fam = health.distro.DEBIAN
+        health.distro.family = lambda: self.fam
+        self.obsolete, self.cmds = (0, ""), []
+
+        def run(*cmd, timeout=30):
+            self.cmds.append(cmd)
+            return self.obsolete
+        health.run = run
+        self.cfg = {"release_warn_days": 90, "obsolete_allowed": [], "mac": "enforcing"}
+
+    def write(self, rel, text):
+        path = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def release(self, **osr):
+        self.write("root/etc/os-release", "".join(f'{k}="{v}"\n' for k, v in osr.items()))
+
+    def test_the_release_s_end_of_support(self):
+        today = datetime.date.today()
+        self.release(PRETTY_NAME="Fedora Linux 44", ID="fedora", VERSION_ID="44",
+                     SUPPORT_END=(today + datetime.timedelta(days=400)).isoformat())
+        self.fam = health.distro.REDHAT
+        self.assertEqual(health.check_release(self.cfg), (health.OK, f"Fedora Linux 44: supported until "
+                                                                     f"{today + datetime.timedelta(days=400):%d %b %Y}"))
+        self.assertEqual(self.cmds[-1][:3], ("dnf", "repoquery", "--extras"))
+        self.release(PRETTY_NAME="Fedora Linux 44", ID="fedora", SUPPORT_END=(today + datetime.timedelta(days=30)).isoformat())
+        self.assertEqual(health.check_release(self.cfg)[0], health.WARN)
+        self.assertIn("in 30 days: plan the release upgrade", health.check_release(self.cfg)[1])
+        self.release(PRETTY_NAME="Fedora Linux 42", ID="fedora", SUPPORT_END="2026-05-13")
+        self.assertEqual(health.check_release(self.cfg), (health.FAIL, "Fedora Linux 42: support ended 13 May 2026: "
+                                                                       "no security updates; upgrade the release"))
+        self.fam = health.distro.DEBIAN                                     # Ubuntu: distro-info-data, by series
+        self.release(PRETTY_NAME="Ubuntu 26.04.1 LTS", ID="ubuntu", VERSION_ID="26.04", VERSION_CODENAME="resolute")
+        self.assertEqual(health.check_release(self.cfg), (health.SKIP, "Ubuntu 26.04.1 LTS: end of support unknown: no "
+                                                                       f"{self.d}/distro-info/ubuntu.csv (sudo apt-get "
+                                                                       "install distro-info-data)"))
+        self.write("distro-info/ubuntu.csv", UBUNTU_CSV)
+        self.assertEqual(health.check_release(self.cfg), (health.OK, "Ubuntu 26.04.1 LTS: supported until 29 May 2031 "
+                                                                     "(23 Apr 2036 with Ubuntu Pro)"))
+        self.assertEqual(self.cmds[-1][:3], ("apt", "list", "?obsolete"))
+        self.release(PRETTY_NAME="Ubuntu 16.10", ID="ubuntu", VERSION_CODENAME="yakkety")   # a server's date
+        self.assertEqual(health.check_release(self.cfg), (health.OK, "Ubuntu 16.10: supported until 20 Jul 2040"))
+        self.release(PRETTY_NAME="Debian GNU/Linux trixie", ID="debian", VERSION_CODENAME="trixie")   # by series alone
+        self.write("distro-info/debian.csv", DEBIAN_CSV)                     # Debian: its free LTS
+        self.assertEqual(health.check_release(self.cfg), (health.OK, "Debian GNU/Linux trixie: supported until 30 Jun 2030"))
+        self.release(PRETTY_NAME="Ubuntu 28.04 LTS", ID="ubuntu", VERSION_ID="28.04", VERSION_CODENAME="sturdy")
+        self.assertIn("isn't in", health.check_release(self.cfg)[1])
+
+    def test_packages_no_repository_updates_warn(self):
+        self.write("distro-info/ubuntu.csv", UBUNTU_CSV)
+        self.release(PRETTY_NAME="Ubuntu 26.04.1 LTS", ID="ubuntu", VERSION_ID="26.04", VERSION_CODENAME="resolute")
+        self.obsolete = (0, "Listing...\nhc-utils/now 0.0.4-1 all [installed,local]\n"      # a real box after 22.04
+                            "libpython3.12-minimal/now 3.12.3-1 amd64 [installed,local]\n"
+                            "libpython3.12-stdlib/now 3.12.3-1 amd64 [installed,local]\n"
+                            "libpython3.12t64/now 3.12.3-1 amd64 [installed,local]\nmime-support/now 3.66 all [installed,local]\n")
+        self.assertEqual(health.check_release(self.cfg), (health.WARN, "Ubuntu 26.04.1 LTS: supported until 29 May 2031 "
+                                                                       "(23 Apr 2036 with Ubuntu Pro); 5 installed packages no "
+                                                                       "repository updates: hc-utils, libpython3.12-minimal, "
+                                                                       "libpython3.12-stdlib and 2 more (remove them, or "
+                                                                       "health.obsolete_allowed)"))
+        self.cfg["obsolete_allowed"] = ["libpython3.12*", "mime-support", "hc-utils"]
+        self.assertEqual(health.check_release(self.cfg)[0], health.OK)
+        self.obsolete = (100, "hc-utils/now 0.0.4-1 all [installed,local]\n")   # the tool failed: nothing claimed
+        self.cfg["obsolete_allowed"] = []
+        self.assertEqual(health.check_release(self.cfg), (health.OK, "Ubuntu 26.04.1 LTS: supported until 29 May 2031 "
+                                                                     "(23 Apr 2036 with Ubuntu Pro); packages not checked: "
+                                                                     "the package tool couldn't say (no cached metadata?)"))
+        self.obsolete = (0, "adduser/now 3.153 all [installed,local]\napt/now 3.2.1 amd64 [installed,local]\n")
+        shutil.rmtree(f"{self.d}/lists")                                    # no lists: apt calls everything obsolete
+        self.assertEqual(health.check_release(self.cfg), (health.OK, "Ubuntu 26.04.1 LTS: supported until 29 May 2031 "
+                                                                     "(23 Apr 2036 with Ubuntu Pro); packages not checked: "
+                                                                     "apt has no package lists yet (sudo apt-get update)"))
+        self.assertIn(("release", health.check_release), health.CHECKS)
+
+    def test_selinux_or_apparmor_as_health_mac_wants(self):
+        self.fam = health.distro.REDHAT
+        self.assertEqual(health.check_mac(self.cfg), (health.WARN, "SELinux off; health.mac wants enforcing "
+                                                                   "(or set it to off if that's on purpose)"))
+        self.assertEqual(health.check_mac(dict(self.cfg, mac="off")), (health.OK, "SELinux off (health.mac accepts off)"))
+        self.write("sys/fs/selinux/enforce", "0")                           # Amazon Linux's default
+        self.assertEqual(health.check_mac(self.cfg)[0], health.WARN)
+        self.assertEqual(health.check_mac(dict(self.cfg, mac="permissive")),
+                         (health.OK, "SELinux permissive: it logs what it would block, and blocks nothing "
+                                     "(health.mac accepts permissive)"))
+        self.write("sys/fs/selinux/enforce", "1")
+        self.assertEqual(health.check_mac(self.cfg), (health.OK, "SELinux enforcing"))
+        os.unlink(f"{self.d}/sys/fs/selinux/enforce")
+        self.fam = health.distro.DEBIAN
+        self.assertEqual(health.check_mac(self.cfg)[1], "AppArmor off; health.mac wants enforcing "
+                                                        "(or set it to off if that's on purpose)")
+        self.write("sys/module/apparmor/parameters/enabled", "Y\n")
+        self.assertEqual(health.check_mac(self.cfg), (health.OK, "AppArmor on (its profiles are root's to read: "
+                                                                 "run with sudo)"))
+        self.write("sys/kernel/security/apparmor/profiles", "/usr/sbin/mysqld (complain)\nlsb_release (enforce)\n"
+                                                             "/usr/sbin/tcpdump (enforce)\n")
+        self.assertEqual(health.check_mac(self.cfg), (health.OK, "AppArmor on, 2 profiles enforcing"))
+        self.write("sys/kernel/security/apparmor/profiles", "/usr/sbin/mysqld (complain)\n")
+        self.assertEqual(health.check_mac(self.cfg), (health.WARN, "AppArmor on, but no profile enforcing (1 complaining "
+                                                                   "or off); health.mac wants enforcing (or set it to "
+                                                                   "permissive if that's on purpose)"))
+        self.assertEqual(health.check_mac(dict(self.cfg, mac="strict"))[0], health.FAIL)
+        self.assertIn(("mac", health.check_mac), health.CHECKS)
+
+
 class BtrfsCheckTest(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
