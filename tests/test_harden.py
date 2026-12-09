@@ -37,7 +37,7 @@ exit 0
 # and one standing in for /run/systemd/journald.conf.d) in the order of their names
 ANALYZE = """#!/bin/sh
 [ "$*" = "cat-config systemd/journald.conf" ] || exit 1
-printf '# /etc/systemd/journald.conf\\n[Journal]\\n#SystemMaxUse=\\n'
+printf '# /etc/systemd/journald.conf\\n# {d}/etc/ if the original file is shipped in /usr/), or by creating\\n[Journal]\\n#SystemMaxUse=\\n'
 for f in {journald}/*.conf {d}/run/journald.conf.d/*.conf; do [ -f "$f" ] && echo "${{f##*/}} $f"; done | LC_ALL=C sort |
   while read -r name f; do printf '\\n# %s\\n' "$f"; cat "$f"; done
 """
@@ -204,6 +204,17 @@ class HardenTest(unittest.TestCase):
         self.tool("apply", "--yes")
         self.assertEqual(self.restarts(), 2)
         self.assertEqual(self.tool("check").returncode, 0)
+
+    def test_a_comment_that_starts_with_a_path_is_no_file_journald_reads(self):
+        # journald.conf's own comment: "# /etc/ if the original file is shipped in /usr/)". /etc's
+        # time moves with every file added to it or removed (a package purged), and read as a
+        # file of journald's, it had the item pending and journald restarted for nothing
+        os.makedirs(f"{self.d}/etc")
+        self.config('journal_max_use = "2G"')
+        self.tool("apply", "--yes")
+        open(f"{self.d}/etc/mime.types", "w").close()                       # after journald started
+        self.assertEqual(self.tool("check").returncode, 0, self.line("journal"))
+        self.assertIn("SystemMaxUse=2G", self.line("journal"))
 
     def test_a_change_in_the_same_second_counts(self):
         self.config('journal_max_use = "2G"')

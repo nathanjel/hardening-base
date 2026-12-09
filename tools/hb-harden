@@ -699,10 +699,13 @@ fix_llmnr() {
 # journald reads its drop-ins in name order and the last value wins, so a drop-in that
 # sorts after hb's and sets SystemMaxUse too overrules it: that one goes in remove_files.
 journal_text() { printf '# Managed by hb-harden from hb.toml (harden.journal_max_use).\n[Journal]\nSystemMaxUse=%s\n' "$JOURNAL_MAX"; }
-# every file journald reads that sets SystemMaxUse, in the order it reads them: "FILE VALUE"
+# every file journald reads that sets SystemMaxUse, in the order it reads them: "FILE VALUE".
+# cat-config heads each file with "# PATH", alone on its line: journald.conf's own comments
+# begin "# /etc/ if the original file is shipped in /usr/)...", which no file is
+CAT_CONFIG_FILE='^# /[^[:space:]]+$'
 journal_setters() {
-  systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk '
-    /^# \// {f = $2; next}
+  systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -v head="$CAT_CONFIG_FILE" '
+    $0 ~ head {f = $2; next}
     /^[[:space:]]*SystemMaxUse[[:space:]]*=/ {v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); print f, v}'
 }
 # listed_for_removal FILE — FILE, or a folder it's in, is in harden.remove_files
@@ -715,7 +718,7 @@ journal_changed_ns() {
   local f paths=("${JOURNALD_DROPIN%/*}" /etc/systemd/journald.conf.d /run/systemd/journald.conf.d
                  /usr/local/lib/systemd/journald.conf.d /usr/lib/systemd/journald.conf.d
                  /etc/systemd /usr/local/lib/systemd /usr/lib/systemd "$JOURNALD_REMOVED")
-  while read -r f; do paths+=("$f"); done < <(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk '/^# \// {print $2}')
+  while read -r f; do paths+=("$f"); done < <(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -v head="$CAT_CONFIG_FILE" '$0 ~ head {print $2}')
   stat -c %.9Z "${paths[@]}" 2>/dev/null | tr -d . | sort -n | tail -1
 }
 # when the running journald was started (ns since the epoch; 0 when systemd can't say). It reads
