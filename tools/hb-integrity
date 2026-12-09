@@ -58,8 +58,16 @@ good, a module the program no longer has or a default since made safer among the
 warns until it's merged and removed; an old copy an upgrade kept (.dpkg-old, .dpkg-bak, .ucf-old;
 .rpmsave, .rpmorig) is a note, not counted. integrity.allow names either kind known to stay.
 
+What a running web server (Apache, nginx) serves, its DocumentRoots and Aliases, roots and
+aliases, mustn't be changeable by the accounts it runs as (Apache's and nginx's User, PHP-FPM's
+pools): a hole in any script it runs would then rewrite the site's code. A folder they own or can
+write (by group, or anyone) warns, whole: whatever is in it can be replaced; outside such folders
+a code file they could rewrite (.php, .phtml, .phar, .inc, .cgi, .pl, .py, .rb, .sh, .htaccess,
+.user.ini) does. integrity.web_writable_allowed (globs; a folder covers what is in it) names what
+a site writes on purpose: a cache, uploads, the config a settings page saves.
+
 Config ([integrity] in hb.toml): enabled, allow, config_files (true: config files count too), sums,
-system_allow.
+system_allow, web_writable_allowed.
 """
 import datetime
 import fnmatch
@@ -75,7 +83,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, distro, sudocheck, util  # noqa: E402
+from hbkit import config, distro, sudocheck, util, web  # noqa: E402
 
 # rpm's verify line, which dpkg --verify writes too: the flags (9 columns, or "missing"), the file's
 # kind when it has one (c config, d doc, g ghost, ...), the path, and maybe a note in parentheses
@@ -103,6 +111,12 @@ SYSTEM_AT_MOST = 100                       # findings kept; the rest are counted
 CONFIG_PENDING = (".dpkg-dist", ".dpkg-new", ".ucf-dist", ".ucf-new", ".rpmnew")
 CONFIG_OLD = (".dpkg-old", ".dpkg-bak", ".ucf-old", ".rpmsave", ".rpmorig")
 CONFIG_AT_MOST = 50
+# What a web server serves, that the accounts it runs as can change: code they can rewrite. A
+# folder they can write counts whole (anything in it can be replaced); outside such folders, these
+# files: what the server runs or obeys, rather than what it hands out
+WEB_CODE = re.compile(r"\.(php\d?|phtml|phar|inc|cgi|pl|py|rb|sh)$|(^|/)(\.htaccess|\.user\.ini)$")
+WEB_AT_MOST = 50                             # findings kept
+WEB_WALK_AT_MOST = 1_000_000                 # entries looked at, all served folders together
 
 
 def settings_problem(cfg):
@@ -445,6 +459,90 @@ def config_leftovers(top=None):
     return {k: sorted(v)[:CONFIG_AT_MOST] for k, v in out.items()}
 
 
+def web_writable(top=None, run=None, ids=None):
+    """{"served": [[folder, how]], "accounts": [...], "found": [{"path", "kind", "why", "via"}], "more": n,
+    "partial": bool}: what the running web servers serve that their own accounts (Apache's,
+    nginx's, PHP-FPM's) could change. A folder they can write is one finding, and not walked
+    further; a code file they can rewrite outside such folders is one. Links aren't followed."""
+    top = top or SYSTEM_TOP
+    served, accounts = web.servers(top, run)
+    if not served:
+        return {"served": [], "accounts": sorted(accounts), "found": [], "more": 0, "partial": False}
+    uids, gids = (ids or web.ids)(accounts)
+    owner = {u: pwd.getpwuid(u).pw_name for u in uids}
+
+    def can_write(st):
+        if st.st_uid in uids:                  # its owner can make it writable whenever it likes
+            return f"{owner[st.st_uid]} owns it"
+        if st.st_mode & stat.S_IWGRP and st.st_gid in gids:
+            return f"its group {grp_name(st.st_gid)} can write it"
+        if st.st_mode & stat.S_IWOTH:
+            return "anyone can write it"
+        return None
+
+    found, more, walked, seen = [], 0, 0, set()
+
+    def note(path, kind, why, via):
+        nonlocal more
+        rel = web.name(path, top)
+        if rel in seen:
+            return
+        seen.add(rel)
+        if len(found) < WEB_AT_MOST:
+            found.append({"path": rel, "kind": kind, "why": why, "via": via})
+        else:
+            more += 1
+
+    for folder, how in served:
+        start = os.path.join(top, folder.lstrip("/"))
+        stack = [start]
+        while stack and walked < WEB_WALK_AT_MOST:
+            path = stack.pop()
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            walked += 1
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            why = can_write(st)
+            if stat.S_ISDIR(st.st_mode):
+                if why:
+                    note(path, "folder", why, how)
+                    continue
+                try:
+                    stack += [e.path for e in os.scandir(path)]
+                except OSError:
+                    pass
+            elif why and WEB_CODE.search(path):
+                note(path, "code", why, how)
+    return {"served": [list(s) for s in served], "accounts": sorted(accounts), "found": found, "more": more,
+            "partial": walked >= WEB_WALK_AT_MOST}
+
+
+def grp_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except KeyError:
+        return str(gid)
+
+
+def web_allowed(path, cfg):
+    """integrity.web_writable_allowed names it, or a folder it is in (written on purpose)."""
+    globs = cfg["integrity"]["web_writable_allowed"]
+    p = path
+    while True:
+        if any(fnmatch.fnmatchcase(p, g) for g in globs):
+            return True
+        if p == "/":
+            return False
+        p = os.path.dirname(p)
+
+
+def web_found(r, cfg):
+    return [f for f in (r.get("web") or {}).get("found", []) if not web_allowed(f["path"], cfg)]
+
+
 def config_base(path):
     """The config file a leftover is beside (/etc/x for /etc/x.dpkg-dist)."""
     return next(path[:-len(s)] for s in CONFIG_PENDING + CONFIG_OLD if path.endswith(s))
@@ -499,6 +597,7 @@ def scan(cfg, wait=WAIT_SECONDS, prev=None):
     found += system
     r["system"] = {"entries": entries, "more": more}
     r["configs"] = config_leftovers()
+    r["web"] = web_writable()
     return r
 
 
@@ -573,6 +672,16 @@ def report(r, prev, cfg):
         lines.append(f"warn  {p}")
         lines.append(f"      the package's newer config, beside {config_base(p)} (changed, so not replaced): "
                      "diff them, keep what you want, then remove it")
+    w = r.get("web") or {}
+    for f in web_found(r, cfg):
+        lines.append(f"warn  {f['path']}")
+        what = "a folder: " + f["why"] + ", and so whatever is in it" if f["kind"] == "folder" else "code: " + f["why"]
+        lines.append(f"      {what}; served by {f['via']} (the web server's accounts: {', '.join(w['accounts'])}); "
+                     "integrity.web_writable_allowed if it writes there on purpose")
+    if w.get("more"):
+        lines.append(f"warn  and {w['more']} more the web servers' accounts can change (the first {WEB_AT_MOST} are kept)")
+    if w.get("partial"):
+        lines.append(f"note  the served folders hold more than {WEB_WALK_AT_MOST:,} entries: the rest wasn't looked at")
     for p in pending(r, cfg, "old"):
         lines.append(f"note  {p}")
         lines.append(f"      an old copy an upgrade kept of {config_base(p)}: remove it once it isn't needed; not counted")
@@ -627,6 +736,12 @@ def verdict(cfg, now=None):
         return 1, f"warn: {len(missing)} {noun}{'' if len(missing) == 1 else 's'} missing, e.g. {missing[0]['path']} ({text})"
     if relisted:
         return 1, f"warn: {relisted[0]['path']}: {relisted[0]['what'][0]}, its files match it ({text})"
+    writable = web_found(good, cfg)
+    if writable:
+        n = len(writable) + (good.get("web") or {}).get("more", 0)
+        return 1, (f"warn: the web server can change what it serves: {writable[0]['path']} ({writable[0]['why']})"
+                   + (f" and {n - 1} more" if n > 1 else "")
+                   + f" ({text}; sudo hb integrity; integrity.web_writable_allowed for what it writes on purpose)")
     waiting = pending(good, cfg)
     if waiting:
         return 1, (f"warn: {len(waiting)} package config file{'' if len(waiting) == 1 else 's'} waiting to be "

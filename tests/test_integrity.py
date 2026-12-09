@@ -150,6 +150,7 @@ class ScanTest(unittest.TestCase):
         c["integrity"]["allow"] = []
         integ.do_scan(c, quiet=True)
         self.assertTrue(integ.verdict(c)[1].startswith("ok: "), integ.verdict(c))      # merged and removed
+        self.assertEqual(util.read_json(integ.state_path(), {})["good"]["web"]["served"], [])   # looked: no web server
 
     def test_a_scan_kept_and_judged(self):
         c = cfg()
@@ -582,6 +583,118 @@ class SystemTest(unittest.TestCase):
     def test_settings(self):
         self.assertIn("integrity.system_allow must be a list of full paths (globs)",
                       integ.settings_problem(cfg(system_allow=["boot/efi"])))
+
+
+class WebTest(unittest.TestCase):
+    """What a running web server serves, that its own accounts could change."""
+
+    def setUp(self):
+        temp_state(self)
+        self.top = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.top, True)
+        self.active = True
+        self.me, self.my_gid = os.getuid(), os.getgid()
+        self.web_ids = (set(), set())
+
+    def write(self, rel, text="", mode=None):
+        path = os.path.join(self.top, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        if mode is not None:
+            os.chmod(path, mode)
+        return path
+
+    def folder(self, rel, mode):
+        path = os.path.join(self.top, rel)
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, mode)
+
+    def run_(self, *cmd, timeout=30):
+        return (0, "active\n" if self.active else "inactive\n", "") if cmd[:2] == ("systemctl", "is-active") else (1, "", "")
+
+    def walk(self):
+        return integ.web_writable(top=self.top, run=self.run_, ids=lambda accounts: self.web_ids)
+
+    def site(self):
+        # Ubuntu's layout: envvars names the account, a site serves a folder and an alias
+        self.write("etc/apache2/envvars", "export APACHE_RUN_USER=www-data\nexport APACHE_RUN_GROUP=www-data\n")
+        self.write("etc/apache2/apache2.conf", "User ${APACHE_RUN_USER}\nGroup ${APACHE_RUN_GROUP}\n"
+                                               "# DocumentRoot /not/this\n")
+        self.write("etc/apache2/sites-enabled/site.conf", '<VirtualHost *:443>\n\tDocumentRoot /srv/site\n'
+                                                          '\tAlias /pma "/srv/pma"\n</VirtualHost>\n')
+        for rel in ("srv", "srv/site", "srv/site/lib", "srv/pma"):
+            self.folder(rel, 0o755)
+
+    def test_nothing_runs_nothing_is_served(self):
+        self.site()
+        self.active = False
+        self.assertEqual(self.walk(), {"served": [], "accounts": [], "found": [], "more": 0, "partial": False})
+
+    def test_a_tree_the_web_account_owns_is_one_finding(self):
+        self.site()
+        self.web_ids = ({self.me}, {self.my_gid})                       # everything here is the "web account's"
+        r = self.walk()
+        self.assertEqual(r["served"], [["/srv/site", "DocumentRoot"], ["/srv/pma", "Alias /pma"]])
+        self.assertEqual(r["accounts"], ["www-data"])
+        me = integ.pwd.getpwuid(self.me).pw_name
+        self.assertEqual(r["found"], [{"path": "/srv/site", "kind": "folder", "why": f"{me} owns it", "via": "DocumentRoot"},
+                                      {"path": "/srv/pma", "kind": "folder", "why": f"{me} owns it", "via": "Alias /pma"}])
+
+    def test_inside_a_safe_folder_the_writable_parts_and_code(self):
+        self.site()
+        self.web_ids = ({65534}, {self.my_gid})                          # nobody's, in the tester's group
+        self.folder("srv/site/cache", 0o775)                            # its group may write: a folder, whole
+        self.write("srv/site/cache/page.php", "<?php", 0o644)            # inside it: not walked
+        self.write("srv/site/index.php", "<?php", 0o664)                 # code its group may rewrite
+        self.write("srv/site/lib/.htaccess", "Require all denied", 0o646)   # anyone may
+        self.write("srv/site/data.json", "{}", 0o666)                    # not code: what it hands out
+        self.write("srv/site/lib/safe.php", "<?php", 0o644)
+        os.symlink(os.path.join(self.top, "srv/site/cache"), os.path.join(self.top, "srv/site/lib/link.php"))   # not followed
+        group = integ.grp_name(self.my_gid)
+        found = {f["path"]: (f["kind"], f["why"]) for f in self.walk()["found"]}
+        self.assertEqual(found, {"/srv/site/cache": ("folder", f"its group {group} can write it"),
+                                 "/srv/site/index.php": ("code", f"its group {group} can write it"),
+                                 "/srv/site/lib/.htaccess": ("code", "anyone can write it")})
+        self.web_ids = ({65534}, {65534})                                # a group the web account isn't in
+        self.assertEqual([f["path"] for f in self.walk()["found"]], ["/srv/site/lib/.htaccess"])
+
+    def test_nginx_and_php_fpm(self):
+        self.write("etc/nginx/nginx.conf", "user nginx;\nhttp {\n  include /etc/nginx/conf.d/*.conf;\n}\n")
+        self.write("etc/nginx/conf.d/app.conf", "server {\n  root /srv/app;  # was: alias; root /srv/old;\n"
+                                                "  location /files/ { alias /srv/files/; }\n}\n")
+        self.write("etc/php-fpm.d/www.conf", "[www]\nuser = apache\ngroup = apache\n")
+        self.folder("srv/app", 0o757)
+        self.folder("srv/files", 0o755)
+        r = self.walk()
+        self.assertEqual(r["served"], [["/srv/app", "nginx root"], ["/srv/files/", "nginx alias"]])
+        self.assertEqual(r["accounts"], ["apache", "nginx"])                # PHP-FPM runs the PHP nginx serves
+        self.assertEqual([(f["path"], f["why"]) for f in r["found"]], [("/srv/app", "anyone can write it")])
+
+    def test_allowed_on_purpose_and_the_verdict(self):
+        self.site()
+        self.web_ids = ({65534}, {self.my_gid})
+        self.folder("srv/site/cache", 0o775)
+        self.folder("srv/site/upload", 0o775)
+        self.write("srv/site/config.php", "<?php", 0o664)                # a settings page saves it
+        c = cfg()
+        r = {"ts": time.time(), "db": "dpkg", "packages": 3, "findings": [], "other": 0, "web": self.walk()}
+        lines = integ.report(r, None, c)
+        self.assertIn("warn  /srv/site/cache", lines)
+        self.assertTrue(any(ln.startswith("      a folder: its group ") and "served by DocumentRoot" in ln for ln in lines), lines)
+        st = {"last": r, "good": r}
+        util.write_json(integ.state_path(), st)
+        rc, line = integ.verdict(c)
+        self.assertEqual(rc, 1)
+        self.assertRegex(line, r"^warn: the web server can change what it serves: /srv/site/\S+ \(its group \S+ can write "
+                               r"it\) and 2 more \(checked .*; sudo hb integrity; integrity.web_writable_allowed for what "
+                               r"it writes on purpose\)$")
+        c["integrity"]["web_writable_allowed"] = ["/srv/site/cache", "/srv/site/upload", "/srv/site/config.php"]
+        self.assertTrue(integ.verdict(c)[1].startswith("ok: "), integ.verdict(c))
+        c["integrity"]["web_writable_allowed"] = ["/srv/site"]              # a folder covers what's in it
+        self.assertTrue(integ.verdict(c)[1].startswith("ok: "), integ.verdict(c))
+        self.assertFalse(any(ln.startswith("warn") for ln in integ.report(r, None, c)))
+
 
 
 class DistroTest(unittest.TestCase):

@@ -105,6 +105,9 @@ sums = []                     # SHA-256 lists for programs no package has, e.g. 
                               # those folders be listed, and the lists and folders be root's alone
 system_allow = []             # globs: files and folders in system folders known to be someone else's or open
                               # to a group (what distributions ship that way passes as shipped)
+web_writable_allowed = []     # globs: folders a web server serves AND writes on purpose (a folder covers what's
+                              # in it), e.g. ["/var/www/site/cache", "/var/www/site/wp-content/uploads"]; the rest
+                              # of what it serves must be safe from its own account (Apache, nginx, PHP-FPM)
 
 [secrets]
 # hb secrets: private keys, passwords and tokens someone besides their owner can read (nightly,

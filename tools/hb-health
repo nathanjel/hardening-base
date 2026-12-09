@@ -64,7 +64,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, distro, util  # noqa: E402
+from hbkit import config, distro, util, web  # noqa: E402
 
 OK, WARN, FAIL, SKIP = 0, 1, 2, -1
 WORDS = {OK: "ok", WARN: "warn", FAIL: "FAIL", SKIP: "skip"}
@@ -250,14 +250,10 @@ def check_units(cfg):
 
 # The web servers' enabled config, as Debian and Ubuntu lay it out and as Fedora and Amazon Linux do
 WEB_TOP = "/"                                # the tests' stand-in for /
-APACHE_FILES = ("etc/apache2/apache2.conf", "etc/apache2/mods-enabled/*.conf", "etc/apache2/conf-enabled/*.conf",
-                "etc/apache2/sites-enabled/*.conf",
-                "etc/httpd/conf/httpd.conf", "etc/httpd/conf.modules.d/*.conf", "etc/httpd/conf.d/*.conf")
-NGINX_FILES = ("etc/nginx/nginx.conf", "etc/nginx/conf.d/*.conf", "etc/nginx/sites-enabled/*", "etc/nginx/default.d/*.conf")
+APACHE_FILES, NGINX_FILES = web.APACHE_FILES, web.NGINX_FILES
 APACHE_SECTION = re.compile(r"<\s*(/?)\s*(?:Directory|DirectoryMatch|Location|LocationMatch)\b\s*([^>]*)>", re.I)
 LISTINGS_SHOWN = 3
-WEB_UNITS = {"Apache": ("apache2", "httpd"), "nginx": ("nginx",)}
-UNIT_STATES = {"active", "inactive", "failed", "activating", "deactivating", "reloading", "refreshing", "maintenance"}
+WEB_UNITS, UNIT_STATES = web.WEB_UNITS, web.UNIT_STATES
 
 
 def running(units):

@@ -263,6 +263,7 @@ DEFAULTS = {
         "config_files": False,  # true: changed config files count too (hb inventory notes them already)
         "sums": [],             # lists of SHA-256 hashes (sha256sum's format, full paths) for files no package has
         "system_allow": [],     # globs: files and folders in system folders known to be open to others
+        "web_writable_allowed": [],   # globs: served folders the web server writes on purpose (cache, uploads)
     },
     "secrets": {
         "enabled": False,
