@@ -466,6 +466,22 @@ elif me == "loginctl":
                "User": owners.get(a[1], "")}}.get(prop, ""))
     elif a[:1] == ["terminate-session"]:
         sys.exit(1 if os.path.exists(d + "/terminate-fails") else 0)
+elif me == "hb-totp" and a[:1] == ["remove"]:               # hb totp remove USER --yes
+    import fcntl
+    try:                                                    # hb harden's apply holds its lock, and says so
+        fd = os.open(os.environ["HB_STATE"] + "/harden/lock", os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = "free"
+    except (BlockingIOError, FileNotFoundError):
+        held = "held"
+    with open(d + "/calls.log", "a") as log:
+        log.write(f"harden lock {{held}}, told {{os.environ.get('HB_HARDEN_LOCK_HELD')}}\\n")
+    f = os.path.join(os.environ["HB_TOTP_DIR"], a[1])
+    if os.path.exists(d + "/totp-refuses"):
+        print(f"not removed: {{a[1]}} is in ssh.keys and ssh.codes is on: take the line out and apply hb ssh first")
+        sys.exit(2)
+    os.path.exists(f) and os.unlink(f)
+    print(f"removed {{a[1]}}'s secret (a copy is in /var/lib/hb/backup, root's only)")
 elif me == "hb-totp":
     sys.exit(0 if a[:1] == ["ready"] and all(os.path.exists(f"{{d}}/enrolled/{{u}}") for u in a[1:]) else 1)
 """
@@ -509,7 +525,7 @@ class Accounts(unittest.TestCase):
         d = self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.bin, self.sudoers_d, self.pam = f"{d}/bin", f"{d}/sudoers.d", f"{d}/pam-sudo"
-        for sub in ("bin", "sudoers.d", "enrolled", "libexec", "home", "proc", "probe"):
+        for sub in ("bin", "sudoers.d", "enrolled", "libexec", "home", "proc", "probe", "totp"):
             os.makedirs(f"{d}/{sub}")
             os.chmod(f"{d}/{sub}", 0o755)
         with open(f"{self.bin}/accounts", "w") as f:
@@ -553,6 +569,7 @@ class Accounts(unittest.TestCase):
         env = {**os.environ, "HB_CONFIG": self.toml, "HB_HOST_FILE": self.toml, "HB_STATE": f"{self.d}/state",
                "HB_SUDOERS": f"{self.d}/sudoers", "HB_SUDOERS_DIR": self.sudoers_d, "HB_PAM_SUDO": self.pam, "HB_PAM_SUDO_I": self.pam_i,
                "HB_TOTP": self.totp, "HB_PROC": f"{self.d}/proc", "HB_PROBE_DIR": f"{self.d}/probe",
+               "HB_TOTP_DIR": f"{self.d}/totp",
                "HB_ROOT_ONLY_TOP": self.d, "HB_HOME_BASE": f"{self.d}/home", "PATH": self.bin + os.pathsep + os.environ["PATH"],
                **(env or {})}
         cmd = ["unshare", "-r", os.path.join(REPO, "tools", "hb-harden"), *args]
@@ -666,6 +683,27 @@ class AdminsTest(Accounts):
         self.assertIn("lists alice, the account you're running this from", self.line("accounts", env={"SUDO_USER": "alice"}))
         self.tool("apply", "--yes", env={"SUDO_USER": "alice"})
         self.assertIn("alice", self.read_db()["users"])
+
+    def test_a_deleted_account_s_code_secret_goes_too(self):
+        self.db({"olduser": {"shell": "/bin/bash"}}, {"systemd-journal": [], "docker": [], "microk8s": []})
+        self.config('remove_accounts = ["olduser"]')
+        secret = f"{self.d}/totp/olduser"
+        self.write(secret, "{}")
+        self.write(f"{self.d}/totp/keeper", "{}")                      # someone not listed: untouched
+        open(f"{self.d}/totp-refuses", "w").close()                    # hb totp remove refuses (still in ssh.keys)
+        r = self.tool("apply", "--yes")
+        self.assertNotIn("olduser", self.read_db()["users"])           # the account went
+        self.assertTrue(os.path.exists(secret))
+        self.assertIn("olduser's code secret stays: olduser is in ssh.keys", r.stdout + r.stderr)
+        self.assertIn("todo  accounts       code secrets of deleted accounts still there: olduser (hb totp remove)",
+                      self.line("accounts"))
+        os.remove(f"{self.d}/totp-refuses")                            # the line taken out: the next apply finishes
+        self.tool("apply", "--yes")
+        self.assertFalse(os.path.exists(secret))
+        with open(f"{self.d}/calls.log") as f:
+            self.assertIn("harden lock held, told 1", f.read())
+        self.assertTrue(os.path.exists(f"{self.d}/totp/keeper"))
+        self.assertIn("ok    accounts", self.line("accounts"))
 
     def test_an_account_whose_home_couldn_t_be_kept_isn_t_deleted(self):
         # Codex docs review, 10 Dec: tar's failure (a full disk) went unchecked before userdel -r

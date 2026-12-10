@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 from tools import load_tool  # noqa: E402
@@ -190,6 +191,201 @@ class TotpTest(unittest.TestCase):
     def test_files_are_root_only(self):
         self.assertEqual(os.stat(totp.user_path("alice")).st_mode & 0o777, 0o600)
         self.assertEqual(os.stat(totp.DIR).st_mode & 0o077, 0)
+
+
+
+CODE_LINE = "auth       [success=done default=die] pam_exec.so quiet expose_authtok /opt/hb/tools/hb-totp verify\n"
+GATE = ("auth       [success=ignore auth_err=1 ignore=1 default=die] pam_succeed_if.so quiet user ingroup hb-admins\n"
+        + CODE_LINE + "auth       include      system-auth\n")
+
+
+class RemoveTest(unittest.TestCase):
+    """hb totp remove USER (B1): refused while the secret may still be needed; else a copy is kept,
+    under the lock PAM's check takes, and the file goes."""
+
+    def setUp(self):
+        import copy
+        import grp
+        from hbkit import config
+        from tools import temp_state
+        self.state = temp_state(self)
+        d = tempfile.mkdtemp()
+        saved = {n: getattr(totp, n) for n in ("DIR", "KEYDIR", "PAM_SSHD", "PAM_SUDO", "lock")}
+        self.addCleanup(lambda: [setattr(totp, n, v) for n, v in saved.items()])
+        totp.DIR, totp.KEYDIR = os.path.join(d, "totp"), os.path.join(d, "keys")
+        totp.PAM_SSHD, totp.PAM_SUDO = os.path.join(d, "pam-sshd"), (os.path.join(d, "pam-sudo"), os.path.join(d, "pam-sudo-i"))
+        os.makedirs(totp.KEYDIR)
+        self.toml = os.path.join(d, "hb.toml")
+        with open(self.toml, "w") as f:
+            f.write("")
+        old_env = os.environ.get("HB_CONFIG")
+        os.environ["HB_CONFIG"] = self.toml
+        self.addCleanup(lambda: os.environ.pop("HB_CONFIG") if old_env is None else os.environ.update(HB_CONFIG=old_env))
+        totp.save("bob", {"secret": RFC_SECRET, "codes": [], "last_step": 0})
+        self.cfg = copy.deepcopy(config.DEFAULTS)
+        self.members, self.primary = {"hb-admins": []}, {}
+        real, real_pw = grp.getgrnam, totp.pwd.getpwnam
+        self.addCleanup(setattr, totp.grp, "getgrnam", real)
+        self.addCleanup(setattr, totp.pwd, "getpwnam", real_pw)
+        totp.grp.getgrnam = lambda g: type("G", (), {"gr_mem": self.members[g], "gr_gid": 4242})() \
+            if g in self.members else real(g)
+
+        def getpwnam(u):
+            if u in self.primary:
+                return type("P", (), {"pw_gid": self.primary[u]})()
+            raise KeyError(u)
+        totp.pwd.getpwnam = getpwnam
+
+    def remove(self, user="bob", yes=True):
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out):
+            rc = totp.do_remove(user, self.cfg, yes)
+        return rc, out.getvalue()
+
+    def gone(self):
+        return not os.path.exists(os.path.join(totp.DIR, "bob"))
+
+    def test_refused_while_it_may_be_needed(self):
+        def write(path, text):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        cases = (
+            ("the rescue account", lambda: self.cfg["breakglass"].update(user="bob"), "is breakglass.user"),
+            ("ssh.keys with codes", lambda: self.cfg["ssh"].update(keys=["bob ssh-ed25519 AAAA bob"], codes=True),
+             "is in ssh.keys and ssh.codes is on"),
+            ("harden.admins", lambda: self.cfg["harden"].update(admins=["bob"]), "is in harden.admins"),
+            # sudo's PAM asks hb-admins for codes (whatever hb's rule file says): bob in it, as a member
+            ("in the group sudo asks", lambda: (write(totp.PAM_SUDO[0], GATE), self.members["hb-admins"].append("bob")),
+             "is still in hb-admins, whose sudo asks for the code"),
+            # ...or by his primary group (gr_mem doesn't list those)
+            ("its primary group", lambda: (write(totp.PAM_SUDO[1], GATE), self.primary.update(bob=4242)),
+             "is still in hb-admins"),
+            ("codes asked, for whom unclear", lambda: write(totp.PAM_SUDO[0], CODE_LINE), "for whom can't be told"),
+            # "ingroup wheel:ops" is either: bob is in the second (not harden.admin_group either)
+            ("one of several groups", lambda: (write(totp.PAM_SUDO[0], GATE.replace("ingroup hb-admins", "ingroup wheel:ops")),
+                                               self.members.update(ops=["bob"])), "is still in ops"),
+            # a group check that isn't the gate before the code line (an account line, here)
+            ("a group check elsewhere", lambda: write(totp.PAM_SUDO[0], "account required pam_succeed_if.so user ingroup "
+                                                      "hb-admins\n" + CODE_LINE), "for whom can't be told"),
+            ("a key while sshd asks for codes", lambda: (write(os.path.join(totp.KEYDIR, "bob"), "ssh-ed25519 AAAA\n"),
+                                                         write(totp.PAM_SSHD, "auth\trequired  pam_exec.so quiet expose_authtok  /opt/hb/tools/hb-totp\tverify\n")),
+             "has a key in"),
+            ("an ssh change waiting", lambda: write(os.path.join(self.state, "ssh", "pending.json"), "{}"),
+             "an hb ssh change waits for confirmation"))
+        for name, make, why in cases:
+            with self.subTest(name):
+                before = self.cfg["breakglass"]["user"], list(self.cfg["ssh"]["keys"]), list(self.cfg["harden"]["admins"])
+                make()
+                rc, out = self.remove()
+                self.assertEqual(rc, 2, out)
+                self.assertIn(why, out)
+                self.assertFalse(self.gone())
+                # undo
+                self.cfg["breakglass"]["user"], self.cfg["ssh"]["keys"], self.cfg["harden"]["admins"] = before
+                self.cfg["ssh"]["codes"] = False
+                self.members, self.primary = {"hb-admins": []}, {}
+                for p in (*totp.PAM_SUDO, os.path.join(totp.KEYDIR, "bob"), totp.PAM_SSHD,
+                          os.path.join(self.state, "ssh", "pending.json")):
+                    if os.path.exists(p):
+                        os.remove(p)
+        rc, out = self.remove()
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.gone())
+
+    def test_the_folder_is_the_one_hb_harden_looks_in(self):
+        with unittest.mock.patch.dict(os.environ, {"HB_TOTP_DIR": "/elsewhere/totp"}):
+            self.assertEqual(load_tool("totp").DIR, "/elsewhere/totp")
+        with unittest.mock.patch.dict(os.environ, {"HB_TOTP_DIR": ""}):            # empty: the default, as in hb harden
+            self.assertEqual(load_tool("totp").DIR, "/etc/hb/secrets/totp")
+        import importlib
+        from hbkit import util as hbutil
+        with unittest.mock.patch.dict(os.environ, {"HB_STATE": ""}):               # and hb's state, where the locks are
+            self.assertEqual(importlib.reload(hbutil).STATE, "/var/lib/hb")
+        importlib.reload(hbutil)
+
+    def test_it_waits_for_an_hb_harden_apply(self):
+        import fcntl
+        import threading
+        path = os.path.join(totp.util.state_dir("harden"), "lock")
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)                               # an apply is running
+        done = []
+        t = threading.Thread(target=lambda: done.append(self.remove()[0]), daemon=True)
+        t.start()
+        t.join(1)
+        self.assertEqual(done, [])                                   # waiting
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        t.join(10)
+        self.assertEqual(done, [0])
+        totp.save("bob", {"secret": RFC_SECRET, "codes": [], "last_step": 0})
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with unittest.mock.patch.dict(os.environ, {"HB_HARDEN_LOCK_HELD": "1"}):   # that apply itself asking
+            self.assertEqual(self.remove()[0], 0)
+
+    def test_a_line_pam_doesn_t_run_doesn_t_count(self):
+        with open(totp.PAM_SSHD, "w") as f:
+            f.write("#auth required pam_exec.so quiet expose_authtok /opt/hb/tools/hb-totp verify\n")
+        with open(os.path.join(totp.KEYDIR, "bob"), "w") as f:
+            f.write("ssh-ed25519 AAAA\n")
+        self.assertEqual(self.remove()[0], 0)
+
+    def test_asked_again_after_the_question(self):
+        def meanwhile(q):                                        # someone made bob an admin during the question
+            with open(self.toml, "w") as f:
+                f.write('[harden]\nadmins = ["bob"]\n')
+            return True
+        with unittest.mock.patch.object(totp.util, "ask", meanwhile):
+            rc, out = self.remove(yes=False)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("is in harden.admins", out)
+        self.assertFalse(self.gone())
+
+    def test_a_copy_is_kept_under_the_lock(self):
+        with open(os.path.join(totp.DIR, "bob")) as f:
+            original = f.read()
+        held = []
+        real = totp.lock
+
+        class Watched:
+            def __enter__(s):
+                held.append(os.path.exists(os.path.join(totp.DIR, "bob")))
+                s.inner = real()
+                return s.inner.__enter__()
+
+            def __exit__(s, *a):
+                held.append(self.gone())
+                return s.inner.__exit__(*a)
+        totp.lock = Watched
+        rc, out = self.remove()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(held, [True, True])                   # it went while the lock was held
+        copies = [os.path.join(p, f) for p, _, fs in os.walk(os.path.join(self.state, "backup")) for f in fs]
+        self.assertEqual(len(copies), 1)
+        self.assertTrue(copies[0].endswith(os.path.join(totp.DIR, "bob")))
+        with open(copies[0]) as f:
+            self.assertEqual(f.read(), original)
+        self.assertEqual(os.stat(copies[0]).st_mode & 0o077, 0)
+
+    def test_no_copy_no_removal(self):
+        with unittest.mock.patch.object(totp.shutil, "copy2", side_effect=OSError(28, "No space left on device")):
+            rc, out = self.remove()
+        self.assertEqual(rc, 2)
+        self.assertIn("couldn't keep a copy", out)
+        self.assertFalse(self.gone())
+
+    def test_asked_without_yes_and_nothing_to_remove_is_fine(self):
+        with unittest.mock.patch.object(totp.util, "ask", lambda q: False):
+            self.assertEqual(self.remove(yes=False)[0], 1)
+        self.assertFalse(self.gone())
+        self.assertEqual(self.remove("carol"), (0, "no secret for carol\n"))
+
+    def test_check_names_a_secret_whose_account_is_gone(self):
+        self.addCleanup(setattr, totp, "clock_synced", totp.clock_synced)
+        totp.clock_synced = lambda: True
+        with unittest.mock.patch.object(totp, "account", lambda u: u != "bob"):
+            self.assertIn("bob has a secret but no account here (sudo hb totp remove bob)", totp.verdict(self.cfg)[1])
 
 
 if __name__ == "__main__":

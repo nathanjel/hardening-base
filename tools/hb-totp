@@ -6,6 +6,14 @@
                             typed), proven with one code; prints 10 recovery codes
   hb totp codes USER        10 new recovery codes; the old ones stop working
   hb totp ready USER...     exit 0 when every USER can answer the prompt
+  hb totp remove USER [--yes]
+                            USER's secret and recovery codes gone (a copy kept
+                            in /var/lib/hb/backup/<run>/); refused while they
+                            may still be needed: the rescue account's (they back
+                            its kit), USER in ssh.keys with ssh.codes or in
+                            harden.admins, in hb's admin group or with a key in
+                            /etc/ssh/authorized_keys while sshd asks for codes,
+                            or while an hb ssh change waits for confirmation
   hb totp check             one-line verdict (exit 0 ok, 1 attention)
   hb-totp verify            PAM's entry point (pam_exec expose_authtok): the code
                             on stdin, the user in PAM_USER; exit 0 lets them in
@@ -28,12 +36,15 @@ A right answer clears the count.
 Config ([totp] in hb.toml): issuer, the name the authenticator app shows
 (default: this host's short name).
 """
+import contextlib
 import datetime
+import grp
 import json
 import os
 import pwd
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -41,9 +52,15 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import otp, util  # noqa: E402
+from hbkit import otp, sudopam, util  # noqa: E402
 
-DIR = "/etc/hb/secrets/totp"
+DIR = os.environ.get("HB_TOTP_DIR") or "/etc/hb/secrets/totp"   # tests (hb harden's too) point it elsewhere
+KEYDIR = "/etc/ssh/authorized_keys"
+PAM_SSHD = "/etc/pam.d/sshd"
+PAM_SUDO = ("/etc/pam.d/sudo", "/etc/pam.d/sudo-i")
+# lines PAM would run (not comments), loosely: refusing a removal is the safe side
+PAM_CODE_RE = re.compile(r"^\s*[^#\s].*\bpam_exec\.so\b.*/hb-totp\s+verify\b")
+HARDEN_LOCK = "lock"      # in hb harden's state folder: its apply holds it from before it reads hb.toml
 USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"   # Crockford's base32: no I, L, O or U
 N_CODES, LOW_CODES = 10, 3
@@ -268,6 +285,117 @@ def do_codes(user, plain):
     return 0
 
 
+def pam_lines(path):
+    """The lines of a PAM file; [] when there's none; None when it can't be read."""
+    try:
+        with open(path) as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+
+
+def in_group(user, group):
+    """user is in group now: a listed member, or by their primary group."""
+    try:
+        g = grp.getgrnam(group)
+    except KeyError:
+        return False
+    if user in g.gr_mem:
+        return True
+    try:
+        return pwd.getpwnam(user).pw_gid == g.gr_gid
+    except KeyError:
+        return False
+
+
+def needed_by(user, cfg):
+    """Why USER's secret may still be needed, or None. From hb.toml, and from the box as it is: the
+    PAM files that ask for codes and the groups they ask (whatever hb's own files say)."""
+    if user == cfg["breakglass"]["user"]:
+        return f"{user} is breakglass.user: its recovery codes back the printed kit (a new kit replaces them)"
+    if cfg["ssh"]["codes"] and user in [l.split()[0] for l in cfg["ssh"]["keys"] if l.split()]:
+        return f"{user} is in ssh.keys and ssh.codes is on: take the line out and apply hb ssh first"
+    if user in cfg["harden"]["admins"]:
+        return f"{user} is in harden.admins: take them out and apply hb harden first"
+    for path in PAM_SUDO:
+        lines = pam_lines(path)
+        if lines is None:
+            return f"{path} can't be read, so whether sudo still asks {user} for a code can't be told"
+        active = [l.strip() for l in lines if l.strip() and not l.strip().startswith("#")]
+        groups = []
+        for i, line in enumerate(active):
+            if not PAM_CODE_RE.match(line):
+                continue
+            # asked of whom: the gate hb writes, right before it; anything else can't be told
+            m = sudopam.GROUP_LINE_RE.match(active[i - 1]) if i else None
+            if not m:
+                return f"{path} asks for codes, and for whom can't be told"
+            # pam_succeed_if's "ingroup a:b" is any of them: each one, by a name that is one
+            names = m.group(1).split(":")
+            if not all(sudopam.GROUP_NAME.match(n) for n in names):
+                return f"{path} asks for codes of group {m.group(1)!r}, which can't be read as group names"
+            groups += names
+        if not groups:
+            continue
+        for g in dict.fromkeys(groups + [cfg["harden"]["admin_group"]]):
+            if in_group(user, g):
+                return f"{user} is still in {g}, whose sudo asks for the code: hb harden apply takes them out first"
+    lines = pam_lines(PAM_SSHD)
+    if lines is None:
+        return f"{PAM_SSHD} can't be read, so whether sshd still asks {user} for a code can't be told"
+    if any(PAM_CODE_RE.match(l) for l in lines) and os.path.exists(os.path.join(KEYDIR, user)):
+        return f"{user} has a key in {KEYDIR} and sshd asks for codes: hb ssh apply removes it first"
+    if os.path.exists(os.path.join(util.STATE, "ssh", "pending.json")):
+        return "an hb ssh change waits for confirmation (a revert would bring back what it took away): confirm or revert it first"
+    return None
+
+
+def do_remove(user, cfg, yes):
+    try:
+        path = user_path(user)
+    except ValueError as e:
+        print(e)
+        return 2
+    if not os.path.exists(path):
+        print(f"no secret for {user}")
+        return 0
+    why = needed_by(user, cfg)
+    if why:
+        print(f"not removed: {why}")
+        return 2
+    if not yes and not util.ask(f"remove {user}'s secret and recovery codes (a copy is kept)?"):
+        print("nothing removed")
+        return 1
+    # not while hb ssh changes who needs a code, nor while a login checks one against it; and asked
+    # again there, with hb.toml read again: it may have changed during the question
+    from hbkit import config
+    # hb harden's apply holds its lock from before it reads hb.toml to after it changed the group:
+    # taken here too, unless that apply is what runs this (it says so)
+    harden = contextlib.nullcontext() if os.environ.get("HB_HARDEN_LOCK_HELD") == "1" \
+        else util.Lock(os.path.join(util.state_dir("harden"), HARDEN_LOCK))
+    with harden, util.Lock(os.path.join(util.state_dir("ssh"), "lock")), lock():
+        if not os.path.exists(path):
+            print(f"no secret for {user}")
+            return 0
+        why = needed_by(user, config.load())
+        if why:
+            print(f"not removed: {why}")
+            return 2
+        run = os.environ.get("HB_RUN") or time.strftime("%Y%m%d-%H%M%S")
+        keep = os.path.join(util.STATE, "backup", run) + path
+        try:
+            os.makedirs(os.path.dirname(keep), mode=0o700, exist_ok=True)
+            shutil.copy2(path, keep)
+        except OSError as e:
+            print(f"not removed: couldn't keep a copy in {keep}: {e.strerror}")
+            return 2
+        os.unlink(path)
+    print(f"removed {user}'s secret (a copy is in {keep}, root's only)")
+    return 0
+
+
 def do_ready(users):
     missing = [u for u in users if not (USER.match(u) and usable(load(u)))]
     print(("not enrolled: " + ", ".join(missing)) if missing else "ready: " + ", ".join(users))
@@ -297,6 +425,14 @@ def describe(data):
     return ("app + " if data.get("secret") else "") + f"{n} recovery code{'' if n == 1 else 's'}"
 
 
+def account(user):
+    try:
+        pwd.getpwnam(user)
+        return True
+    except KeyError:
+        return False
+
+
 def clock_synced():
     rc, out, _ = util.run("timedatectl", "show", "-p", "NTPSynchronized", "--value")
     return rc != 0 or out.strip() == "yes"   # unknown counts as fine
@@ -312,6 +448,7 @@ def verdict(cfg):
     problems += [f"{u} has {len(d.get('codes', []))} recovery codes left" for u, d in users.items()
                  if d and len(d.get("codes", [])) < LOW_CODES]
     problems += [f"{u}: file unreadable" for u, d in users.items() if d is None]
+    problems += [f"{u} has a secret but no account here (sudo hb totp remove {u})" for u in users if not account(u)]
     if not clock_synced():
         problems.append("the clock isn't NTP-synchronised; codes depend on it")
     if problems:
@@ -354,6 +491,8 @@ def main(argv):
         return do_codes(argv[2], "--plain" in argv[3:])
     if verb == "ready" and len(argv) > 2:
         return do_ready(argv[2:])
+    if verb == "remove" and len(argv) in (3, 4) and argv[3:] in ([], ["--yes"]):
+        return do_remove(argv[2], cfg, "--yes" in argv[3:])
     print(__doc__.strip(), file=sys.stderr)
     return 2
 

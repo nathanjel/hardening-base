@@ -284,9 +284,12 @@ sudo hb wg apply                    # if bob had a tunnel
 ```sh
 sudo hb harden plan                 # will delete: bob (/home/bob, ...)
 sudo hb harden apply                # out of hb-admins, then deleted; home kept in /var/lib/hb/backup/<run>/home-bob.tar.gz
-sudo rm /etc/hb/secrets/totp/bob    # the code's secret; hb totp keeps it otherwise
 ```
 
+Deleting the account removes its code's secret too (`hb totp remove`, a copy kept in
+`/var/lib/hb/backup/<run>/`). It stays while it may still be needed (bob still in `ssh.keys`,
+an `hb ssh` change waiting for confirmation): `hb harden status` says so, and the next apply
+finishes it. For an account hb didn't delete: `sudo hb totp remove bob`.
 hb doesn't delete an account while it has processes on the host, or the account you came from.
 Leave the name in `remove_accounts`: should the account appear again, `hb harden check` says so.
 

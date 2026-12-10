@@ -55,7 +55,8 @@ need_root
 need_config
 # apply holds hb harden's lock from before it reads hb.toml until it's done: two applies at once
 # would each see the other's half-done work (a name written down to close, then cleared, before
-# its owner left the group)
+# its owner left the group), and hb totp remove takes it too, so a code secret isn't removed while
+# this run makes its owner an admin (its own call to it says the lock is held: HB_HARDEN_LOCK_HELD)
 if [ "${1:-}" = apply ]; then
   mkdir -p -m 700 "$HB_STATE/harden" && exec {HB_HARDEN_LOCK}>"$HB_STATE/harden/lock" && flock "$HB_HARDEN_LOCK" \
     || die "can't take hb harden's lock ($HB_STATE/harden/lock)"
@@ -99,6 +100,7 @@ HOME_BASE="${HB_HOME_BASE:-$(useradd -D 2>/dev/null | sed -n 's/^HOME=//p')}"; H
 PAM_SUDO="${HB_PAM_SUDO:-/etc/pam.d/sudo}"
 PAM_SUDO_I="${HB_PAM_SUDO_I:-${PAM_SUDO%/*}/sudo-i}"     # what sudo -i asks with, whatever Defaults say
 TOTP="${HB_TOTP:-$HB_ROOT/tools/hb-totp}"
+TOTP_DIR="${HB_TOTP_DIR:-/etc/hb/secrets/totp}"
 SUDOPAM=(python3 -IB "${HB_SUDOPAM:-$HB_ROOT/lib/hbkit/sudopam.py}")   # tests: a stand-in that fails
 SUDO_RS=""
 # sudo_rs — this box's sudo is sudo-rs (Ubuntu 26.04's default, through update-alternatives), not
@@ -285,17 +287,26 @@ fix_files() {
 
 # --- accounts: login accounts that must not exist -------------------------------
 chk_accounts() {
-  local u home present=()
+  local u home present=() secrets=()
   for u in "${REMOVE_ACCOUNTS[@]}"; do
-    getent passwd "$u" >/dev/null || continue
+    if ! getent passwd "$u" >/dev/null; then
+      # deleted, but its code secret left (hb totp remove refused, failed, or was cut short)
+      [ -e "$TOTP_DIR/$u" ] && secrets+=("$u")
+      continue
+    fi
     if [ "$u" = "${SUDO_USER:-}" ]; then        # the account this sudo came from: gone, and so is the way back
       echo "harden.remove_accounts lists $u, the account you're running this from: do it from another one"; return 2
     fi
     home="$(getent passwd "$u" | cut -d: -f6)"
     present+=("$u ($home, $(du -sh "$home" 2>/dev/null | cut -f1))")
   done
-  [ ${#present[@]} -eq 0 ] && { echo "none of ${#REMOVE_ACCOUNTS[@]} listed accounts exist"; return 0; }
-  echo "will delete: ${present[*]}"; return 1
+  if [ ${#present[@]} -eq 0 ] && [ ${#secrets[@]} -eq 0 ]; then
+    echo "none of ${#REMOVE_ACCOUNTS[@]} listed accounts exist"; return 0
+  fi
+  local todo=()
+  [ ${#present[@]} -gt 0 ] && todo+=("will delete: ${present[*]}")
+  [ ${#secrets[@]} -gt 0 ] && todo+=("code secrets of deleted accounts still there: ${secrets[*]} (hb totp remove)")
+  printf '%s; ' "${todo[@]}" | sed 's/; $/\n/'; return 1
 }
 # host_procs USER — the user's processes that share the host's root directory.
 # Containers running under the same numeric uid have their own root and don't
@@ -307,10 +318,17 @@ host_procs() {
     [ "$(stat -L -c %d:%i "/proc/$pid/root" 2>/dev/null)" = "$root" ] && echo "$pid"
   done
 }
+# drop_secret USER — USER's code secret, once the account is gone: hb totp remove keeps a copy, and
+# refuses while it may still be needed (then the item stays pending, saying so)
+drop_secret() {
+  [ -e "$TOTP_DIR/$1" ] || return 0
+  local out
+  if out="$(HB_HARDEN_LOCK_HELD=1 "$TOTP" remove "$1" --yes 2>&1)"; then log "  $out"; else log "  $1's code secret stays: ${out#not removed: }"; return 1; fi
+}
 fix_accounts() {
   local u home procs failed=0 d="$HB_STATE/backup/$HB_RUN"
   for u in "${REMOVE_ACCOUNTS[@]}"; do
-    getent passwd "$u" >/dev/null || continue
+    if ! getent passwd "$u" >/dev/null; then drop_secret "$u" || failed=1; continue; fi
     procs="$(host_procs "$u" | tr '\n' ' ')"
     if [ -n "$procs" ]; then log "  $u still has processes on the host (pids $procs); not deleting"; failed=1; continue; fi
     home="$(getent passwd "$u" | cut -d: -f6)"
@@ -321,6 +339,7 @@ fix_accounts() {
     userdel -r "$u" 2>&1 | grep -v 'mail spool' >&2
     if getent passwd "$u" >/dev/null; then log "  userdel failed for $u"; failed=1; continue; fi
     log "  deleted $u; home kept in $d/home-$u.tar.gz"
+    drop_secret "$u" || failed=1
   done
   return $failed
 }

@@ -9,7 +9,7 @@ import tempfile
 
 HB_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 HB = os.path.join(HB_ROOT, "hb")
-STATE = os.environ.get("HB_STATE", "/var/lib/hb")
+STATE = os.environ.get("HB_STATE") or "/var/lib/hb"   # empty: the default, as lib/hb.sh
 
 
 def run(*cmd, timeout=30, input=None, **kw):
