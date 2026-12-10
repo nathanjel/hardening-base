@@ -775,12 +775,15 @@ def reboot(st, why, late=lambda: ""):
         log(f"reboot waits ({why}): {wait}")
         util.notify("info", "upgrade.reboot", f"no reboot after all: {wait}")
         return 0
-    st["reboot"] = {**st.get("reboot", {}), "rebooted_at": int(time.time()), "from_kernel": os.uname().release,
-                    "why": why}
+    st["reboot"] = {**{k: v for k, v in st.get("reboot", {}).items() if k != "failed"},
+                    "rebooted_at": int(time.time()), "from_kernel": os.uname().release,
+                    "from_boot": util.boot_id(), "night": st.get("night"), "why": why}   # night, boot: hb digest
     save_state(st)
     log(f"rebooting: {why}")
     rc, _, err = util.run("systemctl", "reboot")
     if rc:
+        st["reboot"]["failed"] = True                  # hb digest: no reboot by hb, whoever reboots later
+        save_state(st)
         util.notify("fail", "upgrade.reboot", f"systemctl reboot failed: {err.strip()[:120]}")
     return rc
 

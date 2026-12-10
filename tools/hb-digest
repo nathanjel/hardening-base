@@ -57,6 +57,12 @@ def detail(cache, key):
     return d
 
 
+def kernel_change(old, new):
+    """"(OLD → NEW)", or "(kernel unchanged)": a reboot for other packages (Ubuntu's
+    /run/reboot-required, dnf's needs-restarting) keeps the kernel it had."""
+    return "(kernel unchanged)" if old and old == new else f"({old or '?'} → {new or '?'})"
+
+
 def upgrade_line(now):
     st = util.read_json(os.path.join(util.STATE, "upgrade", "state.json"), {})
     if not isinstance(st, dict) or not (st.get("dnf") or st.get("apt")):
@@ -71,10 +77,21 @@ def upgrade_line(now):
     if kernels:
         parts.append("new kernel")
     r = st.get("reboot", {})
-    if r.get("rebooted_at") and now - r["rebooted_at"] < 30 * 3600:
+    # this night's reboot, and one that happened: an earlier one beside the night's upgrade read as
+    # if the new kernel were running and hid that its reboot still waited; one whose systemctl
+    # reboot failed leaves this boot running. The night hb upgrade recorded with it decides (an
+    # Ubuntu retry moves apt.at on), else (older records) it came after the upgrade's record
+    if r.get("night") and st.get("night"):
+        tonight = r["night"] == st["night"]
+    else:
+        tonight = r.get("rebooted_at", 0) >= d["at"]
+    happened = (r.get("rebooted_at") and not r.get("failed")
+                and not util.in_this_boot(r["rebooted_at"], r.get("from_boot")))
+    if tonight and happened and now - r["rebooted_at"] < 30 * 3600:
         parts.append(f"rebooted {datetime.datetime.fromtimestamp(r['rebooted_at']):%H:%M} "
-                     f"({r.get('from_kernel', '?')} → {os.uname().release})")
-    elif r.get("needed_since") and util.in_this_boot(r["needed_since"], r.get("needed_boot")):   # no boot since
+                     f"{kernel_change(r.get('from_kernel'), os.uname().release)}")
+    if r.get("needed_since") and util.in_this_boot(r["needed_since"], r.get("needed_boot")):   # no boot since
+        # (beside a reboot made tonight too: a kernel installed after it waits for another)
         days = (now - r["needed_since"]) / 86400
         parts.append(f"reboot waiting{f' {days:.0f} days' if days >= 1 else ''}" +
                      (f" (busy: {r['busy']})" if r.get("busy") else ""))
@@ -119,7 +136,7 @@ def machines_lines(now):
         if now - rb.get("at", 0) < 86400:
             if rb.get("state") == "back":
                 rebooted += 1
-                did.append(f"rebooted {hm(rb['at'])} ({rb.get('from_kernel', '?')} → {rb.get('to_kernel', '?')})")
+                did.append(f"rebooted {hm(rb['at'])} {kernel_change(rb.get('from_kernel'), rb.get('to_kernel'))}")
             elif rb.get("state") == "not back":
                 did.append("NOT BACK from its reboot")
                 notes.append(f"{name} DIDN'T COME BACK from its reboot at {hm(rb['at'])}: it stays cordoned")

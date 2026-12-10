@@ -47,10 +47,13 @@ class Fake:
         self.active, self.tests, self.kw, self.check_rc = set(), {}, [], 0
         self.installed_names, self.extra_rc = {"snapd", "snap-confine"}, 0
         self.pgrep = None                                   # the package tool running, if one
+        self.reboot_rc = 0
 
     def __call__(self, *cmd, **kw):
         self.calls.append(cmd)
         self.kw.append((cmd, kw))
+        if cmd == ("systemctl", "reboot"):
+            return self.reboot_rc, "", "Failed to reboot: Access denied" if self.reboot_rc else ""
         if cmd[:2] == ("pgrep", "-x"):
             return (0, "4242\n", "") if cmd[2] == self.pgrep else (1, "", "")
         if cmd[:4] == ("rpm", "-q", "--qf", "%{NAME}\n"):             # which of these are installed
@@ -268,7 +271,17 @@ class UpgradeTest(unittest.TestCase):
         self.assertEqual(sum(1 for c_ in self.fake.calls if c_[:2] == ("dnf", "upgrade")), dnf_runs)  # once a night
         self.assertTrue(self.fake.did("snap", "refresh", "microk8s", "snapd"))
         self.assertTrue(self.fake.did("systemctl", "reboot"))
-        self.assertIn("rebooted_at", up.load_state()["reboot"])
+        st = up.load_state()
+        self.assertIn("rebooted_at", st["reboot"])
+        self.assertEqual((st["reboot"]["night"], st["reboot"]["from_boot"]), (st["night"], up.util.boot_id()))  # digest
+        self.assertNotIn("failed", st["reboot"])
+        # Codex review 10 Dec: a systemctl reboot that failed is marked, and the next attempt clears it
+        self.fake.reboot_rc = 1
+        self.assertEqual(up.reboot(st, "kernel 9.9.9 is set to boot"), 1)
+        self.assertTrue(up.load_state()["reboot"]["failed"])
+        self.fake.reboot_rc = 0
+        self.assertEqual(up.reboot(up.load_state(), "kernel 9.9.9 is set to boot"), 0)
+        self.assertNotIn("failed", up.load_state()["reboot"])
 
     def test_no_reboot_needed(self):
         self.fake.restart, self.fake.kernel = 0, os.uname().release
@@ -1374,6 +1387,42 @@ class DigestTest(unittest.TestCase):
                                  "A package is half-installed: dpkg left php8.5-fpm half-installed or half-configured "
                                  "(dpkg --audit; sudo dpkg --configure -a)"])
 
+    def test_a_reboot_belongs_to_the_night_after_its_upgrade(self):
+        # a sandbox's digest: last night's new kernel beside the day before's reboot, which kept its
+        # kernel, read "new kernel, rebooted 12:45 (X → X)" while the new kernel's reboot still waited
+        path = os.path.join(self.state, "upgrade", "state.json")
+        now, running = time.time(), os.uname().release
+        with open(path) as f:
+            st = json.load(f)
+
+        def line(**reboot):
+            st["reboot"].update(reboot)
+            with open(path, "w") as f:
+                json.dump(st, f)
+            return digest.upgrade_line(now)[0]
+        waiting = "upgrade: 2 packages, new kernel, reboot waiting (busy: tmux session web runs claude)"
+        # older records (no night, no boot id): it came after the upgrade's record, before this boot.
+        # The sandbox's: the day before's reboot happened (booted since), but before last night's run
+        digest.util.boot_time = lambda: now - 20 * 3600 + 60
+        self.assertEqual(line(needed_since=now - 3000, rebooted_at=now - 20 * 3600, from_kernel=running), waiting)
+        digest.util.boot_time = lambda: now - 600
+        self.assertRegex(line(rebooted_at=now - 1800, from_kernel="6.0.0-old", needed_boot="boot-0"),   # its wait: the boot before
+                         rf"new kernel, rebooted \d\d:\d\d \(6\.0\.0-old → {re.escape(running)}\)$")
+        self.assertRegex(line(from_kernel=running), r"rebooted \d\d:\d\d \(kernel unchanged\)$")   # Ubuntu's libc6
+        # Codex review 10 Dec: the night hb upgrade recorded decides, not apt.at (a retry moves it on)
+        st["night"], st["dnf"]["at"] = "2026-12-10", now - 60
+        self.assertRegex(line(night="2026-12-10", from_boot="boot-0"), r"rebooted \d\d:\d\d \(kernel unchanged\)$")
+        self.assertEqual(line(night="2026-12-09", needed_boot="boot-1"), waiting)   # the night before's; tonight's waits
+        # ...and one whose systemctl reboot failed: this boot still runs, the reboot still waits
+        self.assertEqual(line(night="2026-12-10", from_boot="boot-1", needed_boot="boot-1"), waiting)
+        # round 2: one that failed, then someone rebooted by hand: no reboot by hb to tell
+        self.assertEqual(line(from_boot="boot-0", needed_boot="boot-0", failed=True), "upgrade: 2 packages, new kernel")
+        # ...and tonight's reboot beside a newer wait (a kernel installed after it, in this boot)
+        self.assertRegex(line(failed=False, needed_boot="boot-1"),
+                         r"rebooted \d\d:\d\d \(kernel unchanged\), reboot waiting \(busy: tmux session web runs claude\)$")
+        self.assertEqual(digest.kernel_change("a", "a"), "(kernel unchanged)")
+        self.assertEqual(digest.kernel_change(None, "b"), "(? → b)")
+
     def test_a_boot_since_ends_the_wait(self):
         digest.util.boot_time = lambda: time.time() - 60     # rebooted by hand after the night's run
         digest.util.boot_id = lambda: "boot-2"
@@ -1412,14 +1461,17 @@ class DigestTest(unittest.TestCase):
                              "m2": {"state": "failed", "why": "Cannot download repomd.xml", "finished": now - 5 * 3600},
                              "m3": {"state": "done", "changed": 4, "finished": now - 3 * 86400}},
                 "reboots": {"m1": {"state": "back", "at": now - 4 * 3600, "from_kernel": "6.1.189-236.400",
+                                   "to_kernel": "6.1.190-237.446"},
+                            "m3": {"state": "back", "at": now - 2 * 3600, "from_kernel": "6.1.190-237.446",
                                    "to_kernel": "6.1.190-237.446"}}}, f)
         text, short, _ = digest.compose({"digest": {"reminders": []}}, now=now)
-        self.assertIn("machines: 1 upgraded, 1 rebooted", short)
+        self.assertIn("machines: 1 upgraded, 2 rebooted", short)
         self.assertIn("machines:  3 (hb machines)", text)
         self.assertRegex(text, r"  m1: upgraded \d\d:\d\d \(12 packages\), rebooted \d\d:\d\d "
                                r"\(6\.1\.189-236\.400 → 6\.1\.190-237\.446\); kernel 6\.1\.190-237\.446, 0 advisories waiting")
         self.assertIn("  m2: upgrade FAILED; kernel 6.1.189-236.400, 3 advisories waiting, reboot waiting 9 days", text)
-        self.assertIn("  m3: nothing overnight; kernel 6.1.190-237.446, 1 advisory waiting", text)
+        self.assertRegex(text, r"  m3: rebooted \d\d:\d\d \(kernel unchanged\); kernel 6\.1\.190-237\.446, "
+                               r"1 advisory waiting")
         self.assertIn("!! m2: the upgrade failed: Cannot download repomd.xml", text)
         self.assertIn("!! A REBOOT HAS WAITED 9 DAYS ON m2: kernel 6.1.190 is set to boot", text)
 
