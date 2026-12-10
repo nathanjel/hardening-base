@@ -586,10 +586,89 @@ def read(path):
         return None
 
 
-def strict_modes_problem():
-    """Why sshd would refuse every key in KEYDIR, or None: with StrictModes (its default) it takes
+ACL_USER_OBJ, ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK, ACL_OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
+
+
+def acl_entries(path):
+    """A folder's access ACL as [(tag, perm, id)], or None when it has none (or isn't readable)."""
+    try:
+        blob = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:
+        return None
+    if len(blob) < 4 or struct.unpack_from("<I", blob)[0] != 2:
+        return None
+    return [struct.unpack_from("<HHI", blob, off) for off in range(4, len(blob) - 7, 8)]
+
+
+def may_enter(mode, owner, group, uid, gids, acl=None, want=1):
+    """Whether an account (uid, its groups) may search a folder (want 1: x), or read a file (4: r),
+    as the kernel decides it: root always; with an ACL, in acl(5)'s order: the owner, a named user
+    (masked), the owning and named groups (masked: any that grants is enough, none that do and
+    it's denied), the rest."""
+    if uid == 0:
+        return True
+    if not acl:
+        bits = mode >> 6 if uid == owner else mode >> 3 if group in gids else mode
+        return bool(bits & want)
+    mask = next((p for t, p, _ in acl if t == ACL_MASK), 7)
+    if uid == owner:
+        return bool(next(p for t, p, _ in acl if t == ACL_USER_OBJ) & want)
+    named = [p for t, p, i in acl if t == ACL_USER and i == uid]
+    if named:
+        return bool(named[0] & mask & want)
+    groups = [p & mask for t, p, i in acl                     # the owning group's entry is masked too
+              if (t == ACL_GROUP_OBJ and group in gids) or (t == ACL_GROUP and i in gids)]
+    if groups:
+        return any(g & want for g in groups)
+    return bool(next(p for t, p, _ in acl if t == ACL_OTHER) & want)
+
+
+def rescue_key_problem(rescue):
+    """Why the rescue login couldn't read its key, or None. The file is hb breakglass's: hb ssh
+    leaves its mode and ACL as they are (an ACL may be what lets it in: Codex review 10 Dec), so
+    this is what sshd will meet after apply too."""
+    path = os.path.join(KEYDIR, rescue) if rescue else None
+    if not path or os.path.islink(path) or not os.path.isfile(path):
+        return None
+    st = os.stat(path)
+    acl = acl_entries(path)
+    for user, uid, gids in identities([rescue]):
+        if not may_enter(st.st_mode, st.st_uid, st.st_gid, uid, gids, acl, want=4):
+            return (f"{user} can't read its key {path} (mode {stat.S_IMODE(st.st_mode):04o}{', an ACL' if acl else ''}; "
+                    f"sshd reads it as {user}): the rescue login won't work until hb breakglass writes it again")
+    return None
+
+
+def identities(users, new=()):
+    """[(name, uid, its groups)] of the logins sshd reads keys as, as apply leaves them: each in
+    the hb-ssh group (apply puts them there; a group it makes no folder can have yet), and those
+    apply makes (new: the report account) with no uid a folder could have (Codex review 10 Dec)."""
+    try:
+        joined = {grp.getgrnam(GROUP).gr_gid}
+    except KeyError:
+        joined = set()
+    out = []
+    for user in users:
+        try:
+            pw = pwd.getpwnam(user)
+        except KeyError:
+            if user in new:
+                out.append((user, -1, set(joined)))
+            continue
+        out.append((user, pw.pw_uid, set(os.getgrouplist(user, pw.pw_gid)) | joined))
+    return out
+
+
+def strict_modes_problem(users=(), new=()):
+    """Why sshd would refuse the keys in KEYDIR, or None: with StrictModes (its default) it takes
     a key file only when every folder above it, up to /, is root's (or the user's: never all of
-    theirs here) and written by nobody else. A web user owning /etc would lock everyone out."""
+    theirs here) and written by nobody else. A web user owning /etc would lock everyone out. And
+    sshd opens the key file as the user logging in, so each of them must be let into every folder
+    above it: by its mode for that user (owner, group, others), or by its ACL (Codex review 10 Dec:
+    a 0701 /etc/ssh shuts out an admins group, a 0750 root:admins one lets them in, an ACL entry
+    can shut out one user). The key folder and the key files are apply's to set (root's, 0755 and
+    0644, no ACL); users are the logins apply leaves in the hb-ssh group, new those it makes."""
+    who = identities(users, new)
     d = os.path.dirname(os.path.realpath(KEYDIR))
     while True:
         try:
@@ -600,10 +679,15 @@ def strict_modes_problem():
             return f"{d} is {sudocheck.name_of(uid=st.st_uid)}'s"
         if st is not None and st.st_mode & 0o022:
             return f"{d} can be written by {'its group' if st.st_mode & 0o020 else 'everyone'}"
+        if st is not None:
+            acl = acl_entries(d)
+            shut = [u for u, uid, gids in who if not may_enter(st.st_mode, st.st_uid, st.st_gid, uid, gids, acl)]
+            if shut:
+                return (f"{d} (mode {stat.S_IMODE(st.st_mode):04o}{', an ACL' if acl else ''}) keeps out "
+                        f"{', '.join(shut)}, as whom sshd reads their keys")
         if d == KEY_TOP or d == os.path.dirname(d):
             return None
         d = os.path.dirname(d)
-
 
 def loose(path, want=0o644):
     """Why a key file (or, want 0o755, their folder) isn't as hb writes it, or None: root's alone
@@ -621,7 +705,25 @@ def loose(path, want=0o644):
         return f"mode {st.st_mode & 0o777:o}, writable by others"
     if st.st_mode & 0o777 != want:
         return f"mode {st.st_mode & 0o777:o}, not {want:o} (sshd reads it as the user logging in)"
+    if acls(path):
+        return "it has an ACL (sshd reads it as the user logging in: hb leaves none)"
     return None
+
+
+ACL_NAMES = ("system.posix_acl_access", "system.posix_acl_default")
+
+
+def acls(path):
+    """The ACLs a file or folder has (a folder's default one too: new files take it)."""
+    try:
+        return [n for n in os.listxattr(path, follow_symlinks=False) if n in ACL_NAMES]
+    except OSError:
+        return []
+
+
+def drop_acls(path):
+    for n in acls(path):
+        os.removexattr(path, n, follow_symlinks=False)
 
 
 def group_members():
@@ -658,6 +760,9 @@ def survey(cfg):
         except ValueError:
             out["errors"].append(f"ssh.key_only_from: {n!r} is not a network")
     rescue = cfg["breakglass"]["user"]
+    if rescue and rescue in keys:                     # one key file each: the kit's would go (Codex review 10 Dec)
+        out["errors"].append(f"breakglass.user {rescue} is in ssh.keys too: its key file is hb breakglass's (the rescue "
+                             "kit's key), which hb ssh would write over; take it out of one of them")
     rep = report_settings(cfg, out["errors"], keys)
     # hb writes the key files itself: a link among them is someone else's, not hb's to replace or follow
     links = {n for n in (os.listdir(KEYDIR) if os.path.isdir(KEYDIR) and not os.path.islink(KEYDIR) else [])
@@ -690,15 +795,13 @@ def survey(cfg):
                 f"{report.USER}: the key {key_label(rep[0])} from {', '.join(rep[1])}, running one command"]))
         elif loose(path):
             out["files"].append((path, have, want, 0o644, [f"{loose(path)}: rewritten as root's, 644"]))
-    above = strict_modes_problem()
-    if above:
-        out["errors"].append(f"sshd would refuse every key in {KEYDIR}: {above} (its StrictModes wants every folder "
-                             "above a key file root's and written by nobody else; locking everyone out): make it "
-                             "root's, 755, then plan again")
     out["keydir"] = loose(KEYDIR, 0o755)
     if out["keydir"] == "a link":                     # where it leads isn't hb's to judge, nor to replace
         out["errors"].append(f"{KEYDIR} is a link: make it a folder of root's by hand")
         out["keydir"] = None
+    shut = rescue_key_problem(rescue)                 # hb breakglass's key: kept as it is, mode and ACL
+    if shut:
+        out["notes"].append(shut)
     if os.path.isdir(KEYDIR):
         for name in sorted(os.listdir(KEYDIR)):
             if name not in keys and name != rescue and not (rep and name == report.USER) and name not in links:
@@ -744,6 +847,11 @@ def survey(cfg):
     out["nets"] = nets
     out["report"] = rep[1] if rep else []
     out["account"] = bool(rep) and not user_exists(report.USER)
+    above = strict_modes_problem(sorted(members), new={report.USER} if out["account"] else ())
+    if above:                                         # every login whose key must work: the rescue one too
+        out["errors"].append(f"sshd would refuse every key in {KEYDIR}: {above} (its StrictModes wants every folder "
+                             "above a key file root's and written by nobody else; locking everyone out): make it "
+                             "root's, 755, then plan again")
     out["shell"] = None                               # the report account's shell now, when hb sets its own
     if rep and not out["account"]:                    # made by someone else: hb status writes for its group
         pw = pwd.getpwnam(report.USER)
@@ -940,11 +1048,13 @@ def do_apply(cfg, yes):
             os.chown(KEYDIR, 0, 0)
         os.makedirs(KEYDIR, mode=0o755, exist_ok=True)
         os.chmod(KEYDIR, 0o755)
+        drop_acls(KEYDIR)                             # its default one first: new files would take it
         for path, _, new, mode, _ in sv["files"]:
             if new is None:
                 os.unlink(path)
             else:
                 util.write_atomic(path, new, mode=mode)
+                drop_acls(path)
         distro.sshd_ready(util.run)
         rc, out, e = util.run(*SSHD, "-t", timeout=30)
         err = None if rc == 0 else f"sshd -t: {(out + e).strip()}"

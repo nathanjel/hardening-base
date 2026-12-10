@@ -8,6 +8,7 @@ import os
 import shutil
 import stat
 import subprocess
+import struct
 import sys
 import tempfile
 import unittest
@@ -566,6 +567,7 @@ class ApplyTest(unittest.TestCase):
         ssh.KEYDIR, ssh.DROPIN, ssh.PAM = (os.path.join(root, "authorized_keys"),
                                            os.path.join(root, "sshd_config.d", "10-hb-ssh.conf"), self.pam)
         ssh.KEY_TOP = self.root = root                                   # stands in for /
+        os.chmod(root, 0o755)                                            # as / is: everyone may enter
         self.missing = ""
         ssh.totp_missing = lambda users: self.missing
         ssh.unsafe_tree = lambda: None
@@ -594,9 +596,148 @@ class ApplyTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.log) and "gpasswd" in self.calls())   # nothing done
         os.chmod(etc, 0o755)
         self.assertIsNone(ssh.strict_modes_problem())
+        sshdir = os.path.dirname(ssh.KEYDIR)
+        # Codex 10 Dec, rounds 2-3: each login is judged as itself. alice, in the folder's group: its bits
+        with mock.patch.object(ssh, "identities", lambda users, new=(): [("alice", 65534, {os.getgid()})]):
+            os.chmod(sshdir, 0o701)                                       # the group gets no x: shut out
+            self.assertEqual(ssh.strict_modes_problem(["alice"]), f"{sshdir} (mode 0701) keeps out alice, as whom "
+                                                                   "sshd reads their keys")
+            os.chmod(sshdir, 0o750)                                       # root:admins 0750, alice in admins: in
+            self.assertIsNone(ssh.strict_modes_problem(["alice"]))
+        with mock.patch.object(ssh, "identities", lambda users, new=(): [("bob", 65534, {65534})]):
+            self.assertIn("keeps out bob", ssh.strict_modes_problem(["bob"]))   # bob isn't in that group
+        os.chmod(sshdir, 0o755)
+        # a 0755 folder whose ACL says user:alice:--- (round 3): read off the folder itself
+        A, U, GO, M, O = ssh.ACL_USER_OBJ, ssh.ACL_USER, ssh.ACL_GROUP_OBJ, ssh.ACL_MASK, ssh.ACL_OTHER
+        blob = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, q, i) for t, q, i in
+                                                 [(A, 7, 0xffffffff), (U, 0, 65534), (GO, 5, 0xffffffff),
+                                                  (M, 5, 0xffffffff), (O, 5, 0xffffffff)])
+
+        def getxattr(path, name, follow_symlinks=True):
+            if path == sshdir and name == "system.posix_acl_access":
+                return blob
+            raise OSError(61, "No data available")
+        with mock.patch.object(ssh, "identities", lambda users, new=(): [("alice", 65534, {65534})]), \
+                mock.patch.object(ssh.os, "getxattr", getxattr):
+            self.assertEqual(ssh.strict_modes_problem(["alice"]), f"{sshdir} (mode 0755, an ACL) keeps out alice, as "
+                                                                   "whom sshd reads their keys")
+        # the survey judges the logins it manages
+        asked = []
+        with mock.patch.object(ssh, "identities", lambda users, new=(): asked.append((list(users), set(new))) or []):
+            ssh.survey(self.cfg)
+        self.assertIn(ME, asked[-1][0])
+        # round 4: the rescue login and a report account apply will make are judged too
+        self.cfg["breakglass"]["user"] = "rescue1"
+        self.cfg["report"] = {"key": self.pub, "from": ["198.51.100.10/32"]}
+        real_exists = ssh.user_exists
+        with mock.patch.object(ssh, "identities", lambda users, new=(): asked.append((list(users), set(new))) or []), \
+                mock.patch.object(ssh, "user_exists", lambda n: n == "rescue1" or (n != "hb-report" and real_exists(n))):
+            ssh.survey(self.cfg)
+        self.assertEqual(asked[-1], (sorted([ME, "rescue1", "hb-report"]), {"hb-report"}))
+        self.cfg["breakglass"]["user"] = ""
+        del self.cfg["report"]
+        # round 4: the group apply puts them in counts, as hb-ssh's: alice isn't in it yet
+        Gr = type("Gr", (), {"gr_gid": os.getgid()})
+        Pw = type("Pw", (), {"pw_uid": 65534, "pw_gid": 65534})
+        with mock.patch.object(ssh.grp, "getgrnam", lambda n: Gr() if n == ssh.GROUP else (_ for _ in ()).throw(KeyError(n))), \
+                mock.patch.object(ssh.pwd, "getpwnam", lambda n: Pw() if n == "alice" else (_ for _ in ()).throw(KeyError(n))), \
+                mock.patch.object(ssh.os, "getgrouplist", lambda user, gid: [65534]):
+            self.assertEqual(ssh.identities(["alice", "hb-report", "gone"], new={"hb-report"}),
+                             [("alice", 65534, {65534, os.getgid()}), ("hb-report", -1, {os.getgid()})])
+            os.chmod(sshdir, 0o750)                                       # root:hb-ssh 0750: in, once apply adds her
+            self.assertIsNone(ssh.strict_modes_problem(["alice"]))
+            os.chmod(sshdir, 0o701)                                       # ...and 0701 shuts her out, once added
+            self.assertIn("keeps out alice", ssh.strict_modes_problem(["alice"]))
+        os.chmod(sshdir, 0o755)
+        os.makedirs(ssh.KEYDIR)                                           # the key folder: apply sets it
+        os.chmod(ssh.KEYDIR, 0o700)
+        self.assertIsNone(ssh.strict_modes_problem())
+        with mock.patch.object(ssh.os, "chown", lambda *a, **k: None):   # root's, as apply makes it
+            self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.assertEqual(os.stat(ssh.KEYDIR).st_mode & 0o777, 0o755)
+        self.assertEqual(ssh.do_confirm(), 0)
+        # round 4: an ACL on the key folder (user:alice:---, a default one) or a key file: apply takes it off
+        mine = os.path.join(ssh.KEYDIR, ME)
+        have = {ssh.KEYDIR: ["system.posix_acl_access", "system.posix_acl_default"], mine: ["system.posix_acl_access"]}
+        dropped = []
+
+        def removexattr(path, n, follow_symlinks=True):
+            dropped.append((path, n))
+            have[path].remove(n)
+        with mock.patch.object(ssh.os, "listxattr", lambda path, follow_symlinks=True: list(have.get(path, []))), \
+                mock.patch.object(ssh.os, "removexattr", removexattr), \
+                mock.patch.object(ssh.os, "chown", lambda *a, **k: None):
+            self.assertIn("it has an ACL", ssh.loose(ssh.KEYDIR, 0o755))
+            self.assertIn("it has an ACL", ssh.loose(mine))
+            self.assertEqual(ssh.do_plan(self.cfg), 1)
+            self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+            self.assertIsNone(ssh.loose(ssh.KEYDIR, 0o755))
+        self.assertEqual(dropped[:2], [(ssh.KEYDIR, "system.posix_acl_access"), (ssh.KEYDIR, "system.posix_acl_default")])
+        self.assertEqual({p for p, _ in dropped}, {ssh.KEYDIR, mine})
+        self.assertEqual(ssh.do_confirm(), 0)
+        # round 7: the rescue login in ssh.keys too: its kit's key would be written over
+        self.cfg["breakglass"]["user"] = ME
+        self.assertIn(f"breakglass.user {ME} is in ssh.keys too", " ".join(ssh.survey(self.cfg)["errors"]))
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 2)
+        self.cfg["breakglass"]["user"] = ""
+        # rounds 5-6: the rescue login's key is hb breakglass's: mode and ACL left as they are, and said
+        # when they keep its user out (an ACL may be what lets it in, on a 0640 file)
+        self.cfg["breakglass"]["user"] = "rescue1"
+        rescue = os.path.join(ssh.KEYDIR, "rescue1")
+        with open(rescue, "w") as f:
+            f.write("ssh-ed25519 AAAA rescue\n")
+        A, U, GO, M, O = ssh.ACL_USER_OBJ, ssh.ACL_USER, ssh.ACL_GROUP_OBJ, ssh.ACL_MASK, ssh.ACL_OTHER
+        grant = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, q, i) for t, q, i in
+                                                  [(A, 6, 0xffffffff), (U, 4, 65534), (GO, 4, 0xffffffff),
+                                                   (M, 4, 0xffffffff), (O, 0, 0xffffffff)])
+        real_exists, dropped[:] = ssh.user_exists, []
+        for mode, acl, shut in ((0o644, None, False), (0o640, None, True), (0o640, grant, False)):
+            with self.subTest(mode=oct(mode), acl=bool(acl)):
+                os.chmod(rescue, mode)
+                have = {rescue: ["system.posix_acl_access"]} if acl else {}
+
+                def getxattr(path, n, follow_symlinks=True):
+                    if path == rescue and acl and n == "system.posix_acl_access":
+                        return acl
+                    raise OSError(61, "No data available")
+                with mock.patch.object(ssh.os, "listxattr", lambda path, follow_symlinks=True: list(have.get(path, []))), \
+                        mock.patch.object(ssh.os, "getxattr", getxattr), \
+                        mock.patch.object(ssh.os, "removexattr", removexattr), \
+                        mock.patch.object(ssh.os, "chown", lambda *a, **k: None), \
+                        mock.patch.object(ssh, "user_exists", lambda n: n == "rescue1" or real_exists(n)), \
+                        mock.patch.object(ssh, "identities", lambda users, new=(): [("rescue1", 65534, {65534})]):
+                    notes = [n for n in ssh.survey(self.cfg)["notes"] if "rescue1 can't read its key" in n]
+                    self.assertEqual(bool(notes), shut, notes)
+                    self.assertIsNone(ssh.survey(self.cfg)["keydir"])
+                    self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+                    ssh.do_confirm()
+        self.assertEqual(dropped, [])                                    # its ACL: left as it was
+        self.assertEqual(os.stat(rescue).st_mode & 0o777, 0o640)
+        self.cfg["breakglass"]["user"] = ""
         with mock.patch.object(ssh.sudocheck, "ROOT_UIDS", frozenset({0})):       # the test's own folders: not root's
-            self.assertIn(f"{os.path.dirname(ssh.KEYDIR)} is ", ssh.strict_modes_problem())
+            self.assertIn(f"{sshdir} is ", ssh.strict_modes_problem())
         self.assertEqual(ssh.do_plan(self.cfg), 1)
+
+    def test_who_may_enter_a_folder(self):
+        # the kernel's rule, mode and ACL (acl(5)); Codex review 10 Dec, round 3
+        A, U, G, M, O, GO = ssh.ACL_USER_OBJ, ssh.ACL_USER, ssh.ACL_GROUP, ssh.ACL_MASK, ssh.ACL_OTHER, ssh.ACL_GROUP_OBJ
+        self.assertTrue(ssh.may_enter(0o700, 0, 0, 0, set()))                    # root, always
+        self.assertTrue(ssh.may_enter(0o750, 0, 50, 1001, {50}))                 # by its group
+        self.assertFalse(ssh.may_enter(0o701, 0, 50, 1001, {50}))                # its group's bits, not others'
+        self.assertTrue(ssh.may_enter(0o701, 0, 50, 1001, {60}))                 # not in it: others'
+        acl = [(A, 7, 0), (U, 0, 1001), (GO, 5, 0), (M, 7, 0), (O, 5, 0)]       # user:alice:---
+        self.assertFalse(ssh.may_enter(0o755, 0, 0, 1001, {1001}, acl))
+        self.assertTrue(ssh.may_enter(0o755, 0, 0, 1002, {1002}, acl))
+        acl = [(A, 7, 0), (G, 7, 50), (GO, 0, 0), (M, 6, 0), (O, 0, 0)]         # the mask takes x from group:50
+        self.assertFalse(ssh.may_enter(0o770, 0, 0, 1001, {50}, acl))
+        acl[3] = (M, 7, 0)
+        self.assertTrue(ssh.may_enter(0o770, 0, 0, 1001, {50}, acl))
+        self.assertFalse(ssh.may_enter(0o775, 0, 0, 1001, {0}, [(A, 7, 0), (GO, 7, 0), (M, 6, 0), (O, 5, 0)]))  # masked
+        blob = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", t, p, i) for t, p, i in
+                                                 [(A, 7, 0xffffffff), (U, 0, 1001), (GO, 5, 0xffffffff), (M, 7, 0xffffffff),
+                                                  (O, 5, 0xffffffff)])
+        with mock.patch.object(ssh.os, "getxattr", lambda path, name, follow_symlinks=True: blob):
+            self.assertEqual(ssh.acl_entries("/x")[1], (U, 0, 1001))
 
     def test_cycle(self):
         self.assertEqual(ssh.do_plan(self.cfg), 1)
@@ -719,7 +860,7 @@ class ApplyTest(unittest.TestCase):
         real = ssh.user_exists
         self.addCleanup(setattr, ssh, "user_exists", real)
         ssh.user_exists = lambda name: True if name == "hb-report" else real(name)
-        Pw = type("Pw", (), {"pw_gid": 65534, "pw_shell": "/bin/bash"})
+        Pw = type("Pw", (), {"pw_uid": 65534, "pw_gid": 65534, "pw_shell": "/bin/bash"})
         Gr = type("Gr", (), {"gr_name": "nogroup"})
         with mock.patch.object(ssh.pwd, "getpwnam", lambda n: Pw() if n == "hb-report" else real_getpwnam(n)), \
                 mock.patch.object(ssh.grp, "getgrgid", lambda g: Gr()):
