@@ -185,7 +185,7 @@ def parse_keys(lines):
         try:
             pwd.getpwnam(user)
         except KeyError:
-            errors.append(f"ssh.keys: no user {user}")
+            errors.append(f"ssh.keys: no user {user} here (an account removed? take its lines out of ssh.keys)")
             continue
         k = key_fields(rest)
         if k is None:

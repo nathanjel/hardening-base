@@ -677,6 +677,18 @@ class ApplyTest(unittest.TestCase):
         self.assertEqual(dropped[:2], [(ssh.KEYDIR, "system.posix_acl_access"), (ssh.KEYDIR, "system.posix_acl_default")])
         self.assertEqual({p for p, _ in dropped}, {ssh.KEYDIR, mine})
         self.assertEqual(ssh.do_confirm(), 0)
+        # an account removed, its line left in ssh.keys: the message says what to do (B2)
+        keys, real = self.cfg["ssh"]["keys"], ssh.pwd.getpwnam
+
+        def getpwnam(name):                                           # gone, whatever this host has
+            if name == "hb-test-gone-7c1":
+                raise KeyError(name)
+            return real(name)
+        self.cfg["ssh"]["keys"] = keys + ["hb-test-gone-7c1 " + keys[0].split(None, 1)[1]]
+        with mock.patch.object(ssh.pwd, "getpwnam", getpwnam):
+            self.assertIn("ssh.keys: no user hb-test-gone-7c1 here (an account removed? take its lines out of ssh.keys)",
+                          ssh.survey(self.cfg)["errors"])
+        self.cfg["ssh"]["keys"] = keys
         # round 7: the rescue login in ssh.keys too: its kit's key would be written over
         self.cfg["breakglass"]["user"] = ME
         self.assertIn(f"breakglass.user {ME} is in ssh.keys too", " ".join(ssh.survey(self.cfg)["errors"]))
