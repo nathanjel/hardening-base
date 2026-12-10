@@ -594,7 +594,8 @@ gate_and_rule() {
 # aliases, ALL, other tags or wildcards), and only while root alone can change each program it
 # runs, walked as written (links one hop at a time, ACLs refused). A rule for root alone
 # (root, #0, Defaults:root) grants nothing: sudo never asks root (cloud-init writes one).
-ROOT_RULE='^(Defaults:)?(root|#0)[[:space:]]'
+# (root, then a space and no comma: "root , bob" is a list, Codex review 10 Dec)
+ROOT_RULE='^(Defaults:)?(root|#0)[[:space:]]+[^,[:space:]]'
 squash() { tr -s ' \t' '  ' <<< "$1" | sed -E 's/^ //; s/ $//'; }
 chk_nopasswd() {
   local f n a ok hits=() allowed=0 forroot=0 bad=() out text
@@ -699,15 +700,34 @@ fix_llmnr() {
 # journald reads its drop-ins in name order and the last value wins, so a drop-in that
 # sorts after hb's and sets SystemMaxUse too overrules it: that one goes in remove_files.
 journal_text() { printf '# Managed by hb-harden from hb.toml (harden.journal_max_use).\n[Journal]\nSystemMaxUse=%s\n' "$JOURNAL_MAX"; }
-# every file journald reads that sets SystemMaxUse, in the order it reads them: "FILE VALUE".
-# cat-config heads each file with "# PATH", alone on its line: journald.conf's own comments
-# begin "# /etc/ if the original file is shipped in /usr/)...", which no file is
-CAT_CONFIG_FILE='^# /[^[:space:]]+$'
-journal_setters() {
-  systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -v head="$CAT_CONFIG_FILE" '
-    $0 ~ head {f = $2; next}
-    /^[[:space:]]*SystemMaxUse[[:space:]]*=/ {v = $0; sub(/^[^=]*=[[:space:]]*/, "", v); sub(/[[:space:]]+$/, "", v); print f, v}'
+# every file journald reads that sets SystemMaxUse, in the order it reads them: "FILE<tab>VALUE";
+# with "files", the files. cat-config prints each file whole, a line for each of its lines, under
+# a "# PATH" head, with a blank line before each head but the first. A comment can look like a
+# head (journald.conf's own "# /etc/ if the original file ...", or one naming a drop-in, hb's
+# too), so heads are found by place: each file's line count says where the next one is (Codex
+# review 10 Dec). Lines before the first head ("main configuration file ... not found") are
+# passed over; out of step (a file changed while it was read), the walk stops.
+journald_config() {
+  local -a lines; local text i=0 j n f re='^[[:space:]]*SystemMaxUse[[:space:]]*=[[:space:]]*(.*[^[:space:]])?[[:space:]]*$'
+  text="$(systemd-analyze cat-config systemd/journald.conf 2>/dev/null)" || true
+  mapfile -t lines <<< "$text"
+  while (( i < ${#lines[@]} )) && [[ ${lines[i]} != "# /"* ]]; do i=$((i + 1)); done
+  while (( i < ${#lines[@]} )); do
+    f=${lines[i]#"# "}
+    [[ ${lines[i]} == "# /"* && -e $f ]] || return 0
+    n=$(wc -l < "$f" 2>/dev/null) || return 0
+    [ -n "$(tail -c1 "$f" 2>/dev/null)" ] && n=$((n + 1))         # a last line without its newline
+    if [ "${1:-}" = files ]; then
+      printf '%s\n' "$f"
+    else
+      for ((j = i + 1; j <= i + n && j < ${#lines[@]}; j++)); do
+        if [[ ${lines[j]} =~ $re ]]; then printf '%s\t%s\n' "$f" "${BASH_REMATCH[1]}"; fi
+      done
+    fi
+    i=$((i + n + 2))                                              # its lines, and the blank line
+  done
 }
+journal_setters() { journald_config; }
 # listed_for_removal FILE — FILE, or a folder it's in, is in harden.remove_files
 listed_for_removal() { local r; for r in "${REMOVE_FILES[@]}"; do [[ $1 == "$r" || $1 == "$r"/* ]] && return 0; done; return 1; }
 # the latest change (ns since the epoch, ctime, which no one can set back) to what journald reads
@@ -718,7 +738,7 @@ journal_changed_ns() {
   local f paths=("${JOURNALD_DROPIN%/*}" /etc/systemd/journald.conf.d /run/systemd/journald.conf.d
                  /usr/local/lib/systemd/journald.conf.d /usr/lib/systemd/journald.conf.d
                  /etc/systemd /usr/local/lib/systemd /usr/lib/systemd "$JOURNALD_REMOVED")
-  while read -r f; do paths+=("$f"); done < <(systemd-analyze cat-config systemd/journald.conf 2>/dev/null | awk -v head="$CAT_CONFIG_FILE" '$0 ~ head {print $2}')
+  while IFS= read -r f; do paths+=("$f"); done < <(journald_config files)
   stat -c %.9Z "${paths[@]}" 2>/dev/null | tr -d . | sort -n | tail -1
 }
 # when the running journald was started (ns since the epoch; 0 when systemd can't say). It reads
@@ -732,7 +752,7 @@ chk_journal() {
   [ -z "$JOURNAL_MAX" ] && { echo "not managed"; return 0; }
   [[ $JOURNAL_MAX =~ ^[0-9]+(\.[0-9]+)?[KMGT]$ ]] || { echo "harden.journal_max_use must be a size such as 500M or 2G"; return 2; }
   local LC_ALL=C f v last="" lastv="(journald's default)" mine="${JOURNALD_DROPIN##*/}" later=()   # systemd sorts bytewise
-  while read -r f v; do
+  while IFS=$'\t' read -r f v; do
     last=$f lastv=$v
     [[ $f == */journald.conf.d/* && $f != "$JOURNALD_DROPIN" ]] || continue
     [[ "${f##*/}" > "$mine" ]] && ! listed_for_removal "$f" && later+=("$f")

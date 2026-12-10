@@ -37,9 +37,13 @@ exit 0
 # and one standing in for /run/systemd/journald.conf.d) in the order of their names
 ANALYZE = """#!/bin/sh
 [ "$*" = "cat-config systemd/journald.conf" ] || exit 1
-printf '# /etc/systemd/journald.conf\\n# {d}/etc/ if the original file is shipped in /usr/), or by creating\\n[Journal]\\n#SystemMaxUse=\\n'
-for f in {journald}/*.conf {d}/run/journald.conf.d/*.conf; do [ -f "$f" ] && echo "${{f##*/}} $f"; done | LC_ALL=C sort |
-  while read -r name f; do printf '\\n# %s\\n' "$f"; cat "$f"; done
+# a line for each line of a file, its last too when it has no newline (systemd reads it line by line)
+# no journald.conf: a note in its place, and no blank line before the first drop-in (systemd 259)
+if [ -e "{d}/journald.conf" ]; then printf '# %s\\n' "{d}/journald.conf"; awk 1 "{d}/journald.conf"; sep='\\n'
+else echo "# Main configuration file systemd/journald.conf not found"; sep=; fi
+tab="$(printf '\\t')"
+for f in {journald}/*.conf {d}/run/journald.conf.d/*.conf; do [ -f "$f" ] && printf '%s\\t%s\\n' "${{f##*/}}" "$f"; done | LC_ALL=C sort |
+  while IFS="$tab" read -r name f; do printf "$sep# %s\\n" "$f"; sep='\\n'; awk 1 "$f"; done
 """
 JOURNALCTL = """#!/bin/sh
 echo "Archived and active journals take up 514.6M in the file system."
@@ -75,6 +79,8 @@ class HardenTest(unittest.TestCase):
         with open(f"{d}/sudoers", "w") as f:
             f.write("root ALL=(ALL) ALL\n#includedir /etc/sudoers.d\n")
         self.toml = f"{d}/hb.toml"
+        with open(f"{d}/journald.conf", "w") as f:            # the distribution's, its own comment included
+            f.write(f"# {d}/etc/ if the original file is shipped in /usr/), or by creating\n[Journal]\n#SystemMaxUse=\n")
         self.dropin = f"{self.sshd}/10-hb-harden.conf"
         self.ours = f"{self.journald}/90-hb.conf"
 
@@ -168,6 +174,44 @@ class HardenTest(unittest.TestCase):
         self.assertIn("ok    journal        SystemMaxUse=2G (the journal now takes 514.6M)", self.line("journal"))
         self.assertEqual(self.tool("check").returncode, 0)
 
+    def test_a_comment_naming_another_file_is_no_head(self):
+        # Codex review 10 Dec, rounds 2-3: "# /etc/os-release" in journald.conf before a setting there;
+        # one naming a real drop-in; a later drop-in whose comment names hb's own, then overrides it
+        other = f"{self.d}/os-release"
+        open(other, "w").close()
+        self.config('journal_max_use = "2G"')
+        with open(f"{self.d}/journald.conf", "a") as f:
+            f.write(f"# {other}\nSystemMaxUse=300M\n")
+        self.assertIn(f"SystemMaxUse=300M ({self.d}/journald.conf) → 2G", self.line("journal"))
+        drop = f"{self.journald}/10-other.conf"
+        self.write(drop, "[Journal]")                                 # no newline at its end
+        with open(f"{self.d}/journald.conf", "w") as f:
+            f.write(f"[Journal]\n# {drop}\nSystemMaxUse=300M\n")
+        self.assertIn(f"SystemMaxUse=300M ({self.d}/journald.conf) → 2G", self.line("journal"))
+        os.unlink(f"{self.d}/journald.conf")
+        open(f"{self.d}/journald.conf", "w").close()
+        r = self.tool("apply", "--yes")                                 # hb's 90-hb.conf: 2G
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.write(f"{self.journald}/95-later.conf", f"[Journal]\n# {self.ours}\nSystemMaxUse=300M\n")
+        self.assertIn(f"{self.journald}/95-later.conf sets SystemMaxUse after hb's 90-hb.conf, so it would win",
+                      self.line("journal"))
+
+    def test_no_journald_conf_at_all(self):
+        os.unlink(f"{self.d}/journald.conf")
+        self.config('journal_max_use = "2G"')
+        self.write(f"{self.journald}/10-other.conf", "[Journal]\nSystemMaxUse=300M\n")
+        self.assertIn(f"SystemMaxUse=300M ({self.journald}/10-other.conf) → 2G", self.line("journal"))
+
+    def test_a_drop_in_whose_name_has_a_space_is_read(self):
+        # Codex review 10 Dec: the head "# .../99-local limits.conf" wasn't one, so its setting went
+        # to the file before it, hb's own
+        self.config('journal_max_use = "2G"')
+        self.tool("apply", "--yes")
+        later = f"{self.journald}/99-local limits.conf"
+        self.write(later, "[Journal]\nSystemMaxUse=10G\n")
+        self.assertIn(f"{later} sets SystemMaxUse after hb's 90-hb.conf, so it would win", self.line("journal"))
+        self.assertEqual(self.tool("check").returncode, 2)
+
     def test_a_drop_in_read_after_ours_has_to_go(self):
         size = f"{self.journald}/size.conf"                   # sorts after 90-hb.conf, so it would win
         self.write(size, "[Journal]\nSystemMaxUse=500M\n")
@@ -215,6 +259,10 @@ class HardenTest(unittest.TestCase):
         open(f"{self.d}/etc/mime.types", "w").close()                       # after journald started
         self.assertEqual(self.tool("check").returncode, 0, self.line("journal"))
         self.assertIn("SystemMaxUse=2G", self.line("journal"))
+        os.unlink(self.ours)                                                 # set in journald.conf, after that comment
+        with open(f"{self.d}/journald.conf", "a") as f:
+            f.write("SystemMaxUse=300M\n")
+        self.assertIn(f"SystemMaxUse=300M ({self.d}/journald.conf) → 2G", self.line("journal"))
 
     def test_a_change_in_the_same_second_counts(self):
         self.config('journal_max_use = "2G"')
@@ -1072,7 +1120,8 @@ class NopasswdTest(Accounts):
                 self.assertEqual(self.line("nopasswd"), "ok    nopasswd       no NOPASSWD rules beyond files listed for "
                                                         "removal; 1 for root alone, whom sudo never asks")
         for text in ("root,bob ALL=(ALL) NOPASSWD: ALL", "rootkit ALL=(ALL) NOPASSWD: ALL", "Defaults:root,bob !authenticate",
-                     "#00 ALL=(ALL) NOPASSWD: ALL"):
+                     "#00 ALL=(ALL) NOPASSWD: ALL", "root , bob ALL=(ALL) NOPASSWD: ALL",     # Codex 10 Dec: visudo reads
+                     "Defaults:root , bob !authenticate"):                                  # a list there too
             with self.subTest(text):                                       # someone else too: still theirs to review
                 self.write(f"{self.sudoers_d}/90-cloud-init-users", text + "\n")
                 self.assertIn(f"rules that skip the password: {self.sudoers_d}/90-cloud-init-users: {text}",
