@@ -1,0 +1,1327 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hb.toml builder · hardening-base</title>
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --ink: #1d2330; --muted: #5d6778; --line: #dfe3ea;
+  --accent: #2459d6; --accent-soft: #e7eefc; --set: #1f7a4d; --set-soft: #e3f4eb;
+  --warn: #9a5b00; --warn-soft: #fff3dc; --fail: #b3261e; --fail-soft: #fde7e5; --hint: #4a5a75; --hint-soft: #eef1f6;
+  --code-bg: #f1f3f6; --radius: 8px;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12151b; --panel: #1a1f27; --ink: #e5e9f0; --muted: #9aa4b5; --line: #2c3340;
+    --accent: #7aa2ff; --accent-soft: #1e2a45; --set: #5fd39a; --set-soft: #173326;
+    --warn: #f2b45a; --warn-soft: #3a2c12; --fail: #ff8a80; --fail-soft: #3d1c1a; --hint: #aab6cc; --hint-soft: #222a36;
+    --code-bg: #232a35;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); }
+body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+code, pre, textarea, input, select { font-family: var(--mono); font-size: 13px; }
+a { color: var(--accent); }
+button { font: inherit; font-size: 13px; cursor: pointer; border: 1px solid var(--line); background: var(--panel);
+  color: var(--ink); border-radius: 6px; padding: 5px 10px; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.link { border: none; background: none; color: var(--accent); padding: 0 2px; }
+header.top { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; padding: 14px 20px;
+  border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 5; }
+header.top h1 { font-size: 18px; margin: 0; }
+header.top h1 small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+header.top .lede { color: var(--muted); font-size: 13px; flex: 1 1 320px; margin: 0; }
+header.top .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.layout { display: grid; grid-template-columns: 230px minmax(0, 1fr) minmax(0, 0.85fr); gap: 0; align-items: start; }
+nav.sections { position: sticky; top: 62px; max-height: calc(100vh - 62px); overflow: auto; padding: 14px 10px 30px 16px;
+  border-right: 1px solid var(--line); }
+nav.sections input[type=search] { width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--panel); color: var(--ink); margin-bottom: 10px; font-family: inherit; }
+nav.sections h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 14px 0 4px; }
+nav.sections a { display: flex; justify-content: space-between; gap: 6px; padding: 3px 8px; border-radius: 6px;
+  text-decoration: none; color: var(--ink); font-size: 14px; }
+nav.sections a:hover { background: var(--accent-soft); }
+nav.sections a .count { font-size: 11px; color: var(--set); background: var(--set-soft); border-radius: 9px; padding: 0 6px; }
+nav.sections a .count.bad { color: var(--fail); background: var(--fail-soft); }
+nav.sections a .count.meh { color: var(--warn); background: var(--warn-soft); }
+nav.sections a.hidden { display: none; }
+main { padding: 16px 20px 60px; min-width: 0; }
+details.section { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 12px; }
+details.section > summary { cursor: pointer; padding: 10px 14px; display: flex; align-items: baseline; gap: 10px; list-style: none; }
+details.section > summary::-webkit-details-marker { display: none; }
+details.section > summary::before { content: "▸"; color: var(--muted); width: 10px; }
+details.section[open] > summary::before { content: "▾"; }
+details.section > summary h2 { font-size: 16px; margin: 0; }
+details.section > summary code { color: var(--muted); }
+details.section > summary .state { margin-left: auto; font-size: 12px; color: var(--muted); }
+details.section .body { padding: 0 16px 12px 16px; }
+details.section .intro { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
+.field { padding: 10px 0; border-top: 1px solid var(--line); }
+.field.hidden { display: none; }
+.field-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.field-head label code { font-weight: 600; font-size: 14px; }
+.field-head .default { color: var(--muted); font-size: 12px; font-family: var(--mono); overflow-wrap: anywhere; }
+.badge { font-size: 11px; border-radius: 9px; padding: 0 7px; }
+.badge.set { color: var(--set); background: var(--set-soft); }
+.field:not(.is-set) .badge.set, .field:not(.is-set) .reset { display: none; }
+.field .note { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
+.field input[type=text], .field input[type=number], .field textarea, .field select, .item input[type=text],
+.item textarea, .item select, .item input[type=number] {
+  width: 100%; margin-top: 6px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--ink); }
+.field textarea, .item textarea { min-height: 64px; resize: vertical; }
+.field.is-set input, .field.is-set textarea, .field.is-set select { background: var(--panel); border-color: var(--set); }
+.field.has-fail input, .field.has-fail textarea, .field.has-fail select { border-color: var(--fail); }
+.field.has-warn input, .field.has-warn textarea, .field.has-warn select { border-color: var(--warn); }
+.field .msgs { margin: 4px 0 0; padding: 0; list-style: none; font-size: 13px; }
+.msg-fail { color: var(--fail); } .msg-warn { color: var(--warn); } .msg-hint { color: var(--hint); }
+.choices { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 6px; font-size: 13px; }
+.choices label { display: inline-flex; gap: 5px; align-items: center; font-family: var(--mono); }
+.items { margin-top: 8px; display: grid; gap: 10px; }
+.item { border: 1px dashed var(--line); border-radius: var(--radius); padding: 8px 12px 10px; }
+.item-head { display: flex; align-items: center; gap: 8px; }
+.item-head strong { font-family: var(--mono); font-size: 13px; }
+.item-head button { margin-left: auto; }
+.item .sub { margin-top: 6px; }
+.item .sub label { font-family: var(--mono); font-size: 12px; font-weight: 600; }
+.item .sub .note { color: var(--muted); font-size: 12px; margin: 2px 0 0; }
+.row { display: flex; gap: 6px; margin-top: 8px; align-items: center; flex-wrap: wrap; }
+.row input[type=text] { width: auto; flex: 0 1 220px; margin: 0; }
+.extra { margin-top: 10px; padding: 8px 12px; border-radius: var(--radius); background: var(--warn-soft); font-size: 13px; }
+.extra code { word-break: break-all; }
+aside { position: sticky; top: 62px; max-height: calc(100vh - 62px); overflow: auto; padding: 16px 20px 40px 0; min-width: 0; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 12px; }
+.card h2 { font-size: 14px; margin: 0 0 8px; display: flex; gap: 8px; align-items: center; }
+.card h2 .spacer { flex: 1; }
+.verdict { font-family: var(--mono); font-size: 13px; padding: 6px 10px; border-radius: 6px; margin: 0 0 8px; overflow-wrap: anywhere; }
+.verdict.ok { background: var(--set-soft); color: var(--set); }
+.verdict.warn { background: var(--warn-soft); color: var(--warn); }
+.verdict.fail { background: var(--fail-soft); color: var(--fail); }
+ul.problems { list-style: none; margin: 0; padding: 0; font-size: 13px; max-height: 32vh; overflow: auto; }
+ul.problems li { padding: 4px 0; border-top: 1px solid var(--line); cursor: pointer; }
+ul.problems li:first-child { border-top: none; }
+ul.problems li .lvl { font-family: var(--mono); font-size: 11px; text-transform: uppercase; margin-right: 6px; }
+ul.problems li code { font-weight: 600; }
+.tabs { display: flex; gap: 4px; margin-bottom: 8px; }
+.tabs button[aria-selected=true] { background: var(--accent-soft); border-color: var(--accent); }
+pre.output { margin: 0; padding: 10px 12px; background: var(--code-bg); border-radius: 6px; overflow: auto; max-height: 60vh;
+  white-space: pre; font-size: 12.5px; line-height: 1.45; }
+textarea.import { width: 100%; min-height: 40vh; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--code-bg); color: var(--ink); }
+.muted { color: var(--muted); font-size: 13px; }
+.flash { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 6px; transition: outline-color 1s; }
+@media (max-width: 1200px) {
+  .layout { grid-template-columns: 210px minmax(0, 1fr); }
+  aside { grid-column: 1 / -1; position: static; max-height: none; padding: 0 20px 40px; }
+}
+@media (max-width: 760px) {
+  .layout { grid-template-columns: minmax(0, 1fr); }
+  nav.sections { position: static; max-height: none; border-right: none; border-bottom: 1px solid var(--line); }
+  header.top { position: static; }
+}
+</style>
+</head>
+<body>
+<header class="top">
+  <h1>hb.toml builder <small>hardening-base</small></h1>
+  <p class="lede">Fill in <code>hb.toml</code> section by section, or paste your own to check it and edit it here.
+    Settings you leave alone keep hb's defaults, which change nothing. Nothing leaves this page.</p>
+  <div class="actions">
+    <button id="act-import" type="button">Paste or open…</button>
+    <button id="act-copy" type="button">Copy</button>
+    <button id="act-download" class="primary" type="button">Download hb.toml</button>
+    <button id="act-clear" type="button">Start over</button>
+  </div>
+</header>
+<div class="layout">
+  <nav class="sections" aria-label="Sections">
+    <input type="search" id="filter" placeholder="Find a setting…" aria-label="Find a setting">
+    <div id="nav"></div>
+  </nav>
+  <main id="form" aria-label="Settings"></main>
+  <aside>
+    <div class="card">
+      <h2>Check</h2>
+      <p id="verdict" class="verdict ok"></p>
+      <ul id="problems" class="problems"></ul>
+      <p class="muted" style="margin:8px 0 0">The first line is what <code>sudo hb config check</code> would say: a
+        file that doesn't parse, or a setting of the wrong type, fails; an unknown key warns. Hints below it are this
+        page's own: formats, values hb refuses, and settings that need each other. Each tool checks its settings again
+        when it runs.</p>
+    </div>
+    <div class="card">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" id="tab-out" aria-selected="true">hb.toml</button>
+        <button type="button" role="tab" id="tab-in" aria-selected="false">Paste or open</button>
+      </div>
+      <div id="pane-out">
+        <pre class="output" id="output"></pre>
+        <p class="muted">Put it in the checkout as <code>hb.toml</code>, then, from the checkout:
+          <code>sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check &amp;&amp; sudo ./hb install apply</code>.
+          Comments in a pasted file aren't kept.</p>
+      </div>
+      <div id="pane-in" hidden>
+        <textarea class="import" id="import-text" spellcheck="false"
+          placeholder="Paste an hb.toml here, or drop a file on the page."></textarea>
+        <div class="row">
+          <button type="button" class="primary" id="import-read">Read it</button>
+          <label class="muted"><input type="file" id="import-file" accept=".toml,text/plain"> or open a file</label>
+        </div>
+        <p class="muted" id="import-msg"></p>
+      </div>
+    </div>
+  </aside>
+</div>
+
+<script type="application/json" id="hb-schema">{"groups":[{"name":"Install and notices","sections":["install","notify","digest","inventory","disk","snapshot"]},{"name":"Updates","sections":["upgrade","busy"]},{"name":"Backups","sections":["backup","restore","rebuild"]},{"name":"Watchers","sections":["health","certs","secrets","integrity","audit"]},{"name":"Network","sections":["wg","fw","probe"]},{"name":"Access","sections":["harden","totp","ssh","breakglass","fail2ban"]},{"name":"Kubernetes","sections":["k8s","machines"]},{"name":"Extras","sections":["alerts","clean","share","webshell","report","watch"]}],"sections":[{"name":"install","title":"Timers","group":"Install and notices","note":"","keys":[{"key":"timers","type":"list","default":[],"note":"e.g. [\"hb-status\", \"hb-backup\", \"hb-backup-maintain\", \"hb-clean\"]","itemEnum":["hb-audit","hb-backup","hb-backup-maintain","hb-clean","hb-digest","hb-disk","hb-dump","hb-integrity","hb-inventory","hb-machines","hb-restore","hb-secrets","hb-status","hb-upgrade"],"item":"str"}]},{"name":"notify","title":"Texts and the banner","group":"Install and notices","note":"","keys":[{"key":"name","type":"str","default":"","note":"how this box's texts start; empty: its short hostname"},{"key":"sms_command","type":"list","default":[],"note":"argv that gets the text on stdin and exits 0 once queued, e.g. [\"/usr/local/bin/send-sms\", \"<your number>\"]; empty: banner only","item":"argv"},{"key":"sms_fallback","type":"list","default":[],"note":"tried when sms_command fails: a route that doesn't share its failures, e.g. [\"/opt/hb/hooks/sms-supervoip\", \"--to\", \"+48...\", \"--sender\", \"<your sender>\"]","item":"argv"},{"key":"sms_per_day","type":"int","default":5,"note":"at most this many SMS in 24 hours"},{"key":"repeat_hours","type":"int","default":24,"note":"the same alert again only after this long (break-glass logins: each time)"},{"key":"retry_minutes","type":"int","default":60,"note":"keep retrying an SMS that can't go out for this long"}]},{"name":"digest","title":"Morning digest","group":"Install and notices","note":"The morning summary (hb-digest.timer, 06:45). Reminders show in it and in the banner from their date on.","keys":[{"key":"reminders","type":"list","default":[],"note":"\"YYYY-MM-DD text\"","item":"str","itemPattern":"^\\d{4}-\\d{2}-\\d{2}\\s+\\S","itemPatternSays":"\"YYYY-MM-DD text\""}]},{"name":"inventory","title":"State dump and drift","group":"Install and notices","note":"hb inventory writes the state dump before each backup and notes what changed since the one before (hb inventory drift; the digest lists the last 24 hours). A box without hb backup gets the same from hb-inventory.timer (nightly, 05:45): add it to install.timers.","keys":[{"key":"drift_ignore","type":"list","default":[],"note":"regexes, e.g. \"^k8s changed: default/Secret/\" for renewing certificates","item":"str"}]},{"name":"disk","title":"Disk scan","group":"Install and notices","note":"hb disk: the biggest folders, what grew, and big folders nobody touched (hb-disk.timer, Sundays).","keys":[{"key":"show_gb","type":"int","default":2,"note":"folders this big or bigger are listed"},{"key":"stale_roots","type":"list","default":["/home","/root","/srv","/opt","/var/tmp","/var/lib/hb/backup"],"note":"where a big folder nobody has touched is worth a mention","item":"str"},{"key":"stale_days","type":"int","default":30,"note":"no file inside changed for this long"},{"key":"stale_gb","type":"int","default":1,"note":"and this big or bigger count as untouched"},{"key":"stale_ignore","type":"list","default":[],"note":"globs: kept on purpose, e.g. \"/srv/app/recordings\"","item":"str"},{"key":"skip","type":"list","default":[],"note":"folders never walked (hb's snapshots never are)","item":"str"}]},{"name":"snapshot","title":"btrfs snapshots","group":"Install and notices","note":"","keys":[{"key":"dir","type":"str","default":"/.hb-snapshots","note":"where the snapshots live, on the btrfs root filesystem"},{"key":"keep_days","type":"int","default":14,"note":"hb snapshot check warns about older ones. A snapshot keeps everything deleted after it on the same disk: on a busy disk, 1 or 2"}]},{"name":"upgrade","title":"Nightly updates","group":"Updates","note":"Nightly at start (hb-upgrade.timer, add it to install.timers), retried every 30 minutes until window_end while the box is busy: a snapshot, dnf upgrade, then snap refresh and a reboot only when idle. Debian, Ubuntu: unattended-upgrades installs (its own settings choose what), hb looks at what it did and reboots when idle; release, security_only, repos, extra and after are dnf's, and no snapshot is taken. hb upgrade apply moves apt-daily-upgrade.timer to 45 minutes before start (a drop-in), so what it installs is seen, and rebooted for, the same night.","keys":[{"key":"enabled","type":"bool","default":false,"note":"true: the nightly run below; false: only the snaps' hold"},{"key":"start","type":"str","default":"04:30","note":"another start or end: hb install gives the timer those times (a drop-in)","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$","patternSays":"a time, HH:MM"},{"key":"window_end","type":"str","default":"07:00","note":"the same day as start","pattern":"^([01]\\d|2[0-3]):[0-5]\\d$","patternSays":"a time, HH:MM"},{"key":"snaps","type":"list","default":[],"note":"snaps whose auto-refresh is held and done here instead, e.g. [\"microk8s\", \"snapd\", \"core22\"]; with enabled = false only the hold: they refresh when you refresh them","item":"str"},{"key":"refresh_snaps","type":"bool","default":true,"note":"false: the snaps are only held, never refreshed here (you refresh them)"},{"key":"snapshot_days","type":"int","default":3,"note":"how long the pre-upgrade snapshots stay; 0: none (on a busy disk, where they'd hold days of deleted files: the backup is the way back)"},{"key":"force_after_days","type":"int","default":0,"note":"0: never reboot while busy; N: reboot anyway once it has waited N days"},{"key":"release","type":"str","default":"","note":"\"\": the distribution's choice. \"latest\": the newest release, resolved each night and passed as --releasever, never another major version (Amazon Linux 2023 stays on its release otherwise); or one release, e.g. \"2023.12.20261102\""},{"key":"security_only","type":"bool","default":false,"note":"true: security advisories only (dnf upgrade --security)"},{"key":"bug_fixes","type":"bool","default":false,"note":"Debian, Ubuntu: true lets unattended-upgrades take the release's bug fixes (<codename>-updates) too, not only its security updates (hb's own apt.conf.d file)"},{"key":"repos","type":"list","default":[],"note":"only these repositories, e.g. [\"amazonlinux\"]; []: every enabled one","item":"str"},{"key":"after","type":"list","default":[],"struct":{"kind":"inline","fields":[{"key":"unit","type":"str","required":true,"note":"the systemd unit, e.g. sshd"},{"key":"packages","type":"list","required":false,"note":"packages whose change triggers it; empty: every night"},{"key":"test","type":"argv","required":false,"note":"a command that must pass first, e.g. [\"/usr/sbin/sshd\", \"-t\"]"},{"key":"action","type":"str","required":false,"note":"systemctl's verb instead of restart, e.g. \"reload-or-restart\""}]},"note":"One rule per unit: when one of its packages changed (no packages: every night) and the unit was running, its test runs, then systemctl restart (or action). A failing test leaves the unit alone and the step pending: nothing refreshes or reboots until it is done (or hb upgrade forget UNIT). dnf only.","item":"table"},{"key":"extra","type":"list","default":[],"struct":{"kind":"inline","fields":[{"key":"repo","type":"str","required":true,"note":"the repository, e.g. \"copr:copr.fedorainfracloud.org:owner:project\""},{"key":"packages","type":"list","required":true,"note":"the packages that take every update from it (only those installed)"}]},"note":"after it, these packages take every update from their repository (all, not only security ones: one like a COPR publishes no advisories); only these names, and only those installed; e.g. [{ repo = \"copr:copr.fedorainfracloud.org:owner:project\", packages = [\"snapd\", \"snap-confine\", \"snapd-selinux\"] }]. hb machines does the same","item":"table"},{"key":"reboot","type":"str","default":"idle","note":"\"never\": hb never reboots; the check and the digest say one is waiting","enum":["idle","never"]}]},{"name":"busy","title":"Who counts as working","group":"Updates","note":"What busy.d counts as \"someone is working\": hb upgrade waits, and so do disruptive hb k8s steps.","keys":[{"key":"idle_minutes","type":"int","default":60,"note":"typing in any terminal or the web shell within this long"},{"key":"max_load","type":"float","default":2.0,"note":"5-minute load average"},{"key":"processes","type":"list","default":["make","cargo","rustc","cc1","cc1plus","go","gradle","mvn","npm","pytest","buildkitd","dnf","rpm"],"note":"a running one of these: busy (a build, a package tool)","item":"str"},{"key":"ports","type":"list","default":[],"note":"local TCP ports: busy while a client is connected to one, e.g. [1234] for a build server (drop its process from processes, or the box is always busy)","item":"int"}]},{"name":"backup","title":"Backups and database dumps","group":"Backups","note":"","keys":[{"key":"repo","type":"str","default":"","note":"e.g. \"/mnt/backup/restic\"; nothing runs while empty. Or S3: \"s3:https://s3.<region>.amazonaws.com/<bucket>/hb\", with the credentials restic finds itself (on EC2: the instance role)"},{"key":"elsewhere","type":"str","default":"","note":"with repo empty: what backs this box's disk up instead, e.g. \"the provider's nightly backups\". hb backup's check names it, and hb dump's counts the dumps as backed up with the disk (make the provider's backup come after the dumps: hb-dump.timer, 03:30)"},{"key":"password_file","type":"str","default":"/etc/hb/secrets/restic-password","note":"created by hb backup init"},{"key":"require_mount","type":"str","default":"","note":"e.g. \"/mnt/backup\": refuse to run unless this is mounted"},{"key":"paths","type":"list","default":[],"note":"e.g. [\"/etc\", \"/root\", \"/home\", \"/usr/local\", \"/var/lib/hb\"]","item":"str"},{"key":"exclude","type":"list","default":[],"note":"restic patterns, e.g. [\"/home/*/.cache\", \"node_modules\"]","item":"str"},{"key":"exclude_if_present","type":"list","default":[".hb-nobackup"],"note":"skip the contents of folders holding this file","item":"str"},{"key":"keep_daily","type":"int","default":7,"note":"snapshots kept: the last one of each of this many days,"},{"key":"keep_weekly","type":"int","default":5,"note":"of this many weeks,"},{"key":"keep_monthly","type":"int","default":12,"note":"and of this many months (restic forget --keep-*)"},{"key":"warn_hours","type":"int","default":26,"note":"warn when the last good backup is older"},{"key":"fail_hours","type":"int","default":50,"note":"fail (SMS) when it is older: two nights missed"},{"key":"repo_warn_pct","type":"int","default":80,"note":"a repository that is a folder (a disk, a share): warn when its disk is this full"},{"key":"repo_fail_pct","type":"int","default":95,"note":"fail when this full: the next backup may not fit"},{"key":"read_data_percent","type":"int","default":10,"note":"share of the data read back in the first week of each month"},{"key":"restic_version","type":"str","default":"","note":"\"\": the restic on PATH (dnf install restic). A version such as \"0.19.1\": hb install puts restic's own release at /usr/local/bin/restic (where the distribution has none, as on Amazon Linux 2023), and hb backup runs only that","pattern":"^(\\d+\\.\\d+\\.\\d+)?$","patternSays":"a version such as 0.19.1"},{"key":"restic_sha256","type":"str","default":"","note":"SHA-256 of restic_<version>_linux_<amd64|arm64>.bz2, from the release's SHA256SUMS (check its signature: restic's install docs)","pattern":"^([0-9a-f]{64})?$","patternSays":"64 hex digits"},{"key":"dumps","type":"list","default":[],"struct":{"kind":"tables","fields":[{"key":"images","type":"list","required":true,"note":"the images whose containers are dumped, by their own name: \"postgres\" matches postgres:17 and localhost:32000/postgres@sha256:..., not postgres-exporter"},{"key":"command","type":"argv","required":true,"note":"what runs in the container; its output is the dump, exit 0 means good. With each, it gets each database's name as its last argument"},{"key":"each","type":"argv","required":false,"note":"what lists the databases to dump, one name a line"},{"key":"suffix","type":"str","required":false,"note":"the file's ending, \".sql\" unless set"}]},"note":"hb dump: databases dumped before each backup, by their own tools (rules: see the end of [backup]; list /var/lib/hb in paths)","item":"table"},{"key":"dumps_auto","type":"list","default":[],"note":"hb dump: [\"postgres\", \"mysql\", \"redis\"]: every one hb finds, dumped by its own rules: the box's own servers (Postgres as its own account, MySQL and MariaDB as root by its socket login or /root/.my.cnf, Redis and Valkey by the requirepass in their config), and containers from the official images (by their POSTGRES_PASSWORD, MARIADB_ROOT_PASSWORD or MYSQL_ROOT_PASSWORD, REDIS_PASSWORD), in docker, podman or the cluster. hb dump help says more","itemEnum":["postgres","mysql","redis"],"item":"str"},{"key":"dumps_ignore","type":"list","default":[],"note":"hb dump: databases that need no dump (a cache: [\"redis\"]): images, or a server on the box (postgres, mariadb, mysql, redis, valkey). A database nothing dumps and this doesn't name makes the check warn: a server on the box, or a container from a database's image (postgres, mysql, mongo, ...)","item":"str"},{"key":"dumps_max_mb","type":"int","default":10240,"note":"all of one run's dumps together; a dump also stops before the disk has under 10% free (a stopped dump has failed)"}]},{"name":"restore","title":"Restore drill","group":"Backups","note":"hb restore drill (quarterly, hb-restore.timer): random files from the newest snapshot, restored and compared byte for byte with the live ones that haven't changed since.","keys":[{"key":"sample_files","type":"int","default":200,"note":"random files each drill restores and compares"},{"key":"max_file_mb","type":"int","default":200,"note":"bigger files aren't picked"},{"key":"must_have","type":"list","default":["/etc/hb/hb.toml","/var/lib/hb/state"],"note":"the drill fails if a snapshot lacks one","item":"str"},{"key":"drill_days","type":"int","default":92,"note":"the check warns a week after this"},{"key":"dumps","type":"list","default":[],"note":"Postgres dumps (as hb dump status names them) the drill also loads into a throwaway Postgres from their own image, roles first, and counts the tables and rows of; e.g. [\"shop/postgres-0/postgres/orders.sql\"]. It runs as a pod in namespace hb-restore-drill (Pod Security restricted, no traffic in or out), deleted afterwards. Every drill is kept in /var/lib/hb/restore/drills.jsonl","item":"str"}]},{"name":"rebuild","title":"Rebuild","group":"Backups","note":"hb rebuild sets up a fresh box from the newest snapshot; it only ever adds what's missing.","keys":[{"key":"files","type":"list","default":["/etc/yum.repos.d/*.repo","/etc/pki/rpm-gpg/*","/etc/docker/daemon.json","/usr/local/bin/*","/usr/local/sbin/*"],"note":"copied from the snapshot where the box has none (repositories, their keys, ...)","item":"str"},{"key":"data","type":"list","default":[],"note":"empty: backup.paths without /etc, /usr/local and hb's own state","item":"str"},{"key":"skip_namespaces","type":"list","default":["kube-system","kube-public","kube-node-lease","ingress","cert-manager","container-registry","metallb-system","observability"],"note":"microk8s' own","item":"str"}]},{"name":"health","title":"Health","group":"Watchers","note":"","keys":[{"key":"containers","type":"list","default":[],"note":"docker containers that must be running","item":"str"},{"key":"urls","type":"list","default":[],"note":"sites that must answer over verified TLS (status < 500)","item":"str"},{"key":"mounts","type":"list","default":[],"note":"mount points that must be mounted","item":"str"},{"key":"registry","type":"str","default":"","note":"e.g. \"http://localhost:32000/v2/\""},{"key":"asterisk_container","type":"str","default":"","note":"checks trunk registrations; busy.d checks calls"},{"key":"disk_warn_pct","type":"int","default":80,"note":"a filesystem this full warns"},{"key":"disk_fail_pct","type":"int","default":90,"note":"this full fails"},{"key":"reboot_fail_days","type":"int","default":7,"note":"a newer kernel waiting this long counts as a failure"},{"key":"cert_warn_days","type":"int","default":14,"note":"warn when a site's certificate expires sooner"},{"key":"nvme_wear_warn_pct","type":"int","default":80,"note":"warn when an NVMe drive reports this much wear"},{"key":"pod_grace_minutes","type":"int","default":15,"note":"a pod or node not Ready counts as down only after this long (a deploy, a move, a machine's reboot); a Job's pods are judged by the Job"},{"key":"units_ignore","type":"list","default":[],"note":"globs: systemd units known to fail, not counted, e.g. [\"cloud-init-main.service\"] (a failed unit warns until it runs well again; hb's own, hb-*, have their checks)","item":"str"},{"key":"listings_allowed","type":"list","default":["/usr/share/apache2/icons","/usr/share/httpd/icons","/home/*/public_html"],"note":"globs: folders, locations or config files a web server is meant to list (Apache's Options Indexes, nginx's autoindex on: the rest warns)","item":"str"},{"key":"release_warn_days","type":"int","default":90,"note":"warn this long before the release's end of support (it fails after)"},{"key":"obsolete_allowed","type":"list","default":[],"note":"globs: installed packages no repository has any more, kept on purpose","item":"str"},{"key":"mac","type":"str","default":"enforcing","note":"SELinux or AppArmor at least this: \"enforcing\", \"permissive\" or \"off\" (a box that runs with it off or permissive on purpose says so here)","enum":["enforcing","permissive","off"]}]},{"name":"certs","title":"Certificates and CRLs","group":"Watchers","note":"hb certs: certificates and revocation lists that run out (hb certs status). Nothing here: not managed.","keys":[{"key":"files","type":"list","default":[],"note":"globs of certificate files, PEM or DER; every certificate in them counts, e.g. [\"/etc/letsencrypt/live/*/cert.pem\", \"/etc/pki/my-ca/certs/ca.crt\"]","item":"str"},{"key":"crls","type":"list","default":[],"note":"CRLs, files or http(s) URLs, e.g. [\"http://crl.example.com/ca.crl\"]","item":"str"},{"key":"warn_days","type":"int","default":21,"note":"a certificate that runs out within this many days warns"},{"key":"fail_days","type":"int","default":7,"note":"within this many (or already) fails"},{"key":"crl_warn_days","type":"int","default":3,"note":"less than this to a CRL's next update warns; less than a day fails"},{"key":"crl_max_age_hours","type":"int","default":0,"note":"a CRL signed longer ago than this warns (whatever signs it stopped); 0: off"},{"key":"cert_manager","type":"bool","default":false,"note":"cert-manager's Certificates in the cluster (microk8s): not Ready, or expiring"}]},{"name":"secrets","title":"Readable secrets","group":"Watchers","note":"hb secrets: private keys, passwords and tokens someone besides their owner can read (nightly, hb-secrets.timer; hb secrets shows the last scan). It never changes a file.","keys":[{"key":"enabled","type":"bool","default":false,"note":"true: the nightly scan (add hb-secrets to install.timers)"},{"key":"paths","type":"list","default":["/etc","/opt","/srv","/root","/home","/var","/usr/local","/tmp","/mnt","/media"],"note":"walked, each on its own filesystem (other mounts only when listed)","item":"str"},{"key":"skip","type":"list","default":["/var/lib/containerd","/var/lib/docker","/var/lib/containers","/var/lib/snapd","/var/snap","/var/cache","/var/log","/var/lib/rpm","/var/lib/dpkg","/var/lib/apt","/var/lib/dnf","/var/lib/kubelet"],"note":"never walked (big, and no one's secrets); a path listed in paths is walked even so","item":"str"},{"key":"allow","type":"list","default":[],"note":"globs: files meant to be readable by others (shown, not counted)","item":"str"},{"key":"names","type":"list","default":[],"note":"more file names that are secrets, e.g. [\"*.token\"]","item":"str"},{"key":"markers","type":"list","default":[],"note":"more content that is a secret (regular expressions)","item":"str"},{"key":"groups","type":"str","default":"note","note":"\"warn\": a secret its group (with other members) or an ACL entry can read warns","enum":["note","warn"]},{"key":"max_kb","type":"int","default":64,"note":"files up to this size are read for their content"},{"key":"archive_mb","type":"int","default":50,"note":"tar, tgz, zip up to this size have their members looked at"}]},{"name":"integrity","title":"Package integrity","group":"Watchers","note":"hb integrity: every installed program and library checked against its package (rpm -Va, or dpkg --verify), nightly (hb-integrity.timer, 02:30). A changed one fails, a missing one warns. So does anything in /etc, /usr, /boot (and /, /var, /root themselves) that someone besides root could change.","keys":[{"key":"enabled","type":"bool","default":false,"note":"true: the nightly check (add hb-integrity to install.timers)"},{"key":"allow","type":"list","default":["/boot/efi","/boot/efi/*"],"note":"globs: files known to differ (the EFI partition is vfat: no modes), and config files left by an upgrade known to stay (/etc/x.dpkg-dist, .rpmnew, ...)","item":"str"},{"key":"config_files","type":"bool","default":false,"note":"true: changed config files count too (hb inventory notes them already)"},{"key":"sums","type":"list","default":[],"note":"SHA-256 lists for programs no package has, e.g. [\"/etc/app/bin.sha256\"], as `sha256sum /opt/app/bin/*` writes them: each file must match, every file in those folders be listed, and the lists and folders be root's alone","item":"str"},{"key":"system_allow","type":"list","default":[],"note":"globs: files and folders in system folders known to be someone else's or open to a group (what distributions ship that way passes as shipped)","item":"str"},{"key":"web_writable_allowed","type":"list","default":[],"note":"globs: folders a web server serves AND writes on purpose (a folder covers what's in it), e.g. [\"/var/www/site/cache\", \"/var/www/site/wp-content/uploads\"]; the rest of what it serves must be safe from its own account (Apache, nginx, PHP-FPM)","item":"str"}]},{"name":"audit","title":"Audit evidence","group":"Watchers","note":"hb audit: evidence for an auditor. Every 6 hours (hb-audit.timer) it notes the day's facts (logins, sudo, refused access, bans, boots, hb's jobs, each check's day); on the 1st it seals last month's report in /var/lib/hb/audit/<YYYY-MM>.md. hb audit report shows this month so far.","keys":[{"key":"enabled","type":"bool","default":false,"note":"true: the notes and the monthly report (add hb-audit to install.timers)"},{"key":"controls","type":"str","default":"iso27001","note":"name ISO/IEC 27001:2022 Annex A controls; \"\" leaves them out","enum":["iso27001",""]},{"key":"keep_days","type":"int","default":400,"note":"day records kept"},{"key":"title","type":"str","default":"","note":"the report's heading; empty: the host name"}]},{"name":"wg","title":"WireGuard","group":"Network","note":"","keys":[{"key":"interface","type":"str","default":"wg0","note":"the interface's name"},{"key":"address","type":"str","default":"","note":"the server's tunnel address, e.g. \"10.77.0.1/24\"; empty: not managed","pattern":"^([0-9A-Fa-f:.]+/\\d{1,3})?$","patternSays":"an address with its prefix, e.g. 10.77.0.1/24"},{"key":"port","type":"int","default":51820,"note":"the UDP port your PCs connect to"},{"key":"endpoint","type":"str","default":"","note":"the name your PCs dial, e.g. \"vpn.example.com\""},{"key":"peers","type":"list","default":[],"note":"\"NAME ADDRESS PUBLIC-KEY\", the key from the PC's WireGuard app, e.g. [\"desk 10.77.0.2 <44 characters ending in =>\"]","item":"str","itemPattern":"^[a-z0-9][a-z0-9-]{0,31}\\s+[0-9A-Fa-f:.]+\\s+[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$","itemPatternSays":"\"NAME ADDRESS PUBLIC-KEY\": a lowercase name, an address without a prefix, a 44-character key"}]},{"name":"fw","title":"Firewall","group":"Network","note":"","keys":[{"key":"revert_minutes","type":"int","default":5,"note":"unconfirmed changes go back after this long"},{"key":"zones","type":"table","default":{},"struct":{"kind":"zones","fields":[{"key":"target","type":"str","required":false,"note":"what happens to what no rule lets in: \"default\", \"ACCEPT\", \"DROP\" or \"%%REJECT%%\""},{"key":"interfaces","type":"list","required":false,"note":"interfaces in the zone, e.g. [\"wg0\"]"},{"key":"sources","type":"list","required":false,"note":"networks in the zone"},{"key":"services","type":"list","required":false,"note":"firewalld services let in, e.g. [\"ssh\", \"https\", \"wireguard\"]"},{"key":"ports","type":"list","required":false,"note":"ports let in, e.g. [\"16443/tcp\"]"},{"key":"rules","type":"list","required":false,"note":"ports let in from one network: \"PORT/PROTO from NETWORK\", e.g. \"5060/udp from 192.0.2.0/27\""},{"key":"forward","type":"bool","required":false,"note":"forwarding between the zone's interfaces"}]},"note":"One table per zone hb fw manages, [fw.zones.NAME]; zones not listed stay as they are. hb fw writes each one whole. sudo hb fw export ZONE prints a zone as it is today, in this form."}]},{"name":"probe","title":"Outside scan","group":"Network","note":"","keys":[{"key":"host","type":"str","default":"","note":"the name to scan from outside"},{"key":"expect_tcp","type":"list","default":[],"note":"e.g. [22, 80, 443]: what should answer","item":"int"}]},{"name":"harden","title":"Host settings and admins","group":"Access","note":"","keys":[{"key":"remove_accounts","type":"list","default":[],"note":"e.g. [\"fedora\"]: the cloud image's default user","item":"str"},{"key":"remove_files","type":"list","default":[],"note":"files or folders, e.g. [\"/etc/sudoers.d/90-cloud-init-users\"]; a sudo file goes only once sudo by code (admins) can take over for whoever runs apply","item":"str"},{"key":"permit_root_login","type":"str","default":"","note":"\"no\" to forbid root over SSH","enum":["no","prohibit-password","forced-commands-only","yes"]},{"key":"sysctl","type":"list","default":[],"note":"\"key = value\"; * matches any one name, e.g. [\"net.ipv4.conf.*.send_redirects = 0\", \"kernel.yama.ptrace_scope = 1\"]","item":"str","itemPattern":"^[A-Za-z0-9_.*/-]+\\s*=\\s*\\S","itemPatternSays":"\"key = value\""},{"key":"llmnr","type":"str","default":"","note":"\"no\" to switch off systemd-resolved's LLMNR responder (5355)","enum":["no","resolve","yes"]},{"key":"x11_forwarding","type":"str","default":"","note":"\"no\" to switch off X11 forwarding over SSH (sshd drop-in, like permit_root_login)","enum":["no","yes"]},{"key":"journal_max_use","type":"str","default":"","note":"e.g. \"2G\": the most the journal keeps on disk (journald's SystemMaxUse); a drop-in read after hb's that sets it too belongs in remove_files","pattern":"^(\\d+[KMGT]?)?$","patternSays":"a size such as 500M or 2G"},{"key":"admins","type":"list","default":[],"note":"e.g. [\"alice\"]: personal admin logins, made with no password; their sudo takes their code (hb totp enrol them; their SSH key goes in ssh.keys)","item":"str"},{"key":"admin_group","type":"str","default":"hb-admins","note":"the admins' group: sudo asks its members for the code, and it has no others"},{"key":"admin_sudo_minutes","type":"int","default":60,"note":"after a code, sudo asks again once this many minutes pass without one (0: always)"},{"key":"admin_sudo_shared","type":"bool","default":true,"note":"true: one code opens sudo for all of the admin's sessions (agents on a shared SSH connection ride on it); false: only in the terminal it was typed in"},{"key":"admin_groups","type":"list","default":[],"note":"groups the admins are put in, e.g. [\"systemd-journal\"] to read the journal","item":"str"},{"key":"admin_not_in","type":"list","default":[],"note":"groups they must never be in, e.g. [\"docker\", \"microk8s\"]: root without sudo","item":"str"},{"key":"admin_shell","type":"str","default":"/bin/bash","note":"the login shell of the admin accounts hb makes"},{"key":"nopasswd_allowed","type":"list","default":[],"note":"NOPASSWD rules accepted as written (spaces don't count), e.g. a service's one helper; only root may be able to change what they run. Any other fails","item":"str"}]},{"name":"totp","title":"Codes","group":"Access","note":"","keys":[{"key":"issuer","type":"str","default":"","note":"the name the authenticator app shows; default: the short host name"}]},{"name":"ssh","title":"SSH","group":"Access","note":"","keys":[{"key":"keys","type":"list","default":[],"note":"\"USER TYPE KEY [COMMENT]\", e.g. \"alice ssh-ed25519 AAAA... alice@laptop\"; empty: hb ssh manages nothing","item":"str","itemPattern":"^[a-z_][a-z0-9_.-]*\\s+(ssh-[a-z0-9-]+|ecdsa-sha2-[a-z0-9-]+|sk-[a-z0-9@.-]+)\\s+[A-Za-z0-9+/=]+(\\s.*)?$","itemPatternSays":"\"USER TYPE KEY [COMMENT]\""},{"key":"codes","type":"bool","default":false,"note":"true: key, then a 6-digit code (hb totp) from the internet"},{"key":"key_only_from","type":"list","default":[],"note":"networks where the key alone is enough, e.g. [\"10.77.0.0/24\"]","item":"str","itemPattern":"^[0-9a-fA-F:.]+(/\\d{1,3})?$","itemPatternSays":"a network, e.g. 10.77.0.0/24"},{"key":"forwarding","type":"bool","default":true,"note":"false: no agent, TCP, X11 or socket forwarding, for a box running code nobody reviewed (a build machine); nobody can then ssh -J through this box"},{"key":"revert_minutes","type":"int","default":5,"note":"an unconfirmed change undoes itself after this"}]},{"name":"breakglass","title":"Break-glass kit","group":"Access","note":"","keys":[{"key":"user","type":"str","default":"","note":"e.g. \"rescue\"; empty: hb breakglass manages nothing"},{"key":"uid","type":"int","default":4700,"note":"a uid no account or container uses"},{"key":"host","type":"str","default":"","note":"the name the kit connects to; default probe.host"},{"key":"note","type":"str","default":"","note":"top of the kit page: where the provider login is kept, who to call","multiline":true},{"key":"test_days","type":"int","default":180,"note":"hb check reminds you when the kit hasn't been used for longer"}]},{"name":"fail2ban","title":"fail2ban","group":"Access","note":"fail2ban's sshd jail (the other jails stay yours); apply installs fail2ban where it's missing. A banned address gets \"Connection refused\", and its open SSH sessions are cut.","keys":[{"key":"enabled","type":"bool","default":false,"note":"true: hb manages the sshd jail; false: apply takes hb's files out again"},{"key":"maxretry","type":"int","default":5,"note":"this many failures within findtime_minutes ban the address"},{"key":"findtime_minutes","type":"int","default":10,"note":"the window maxretry counts failures in"},{"key":"bantime_minutes","type":"int","default":60,"note":"how long a ban lasts"},{"key":"mode","type":"str","default":"aggressive","note":"the sshd filter's mode: normal, ddos, extra or aggressive","enum":["normal","ddos","extra","aggressive"]},{"key":"known_days","type":"int","default":1,"note":"an address that logged in this recently is never banned (0: off)"},{"key":"notify_days","type":"int","default":30,"note":"an SMS when the jail bans an address that logged in this recently (0: off)"},{"key":"ignoreip","type":"list","default":[],"note":"never banned: fixed addresses or networks, e.g. [\"203.0.113.0/24\"]","item":"str","itemPattern":"^[0-9a-fA-F:.]+(/\\d{1,3})?$","itemPatternSays":"an address or network"}]},{"name":"k8s","title":"microk8s","group":"Kubernetes","note":"","keys":[{"key":"flavour","type":"str","default":"microk8s","note":"the only one supported","enum":["microk8s"]},{"key":"nodeport_addresses","type":"list","default":[],"note":"e.g. [\"127.0.0.0/8\"]: NodePorts on localhost only","item":"str"},{"key":"token_off_namespaces","type":"list","default":[],"note":"namespaces whose pods never call the Kubernetes API","item":"str"},{"key":"freeze_certs","type":"bool","default":false,"note":"true: microk8s stops reissuing its API certificate (and restarting every container) whenever the host gains an address"},{"key":"cluster_agent_bind","type":"str","default":"","note":"e.g. \"127.0.0.1:25000\": the join agent, unused on one box"},{"key":"keep_restarting","type":"list","default":[],"note":"e.g. [\"kubelite\", \"k8s-dqlite\", \"containerd\"]: retry every 10 s for as long as it takes, where snapd's units give up after 5 quick failures","item":"str"},{"key":"linger_root","type":"bool","default":false,"note":"true: root's user manager runs from boot, so a root session ending (a root cron job's, a sudo run by a service) no longer ends the microk8s and kubectl commands snap ran in it; refused where systemd-oomd watches user@"},{"key":"memory_reserved","type":"str","default":"","note":"e.g. \"2Gi\": the kubelet keeps it for the system (--system-reserved), so pods may ask only for the rest and their cgroup is capped there; for a box that runs the cluster itself and its workloads. Loads when kubelite restarts"},{"key":"memory_evict_below","type":"str","default":"","note":"e.g. \"200Mi\" (or \"5%\"): the kubelet evicts pods when less is free (its default is 100Mi); the other --eviction-hard signals stay as they are"},{"key":"block_metadata","type":"bool","default":false,"note":"true (on a cloud instance): nft drops what pods, containers and host-network pods send to the instance metadata service, so none of them gets the instance role; the host's own programs still reach it. containerd and kubelite start only with it in place; nftables.service stops flushing the whole ruleset. Needs the cgroupfs driver (microk8s's)"}]},{"name":"machines","title":"Worker machines","group":"Kubernetes","note":"hb machines: the cluster's worker machines, looked after through the cluster (never SSH). A machine is a Node carrying this label, with any value; whatever launches the machines sets it. hb machines status looks at each through a short-lived pod pinned to its Node (privileged, in the machine's process namespace), in namespace hb-machines, which exists only while hb works.","keys":[{"key":"label","type":"str","default":"","note":"e.g. \"example.com/machine\"; \"\" = no machines"},{"key":"image","type":"str","default":"docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec","note":"only brings nsenter; must be pinned by digest"},{"key":"remove_accounts","type":"list","default":[],"note":"accounts that should be gone from the machines, e.g. a cloud image's default user: status shows the ones still there, apply removes them (userdel -r, their sudoers.d file, cloud-init's default user off, the uid reserved). Containers may share the uid; any other process stops it","item":"str"},{"key":"upgrade","type":"bool","default":false,"note":"true: each machine's upgrade once a night, in the window, with [upgrade]'s release, repos and security_only, as a systemd unit on the machine (no snap refresh). hb machines upgrade runs it by hand"},{"key":"busy_pods","type":"list","default":[],"note":"label selectors (key=value, or key): a pod one picks (any phase but Succeeded or Failed) means someone works on that machine, so hb machines reboot waits (after its cordon) and never drains it then; e.g. your launcher's own pods","item":"str"},{"key":"busy_pod_names","type":"list","default":[],"note":"namespace/name patterns of such pods, e.g. [\"kube-system/hostpath-provisioner-*\"] (microk8s' volume helpers make and remove volume folders)","item":"str"},{"key":"busy_annotations","type":"list","default":[],"note":"Node annotation key prefixes, e.g. [\"busy.example.com/\"]: a launcher that flags each piece of its work on the Node before it starts, and then looks for a cordon. hb reads them fresh after its cordon (and before it, in the window), so one of the two always sees the other","item":"str"},{"key":"window","type":"str","default":"01:45-03:45","note":"when hb-machines.timer's run (every 15 minutes) acts, this host's time; it may cross midnight. Upgrades first, then the reboots due","pattern":"^([01]\\d|2[0-3]):[0-5]\\d-([01]\\d|2[0-3]):[0-5]\\d$","patternSays":"HH:MM-HH:MM"},{"key":"reboot","type":"str","default":"never","note":"\"window\": a reboot due happens in the window, unattended, one machine at a time, only when settled (every pod Ready, nothing busy), and over by the window's end (the last starts 30 minutes before it). \"never\": hb machines reboot MACHINE, by hand; a reboot waiting 7 days warns either way","enum":["never","window"]}]},{"name":"alerts","title":"RAID and disk alerts","group":"Extras","note":"","keys":[{"key":"mdadm","type":"bool","default":false,"note":"true: mdmonitor reports RAID events through hb-notify"},{"key":"smartd","type":"bool","default":false,"note":"true: install smartd and have it report through hb-notify"}]},{"name":"clean","title":"Cleanup","group":"Extras","note":"","keys":[{"key":"dry_run","type":"bool","default":true,"note":"report only; set false once the reports look right"},{"key":"users","type":"list","default":[],"note":"whose ~/.cache to clean","item":"str"},{"key":"project_roots","type":"list","default":[],"note":"where to look for idle git repos","item":"str"},{"key":"idle_days","type":"int","default":14,"note":"a project untouched this long has its build output removed"},{"key":"venv_idle_days","type":"int","default":90,"note":"and its .venv after this long"},{"key":"build_dirs","type":"list","default":["target","build","dist","__pycache__",".pytest_cache",".mypy_cache","cmake-build-*","node_modules"],"note":"git-ignored folders that count as build output","item":"str"},{"key":"cache_idle_days","type":"int","default":30,"note":"cache entries untouched this long go"},{"key":"docker","type":"bool","default":false,"note":"true: prune stopped containers, old unused images, build cache"},{"key":"docker_container_days","type":"int","default":7,"note":"stopped containers older than this go"},{"key":"docker_image_days","type":"int","default":14,"note":"unused images older than this go"},{"key":"docker_build_cache","type":"str","default":"15GB","note":"build cache above this goes"},{"key":"heavy_weekday","type":"int","default":6,"note":"docker cleanup day once live: 1 = Monday ... 7 = Sunday"},{"key":"registry_dir","type":"str","default":"/var/snap/microk8s/common/default-storage/container-registry-registry-claim-*","note":"the local image registry's folder, measured only; \"\": none"},{"key":"registry_warn","type":"str","default":"10GB","note":"the check warns past this size"}]},{"name":"share","title":"Windows shares","group":"Extras","note":"Samba on the WireGuard interface only (wg.interface, wg.address), for one user. Open 445/tcp in the WireGuard zone first: add \"445/tcp\" to fw.zones.<zone>.ports.","keys":[{"key":"user","type":"str","default":"","note":"e.g. \"you\"; empty: hb share manages nothing"},{"key":"shares","type":"list","default":[],"note":"\"NAME PATH\", e.g. \"workspaces ~/workspaces\"; ~ is the user's home","item":"str","itemPattern":"^\\S+\\s+\\S+$","itemPatternSays":"\"NAME PATH\""}]},{"name":"webshell","title":"Web shell","group":"Extras","note":"Your shell in a browser, over WireGuard (http://<wg address>:<port>). Open 7681/tcp in the WireGuard zone first. Public mode is optional: `hb webshell open 2h` publishes host through the cluster's ingress for that long, then closes by itself.","keys":[{"key":"user","type":"str","default":"","note":"whose shell; empty: hb webshell manages nothing"},{"key":"port","type":"int","default":7681,"note":"where it listens, on the WireGuard address"},{"key":"host","type":"str","default":"","note":"public name, e.g. \"shell.example.org\" (a DNS record to this server); empty: WireGuard only"},{"key":"ingress_from","type":"list","default":[],"note":"where the ingress connects from (the pod network), e.g. [\"10.1.0.0/16\"]","item":"str"},{"key":"ingress_class","type":"str","default":"public","note":"the cluster's ingress class"},{"key":"namespace","type":"str","default":"default","note":"where the Service, EndpointSlice, Certificate and Ingress go"},{"key":"issuer","type":"str","default":"","note":"cert-manager ClusterIssuer for host, e.g. \"letsencrypt\""},{"key":"middlewares","type":"str","default":"","note":"traefik router.middlewares annotation, e.g. \"default-redirect-https@kubernetescrd\""},{"key":"max_hours","type":"int","default":12,"note":"the longest window hb webshell open allows"}]},{"name":"report","title":"Being watched","group":"Extras","note":"Another box's hb watch reads this box's checks: hb ssh makes the account hb-report, whose shell prints them and nothing else; its key is the watching box's, from its address only. No SMS route needed here.","keys":[{"key":"key","type":"str","default":"","note":"the line `sudo hb watch key` prints on the watching box; empty: no account"},{"key":"from","type":"list","default":[],"note":"the watching box's own address(es), as this box sees them, e.g. [\"198.51.100.10/32\"]","item":"str","itemPattern":"^[0-9a-fA-F:.]+(/\\d{1,3})?$","itemPatternSays":"an address or network"}]},{"name":"watch","title":"Watching other boxes","group":"Extras","note":"Boxes whose checks this box reads (hb watch, every 15 minutes with hb status): one line each, watch.<box>, the worst of its checks, texted through this box's route. Each box needs [report].","keys":[{"key":"boxes","type":"list","default":[],"struct":{"kind":"inline","fields":[{"key":"name","type":"str","required":true,"note":"the box's name here: its line is watch.NAME"},{"key":"address","type":"str","required":true,"note":"its address or name"},{"key":"host_key","type":"str","required":true,"note":"its public host key, as in its /etc/ssh/ssh_host_ed25519_key.pub"},{"key":"port","type":"int","required":false,"note":"its SSH port, 22 unless set"}]},"note":"e.g. [{ name = \"build-1\", address = \"198.51.100.20\", host_key = \"ssh-ed25519 AAAA...\" }]  (its /etc/ssh/ssh_host_ed25519_key.pub)","item":"table"},{"key":"stale_minutes","type":"int","default":45,"note":"no answer this long, or its results this old: a fail (less: a warn)"}]}],"anyNumber":["certs.crl_max_age_hours","certs.crl_warn_days","certs.fail_days","certs.warn_days","disk.show_gb","disk.stale_gb"]}</script>
+
+<script id="hb-core">
+"use strict";
+/* The page's core: TOML in and out, and the checks. No DOM here (tests/test_docs.py runs it in node). */
+var HB = (function () {
+  function TFloat(v) { this.v = v; }
+  function TDate(raw) { this.raw = raw; }          // a TOML date or time, kept as written
+  // tables have no prototype: a key such as "constructor" or "__proto__" is just a key
+  function obj() { return Object.create(null); }
+  function own(o, k) { return Object.prototype.hasOwnProperty.call(o, k); }
+  function plainObj(v) {
+    return v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof TFloat) && !(v instanceof TDate);
+  }
+
+  function TomlError(msg, pos, src) {
+    this.message = msg;
+    this.line = src === undefined ? 0 : src.slice(0, pos).split("\n").length;
+  }
+
+  /* ---- reading TOML (1.0, as Python's tomllib reads it) ---- */
+  function parse(src) {
+    src = String(src).replace(/\r\n/g, "\n");
+    var i = 0, n = src.length;
+    var root = obj(), cur = root;
+    // tables a [header] defined, made by dotted keys, inside an inline table, written as { } themselves
+    var explicit = new Set(), dotted = new Set(), inline = new Set(), frozen = new Set(), aots = new Set();
+
+    function fail(msg, at) { throw new TomlError(msg, at === undefined ? i : at, src); }
+    function ws() { while (i < n && (src[i] === " " || src[i] === "\t")) i++; }
+    function comment() { if (src[i] === "#") { while (i < n && src[i] !== "\n") i++; } }
+    function eol() {
+      ws(); comment();
+      if (i < n && src[i] !== "\n") fail("expected the end of the line, found " + JSON.stringify(src[i]));
+    }
+    function wsnl() {   // whitespace, newlines and comments, inside an array
+      for (;;) {
+        ws();
+        if (src[i] === "#") { comment(); continue; }
+        if (src[i] === "\n") { i++; continue; }
+        return;
+      }
+    }
+    var isObj = plainObj;
+
+    function hex(len) {
+      var h = src.substr(i, len);
+      if (!new RegExp("^[0-9A-Fa-f]{" + len + "}$").test(h)) fail("a \\u escape needs " + len + " hex digits");
+      i += len;
+      var cp = parseInt(h, 16);
+      if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) fail("not a Unicode scalar value: " + h);
+      return String.fromCodePoint(cp);
+    }
+    function escape() {
+      var c = src[i++];
+      switch (c) {
+        case "b": return "\b"; case "t": return "\t"; case "n": return "\n"; case "f": return "\f";
+        case "r": return "\r"; case '"': return '"'; case "\\": return "\\";
+        case "u": return hex(4); case "U": return hex(8);
+      }
+      fail("unknown escape \\" + (c === undefined ? "" : c), i - 2);
+    }
+    function ctrl(c) { var k = c.charCodeAt(0); return (k < 0x20 && c !== "\t") || k === 0x7f; }
+    function basic() {   // after the opening "
+      var out = "";
+      for (;;) {
+        if (i >= n || src[i] === "\n") fail("a string that doesn't end on its line");
+        var c = src[i++];
+        if (c === '"') return out;
+        if (c === "\\") { out += escape(); continue; }
+        if (ctrl(c)) fail("a control character in a string", i - 1);
+        out += c;
+      }
+    }
+    function literal() {   // after the opening '
+      var out = "";
+      for (;;) {
+        if (i >= n || src[i] === "\n") fail("a string that doesn't end on its line");
+        var c = src[i++];
+        if (c === "'") return out;
+        if (ctrl(c)) fail("a control character in a string", i - 1);
+        out += c;
+      }
+    }
+    function multiBasic() {   // after """
+      var out = "";
+      if (src[i] === "\n") i++;
+      for (;;) {
+        if (i >= n) fail('a """ string that never ends');
+        if (src.startsWith('"""', i)) {
+          var q = 3; while (src[i + q] === '"' && q < 5) q++;
+          out += '"'.repeat(q - 3); i += q; return out;
+        }
+        var c = src[i++];
+        if (c === "\\") {
+          var j = i; while (src[j] === " " || src[j] === "\t") j++;
+          if (src[j] === "\n") { i = j; while (i < n && /[ \t\n]/.test(src[i])) i++; continue; }
+          out += escape(); continue;
+        }
+        if (c !== "\n" && ctrl(c)) fail("a control character in a string", i - 1);
+        out += c;
+      }
+    }
+    function multiLiteral() {   // after '''
+      var out = "";
+      if (src[i] === "\n") i++;
+      for (;;) {
+        if (i >= n) fail("a ''' string that never ends");
+        if (src.startsWith("'''", i)) {
+          var q = 3; while (src[i + q] === "'" && q < 5) q++;
+          out += "'".repeat(q - 3); i += q; return out;
+        }
+        var c = src[i++];
+        if (c !== "\n" && ctrl(c)) fail("a control character in a string", i - 1);
+        out += c;
+      }
+    }
+    function keyPart() {
+      ws();
+      var c = src[i];
+      if (c === '"') { i++; return basic(); }
+      if (c === "'") { i++; return literal(); }
+      var m = /^[A-Za-z0-9_-]+/.exec(src.slice(i, i + 200));
+      if (!m) fail(c === undefined || c === "\n" ? "a key is missing" : "not a key: " + JSON.stringify(c));
+      i += m[0].length;
+      return m[0];
+    }
+    function key() {
+      var parts = [keyPart()];
+      for (;;) { ws(); if (src[i] !== ".") return parts; i++; parts.push(keyPart()); }
+    }
+    var NUM = /^[0-9A-Za-z_+\-.:]+/;
+    var DATE = /^(\d{4})-(\d{2})-(\d{2})(?:[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})?)?(?![0-9A-Za-z_:.+-])/;
+    var TIME = /^(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?![0-9A-Za-z_:.+-])/;
+    function realDate(text) {   // a day the calendar has, a time the clock has (as tomllib checks them)
+      var d = /^(\d{4})-(\d{2})-(\d{2})/.exec(text);
+      if (d) {
+        var y = +d[1], m = +d[2], day = +d[3];
+        var days = [31, (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+        if (y < 1 || m < 1 || m > 12 || day < 1 || day > days[m - 1]) return false;
+      }
+      var t = /(\d{2}):(\d{2}):(\d{2})/.exec(d ? text.slice(10) : text);
+      if (t && (+t[1] > 23 || +t[2] > 59 || +t[3] > 59)) return false;
+      var z = /([+-])(\d{2}):(\d{2})$/.exec(d ? text.slice(10) : "");
+      if (z && (+z[2] > 23 || +z[3] > 59)) return false;
+      return true;
+    }
+    function scalar() {
+      var m = NUM.exec(src.slice(i, i + 100));
+      if (!m) fail(i >= n || src[i] === "\n" ? "a value is missing" : "not a value: " + JSON.stringify(src[i]));
+      var t = m[0], at = i;
+      if (t === "true" || t === "false") { i += t.length; return t === "true"; }
+      var dm = DATE.exec(src.slice(i, i + 40)) || TIME.exec(src.slice(i, i + 40));
+      if (dm) {
+        if (!realDate(dm[0])) fail("not a date or time: " + dm[0], at);
+        i += dm[0].length;
+        return new TDate(dm[0]);
+      }
+      if (/^[+-]?(inf|nan)$/.test(t)) { i += t.length; return new TFloat(t.indexOf("nan") >= 0 ? NaN : (t[0] === "-" ? -Infinity : Infinity)); }
+      var v;
+      if (/^0x[0-9A-Fa-f](_?[0-9A-Fa-f])*$/.test(t)) v = parseInt(t.slice(2).replace(/_/g, ""), 16);
+      else if (/^0o[0-7](_?[0-7])*$/.test(t)) v = parseInt(t.slice(2).replace(/_/g, ""), 8);
+      else if (/^0b[01](_?[01])*$/.test(t)) v = parseInt(t.slice(2).replace(/_/g, ""), 2);
+      else if (/^[+-]?(0|[1-9](_?\d)*)$/.test(t)) v = parseInt(t.replace(/_/g, ""), 10);
+      else if (/^[+-]?(0|[1-9](_?\d)*)(\.\d(_?\d)*)?([eE][+-]?\d(_?\d)*)?$/.test(t)) {
+        i += t.length; return new TFloat(parseFloat(t.replace(/_/g, "")));
+      } else fail("not a value: " + t, at);
+      if (!Number.isSafeInteger(v)) {   // past 2^53: exact as a BigInt (tomllib takes any size)
+        var big = BigInt(t.replace(/^[+-]/, "").replace(/_/g, ""));
+        i += t.length;
+        return t[0] === "-" ? -big : big;
+      }
+      i += t.length;
+      return v;
+    }
+    function array() {   // after [
+      var out = [];
+      for (;;) {
+        wsnl();
+        if (src[i] === "]") { i++; return out; }
+        out.push(value());
+        wsnl();
+        if (src[i] === ",") { i++; continue; }
+        if (src[i] === "]") { i++; return out; }
+        fail("expected , or ] in an array");
+      }
+    }
+    function inlineTable() {   // after {
+      var t = obj();
+      inline.add(t); frozen.add(t);
+      ws();
+      if (src[i] === "}") { i++; return t; }
+      for (;;) {
+        var at = i, k = key();
+        ws();
+        if (src[i] !== "=") fail("expected = after a key");
+        i++; ws();
+        setKey(t, k, value(), at, true);
+        ws();
+        if (src[i] === ",") {
+          i++; ws();
+          if (src[i] === "}") fail("no comma before } in an inline table");
+          if (src[i] === "\n") fail("an inline table must be on one line");
+          continue;
+        }
+        if (src[i] === "}") { i++; return t; }
+        fail(src[i] === "\n" ? "an inline table must be on one line" : "expected , or } in an inline table");
+      }
+    }
+    function value() {
+      var c = src[i];
+      if (c === '"') { if (src.startsWith('"""', i)) { i += 3; return multiBasic(); } i++; return basic(); }
+      if (c === "'") { if (src.startsWith("'''", i)) { i += 3; return multiLiteral(); } i++; return literal(); }
+      if (c === "[") { i++; return array(); }
+      if (c === "{") { i++; return inlineTable(); }
+      return scalar();
+    }
+    function setKey(table, parts, val, at, inInline) {
+      var t = table;
+      for (var p = 0; p < parts.length - 1; p++) {
+        var name = parts[p];
+        if (!own(t, name)) { t[name] = obj(); dotted.add(t[name]); if (inInline) inline.add(t[name]); t = t[name]; continue; }
+        var v = t[name];
+        // a table a dotted key made may be extended by another; one written as { } may not, nor one a header made
+        if (!isObj(v) || explicit.has(v) || frozen.has(v) || (inline.has(v) && !inInline))
+          fail("a key defined twice: " + parts.slice(0, p + 1).join("."), at);
+        t = v;
+      }
+      var last = parts[parts.length - 1];
+      if (own(t, last)) fail("a key defined twice: " + parts.join("."), at);
+      t[last] = val;
+    }
+    function walk(parts, at) {   // the table a header's path leads through, for all but its last part
+      var t = root;
+      for (var p = 0; p < parts.length - 1; p++) {
+        var name = parts[p];
+        if (!own(t, name)) { t[name] = obj(); t = t[name]; continue; }
+        var v = t[name];
+        if (Array.isArray(v) && aots.has(v)) { t = v[v.length - 1]; continue; }
+        if (!isObj(v) || inline.has(v)) fail("not a table: " + parts.slice(0, p + 1).join("."), at);
+        t = v;
+      }
+      return t;
+    }
+
+    while (i < n) {
+      wsnl();
+      if (i >= n) break;
+      var at = i;
+      if (src.startsWith("[[", i)) {
+        i += 2;
+        var parts = key();
+        ws();
+        if (!src.startsWith("]]", i)) fail("expected ]] after a table name");
+        i += 2; eol();
+        var parent = walk(parts, at), last = parts[parts.length - 1];
+        if (!own(parent, last)) { parent[last] = []; aots.add(parent[last]); }
+        else if (!(Array.isArray(parent[last]) && aots.has(parent[last]))) fail("not an array of tables: " + parts.join("."), at);
+        cur = obj(); parent[last].push(cur);
+      } else if (src[i] === "[") {
+        i++;
+        var hparts = key();
+        ws();
+        if (src[i] !== "]") fail("expected ] after a table name");
+        i++; eol();
+        var hparent = walk(hparts, at), hlast = hparts[hparts.length - 1];
+        if (!own(hparent, hlast)) { hparent[hlast] = obj(); }
+        else {
+          var ex = hparent[hlast];
+          if (!isObj(ex) || explicit.has(ex) || dotted.has(ex) || inline.has(ex)) fail("a table defined twice: " + hparts.join("."), at);
+        }
+        cur = hparent[hlast]; explicit.add(cur);
+      } else {
+        var kparts = key();
+        ws();
+        if (src[i] !== "=") fail("expected = after a key");
+        i++; ws();
+        setKey(cur, kparts, value(), at, false);
+        eol();
+      }
+    }
+    return root;
+  }
+
+  // one TOML value typed on its own, such as a list a form field holds; a TomlError otherwise
+  function parseValue(text) {
+    var d = parse("v = " + text);
+    var keys = Object.keys(d);
+    if (keys.length !== 1 || keys[0] !== "v") throw new TomlError("only the value, nothing after it", 0);
+    return d.v;
+  }
+
+  /* ---- writing TOML ---- */
+  function qkey(k) { return /^[A-Za-z0-9_-]+$/.test(k) ? k : qstr(k); }
+  function qstr(s) {
+    var plain = !/[\u0000-\u001f\u007f]/.test(s);
+    if (plain && /["\\]/.test(s) && s.indexOf("'") < 0) return "'" + s + "'";
+    return '"' + s.replace(/[\\"\u0000-\u001f\u007f]/g, function (c) {
+      var m = { "\\": "\\\\", '"': '\\"', "\b": "\\b", "\t": "\\t", "\n": "\\n", "\f": "\\f", "\r": "\\r" }[c];
+      return m || "\\u" + ("000" + c.charCodeAt(0).toString(16)).slice(-4);
+    }) + '"';
+  }
+  function fmtFloat(v) {
+    if (Number.isNaN(v)) return "nan";
+    if (Object.is(v, -0)) return "-0.0";
+    if (v === Infinity) return "inf";
+    if (v === -Infinity) return "-inf";
+    return Number.isInteger(v) ? v.toFixed(1) : String(v);
+  }
+  function repr(v, indent) {
+    indent = indent || "";
+    if (typeof v === "string") return qstr(v);
+    if (typeof v === "boolean") return v ? "true" : "false";
+    if (typeof v === "number" || typeof v === "bigint") return String(v);
+    if (v instanceof TFloat) return fmtFloat(v.v);
+    if (v instanceof TDate) return v.raw;
+    if (Array.isArray(v)) {
+      var items = v.map(function (x) { return repr(x, indent + "  "); });
+      var one = "[" + items.join(", ") + "]";
+      var hasTable = v.some(plainObj);
+      if (!items.length || (!hasTable && one.length <= 88 && one.indexOf("\n") < 0)) return one;
+      return "[\n" + items.map(function (x) { return indent + "  " + x + ",\n"; }).join("") + indent + "]";
+    }
+    var keys = Object.keys(v);
+    if (!keys.length) return "{}";
+    return "{ " + keys.map(function (k) { return qkey(k) + " = " + repr(v[k], indent); }).join(", ") + " }";
+  }
+
+  function dump(doc, schema) {
+    var out = ["# hb.toml, written with hardening-base's docs/hb-toml.html. Settings left out keep hb's defaults",
+               "# (hb.toml.example lists them all). In the checkout, check it, then install it:",
+               '#   sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply', ""];
+    var known = obj();
+    schema.sections.forEach(function (s) { known[s.name] = s; });
+    var top = Object.keys(doc).filter(function (k) { return !plainObj(doc[k]); });
+    top.forEach(function (k) { out.push(qkey(k) + " = " + repr(doc[k])); });
+    if (top.length) out.push("");
+    var order = schema.sections.map(function (s) { return s.name; })
+      .concat(Object.keys(doc).filter(function (k) { return plainObj(doc[k]) && !known[k]; }));
+    order.forEach(function (name) {
+      var t = doc[name];
+      if (!plainObj(t)) return;
+      var sec = known[name], lines = [], tail = [];
+      var keys = sec ? sec.keys.map(function (k) { return k.key; }) : [];
+      var later = Object.keys(t).filter(function (k) { return keys.indexOf(k) < 0; });
+      keys.concat(later).forEach(function (k) {
+        if (!Object.prototype.hasOwnProperty.call(t, k)) return;
+        var v = t[k];
+        var spec = sec && sec.keys.filter(function (x) { return x.key === k; })[0];
+        if (spec && spec.struct && spec.struct.kind === "zones" && plainObj(v) && Object.keys(v).length &&
+            Object.keys(v).every(function (z) { return plainObj(v[z]); })) {
+          Object.keys(v).forEach(function (z) {
+            tail.push("", "[" + qkey(name) + "." + qkey(k) + "." + qkey(z) + "]");
+            Object.keys(v[z]).forEach(function (f) { tail.push(qkey(f) + " = " + repr(v[z][f])); });
+          });
+          return;
+        }
+        if (spec && spec.struct && spec.struct.kind === "tables" && Array.isArray(v) && v.length && v.every(plainObj)) {
+          v.forEach(function (item) {
+            tail.push("", "[[" + qkey(name) + "." + qkey(k) + "]]");
+            Object.keys(item).forEach(function (f) { tail.push(qkey(f) + " = " + repr(item[f])); });
+          });
+          return;
+        }
+        lines.push(qkey(k) + " = " + repr(v));
+      });
+      if (lines.length || !tail.length) { out.push("[" + qkey(name) + "]"); out = out.concat(lines); }
+      else if (tail[0] === "") tail.shift();
+      out = out.concat(tail);
+      out.push("");
+    });
+    while (out.length && out[out.length - 1] === "") out.pop();
+    return out.join("\n") + "\n";
+  }
+
+  /* ---- checks ---- */
+  function defaultsOf(schema) {
+    var d = {};
+    schema.sections.forEach(function (s) {
+      d[s.name] = {};
+      // JSON reads 2.0 as 2: a float default is marked as one again
+      s.keys.forEach(function (k) { d[s.name][k.key] = k.type === "float" ? new TFloat(k.default) : k.default; });
+    });
+    return d;
+  }
+  function describe(v) {
+    if (typeof v === "string") return JSON.stringify(v);
+    if (v instanceof TFloat) return fmtFloat(v.v);
+    if (v instanceof TDate) return "the date " + v.raw;
+    if (Array.isArray(v)) return "a list";
+    if (plainObj(v)) return "a table";
+    return String(v);
+  }
+  // hbkit.config.wrong_types and unknown_keys, as hb config check uses them
+  function wrongTypes(data, defaults, prefix, anyNumber) {
+    var found = [];
+    Object.keys(data).forEach(function (key) {
+      if (!Object.prototype.hasOwnProperty.call(defaults, key)) return;
+      var d = defaults[key], val = data[key], name = prefix + key, ok, want;
+      if (plainObj(d)) {
+        if (!plainObj(val)) found.push({ key: name, text: name + ": a table, not " + describe(val) });
+        else if (Object.keys(d).length) found = found.concat(wrongTypes(val, d, name + ".", anyNumber));
+        return;
+      }
+      var isInt = typeof val === "number" || typeof val === "bigint", isNum = isInt || val instanceof TFloat;
+      if (typeof d === "boolean") { ok = typeof val === "boolean"; want = "true or false"; }
+      else if (typeof d === "number" && Number.isInteger(d) && !(d instanceof TFloat) && anyNumber.indexOf(name) >= 0) { ok = isNum; want = "a number"; }
+      else if (d instanceof TFloat || (typeof d === "number" && !Number.isInteger(d))) { ok = isNum; want = "a number"; }
+      else if (typeof d === "number") { ok = isInt; want = "a whole number"; }
+      else if (typeof d === "string") { ok = typeof val === "string"; want = "a string"; }
+      else if (Array.isArray(d)) { ok = Array.isArray(val); want = "a list"; }
+      else return;
+      if (!ok) found.push({ key: name, text: name + ": " + want + ", not " + describe(val) });
+    });
+    return found;
+  }
+  function unknownKeys(data, defaults, prefix) {
+    var found = [];
+    Object.keys(data).forEach(function (key) {
+      if (!Object.prototype.hasOwnProperty.call(defaults, key)) found.push(prefix + key);
+      else if (plainObj(data[key]) && plainObj(defaults[key]) && Object.keys(defaults[key]).length)
+        found = found.concat(unknownKeys(data[key], defaults[key], prefix + key + "."));
+    });
+    return found;
+  }
+
+  function get(doc, dotted) {
+    var parts = dotted.split("."), t = doc;
+    for (var p = 0; p < parts.length; p++) {
+      if (!plainObj(t) || !Object.prototype.hasOwnProperty.call(t, parts[p])) return undefined;
+      t = t[parts[p]];
+    }
+    return t;
+  }
+  function eff(doc, schema, dotted) {   // the value hb would use: the file's, else the default
+    var v = get(doc, dotted);
+    if (v !== undefined) return v;
+    var s = dotted.split(".");
+    var sec = schema.sections.filter(function (x) { return x.name === s[0]; })[0];
+    var k = sec && sec.keys.filter(function (x) { return x.key === s[1]; })[0];
+    return !k ? undefined : k.type === "float" ? new TFloat(k.default) : k.default;
+  }
+
+  function fieldHints(doc, schema) {
+    var hints = [];
+    function hint(level, key, text) { hints.push({ level: level, key: key, text: text }); }
+    schema.sections.forEach(function (sec) {
+      var t = doc[sec.name];
+      if (!plainObj(t)) return;
+      sec.keys.forEach(function (k) {
+        if (!Object.prototype.hasOwnProperty.call(t, k.key)) return;
+        var v = t[k.key], name = sec.name + "." + k.key;
+        if (k.enum && typeof v === "string" && k.enum.indexOf(v) < 0 && !(v === "" && k.default === ""))
+          hint("warn", name, name + ": hb takes " + k.enum.map(function (e) { return JSON.stringify(e); }).join(", ") + ", not " + JSON.stringify(v));
+        if (k.pattern && typeof v === "string" && !new RegExp(k.pattern).test(v))
+          hint("warn", name, name + ": should be " + k.patternSays + ", not " + JSON.stringify(v));
+        if (!Array.isArray(v)) return;
+        v.forEach(function (item, idx) {
+          var where = name + "[" + idx + "]";
+          if (k.item === "int") {
+            if (typeof item !== "number") hint("warn", name, where + ": a whole number, not " + describe(item));
+            return;
+          }
+          if (k.item === "table") {
+            if (!plainObj(item)) { hint("warn", name, where + ": a table, not " + describe(item)); return; }
+            structHints(name, where, item, k.struct, hint);
+            return;
+          }
+          if (typeof item !== "string") { hint("warn", name, where + ": a string, not " + describe(item)); return; }
+          if (k.itemEnum && k.itemEnum.indexOf(item) < 0)
+            hint("warn", name, where + ": hb knows " + k.itemEnum.join(", ") + ", not " + JSON.stringify(item));
+          if (k.itemPattern && !new RegExp(k.itemPattern).test(item))
+            hint("warn", name, where + ": should be " + k.itemPatternSays + ": " + JSON.stringify(item.length > 60 ? item.slice(0, 57) + "…" : item));
+        });
+      });
+      var zones = t.zones;
+      if (sec.name === "fw" && plainObj(zones)) {
+        var spec = sec.keys.filter(function (k) { return k.key === "zones"; })[0].struct;
+        Object.keys(zones).forEach(function (z) {
+          var name = "fw.zones." + z;
+          if (!plainObj(zones[z])) { hint("warn", "fw.zones", name + ": a table, not " + describe(zones[z])); return; }
+          structHints("fw.zones", name, zones[z], spec, hint);
+        });
+      }
+    });
+    return hints;
+  }
+  function structHints(field, where, item, spec, hint) {
+    var names = spec.fields.map(function (f) { return f.key; });
+    spec.fields.forEach(function (f) {
+      var has = Object.prototype.hasOwnProperty.call(item, f.key), v = item[f.key];
+      if (!has) { if (f.required) hint("warn", field, where + ": " + f.key + " is missing"); return; }
+      var ok = f.type === "str" ? typeof v === "string"
+        : f.type === "int" ? typeof v === "number"
+        : f.type === "bool" ? typeof v === "boolean"
+        : Array.isArray(v) && v.every(function (x) { return typeof x === "string"; });
+      if (!ok) hint("warn", field, where + "." + f.key + ": " + ({ str: "a string", int: "a whole number", bool: "true or false" }[f.type] || "a list of strings") + ", not " + describe(v));
+    });
+    Object.keys(item).forEach(function (k) {
+      if (names.indexOf(k) < 0) hint("warn", field, where + "." + k + ": not a field hb reads here (" + names.join(", ") + ")");
+    });
+  }
+
+  function crossHints(doc, schema) {
+    var hints = [];
+    function E(k) { return eff(doc, schema, k); }
+    function hint(key, text) { hints.push({ level: "hint", key: key, text: text }); }
+    function list(v) { return Array.isArray(v) ? v : []; }
+    function names(v) { return list(v).filter(function (x) { return typeof x === "string"; }); }   // the rest has its own warning
+    var timers = list(E("install.timers"));
+    var wants = [
+      ["upgrade.enabled", E("upgrade.enabled") === true, "hb-upgrade", "upgrade.enabled is true"],
+      ["backup.repo", typeof E("backup.repo") === "string" && E("backup.repo") !== "", "hb-backup", "backup.repo is set"],
+      ["secrets.enabled", E("secrets.enabled") === true, "hb-secrets", "secrets.enabled is true"],
+      ["integrity.enabled", E("integrity.enabled") === true, "hb-integrity", "integrity.enabled is true"],
+      ["audit.enabled", E("audit.enabled") === true, "hb-audit", "audit.enabled is true"],
+      ["machines.label", (E("machines.upgrade") === true || E("machines.reboot") === "window") && E("machines.label"), "hb-machines", "machines upgrade or reboot in a window"],
+    ];
+    if (get(doc, "install.timers") !== undefined || Object.keys(doc).length) {
+      wants.forEach(function (w) {
+        if (w[1] && timers.indexOf(w[2]) < 0) hint("install.timers", w[3] + ", but install.timers doesn't run " + w[2]);
+      });
+      if (timers.length && timers.indexOf("hb-status") < 0) hint("install.timers", "install.timers without hb-status: no banner, no checks every 15 minutes, no texts");
+    }
+    var repo = E("backup.repo"), paths = list(E("backup.paths"));
+    if (repo) {
+      if (!paths.length) hint("backup.paths", "backup.repo is set, but backup.paths is empty: nothing to back up");
+      else if (!paths.some(function (p) { return p === "/" || p === "/var" || p === "/var/lib" || p === "/var/lib/hb"; }))
+        hint("backup.paths", "backup.paths leaves out /var/lib/hb: the database dumps and the state dump a rebuild needs");
+    }
+    var users = list(E("ssh.keys")).filter(function (l) { return typeof l === "string"; }).map(function (l) { return l.trim().split(/\s+/)[0]; });
+    names(E("harden.admins")).forEach(function (a) {
+      if (users.indexOf(a) < 0) hint("harden.admins", "admin " + a + " has no key in ssh.keys: no way to log in over SSH");
+    });
+    if (E("ssh.codes") === true && users.length)
+      hint("ssh.codes", "with ssh.codes, everyone in ssh.keys must be enrolled first (sudo hb totp enrol USER), or hb ssh apply refuses");
+    ["share.user", "webshell.user"].forEach(function (k) {
+      if (E(k) && !E("wg.address")) hint(k, k + " is set, but [wg] isn't: it is reached over WireGuard only");
+    });
+    if (E("webshell.host") && !E("webshell.issuer")) hint("webshell.issuer", "webshell.host without webshell.issuer: the public window needs a cert-manager issuer");
+    var bg = E("breakglass.user");
+    if (typeof bg === "string" && bg && names(E("harden.remove_accounts")).indexOf(bg) >= 0)
+      hint("breakglass.user", "breakglass.user is also in harden.remove_accounts");
+    names(E("harden.admins")).forEach(function (a) {
+      if (names(E("harden.remove_accounts")).indexOf(a) >= 0) hint("harden.admins", a + " is both an admin and in harden.remove_accounts");
+    });
+    if (E("fail2ban.enabled") === true && !list(E("ssh.keys")).length)
+      hint("fail2ban.enabled", "fail2ban without hb ssh (ssh.keys): wrong codes are told apart only once hb ssh takes codes");
+    return hints;
+  }
+
+  function check(doc, schema) {
+    var defaults = defaultsOf(schema), problems = [];
+    var wrong = wrongTypes(doc, defaults, "", schema.anyNumber);
+    wrong.forEach(function (w) { problems.push({ level: "fail", key: w.key, text: w.text }); });
+    var unknown = unknownKeys(doc, defaults, "");
+    unknown.forEach(function (u) { problems.push({ level: "warn", key: u, text: u + ": not a setting hb knows (a typo?)" }); });
+    var verdict;
+    if (wrong.length) verdict = { level: "fail", text: "fail: hb.toml: " + wrong.map(function (w) { return w.text; }).join("; ") };
+    else if (unknown.length) verdict = { level: "warn", text: "warn: unknown keys " + unknown.join(", ") };
+    else verdict = { level: "ok", text: "ok: /etc/hb/hb.toml" };
+    problems = problems.concat(fieldHints(doc, schema), crossHints(doc, schema));
+    return { verdict: verdict, problems: problems, wrong: wrong.map(function (w) { return w.key; }), unknown: unknown };
+  }
+
+  function same(a, b) {
+    if (a instanceof TFloat) a = a.v;
+    if (b instanceof TFloat) b = b.v;
+    if (a instanceof TDate) a = "date " + a.raw;
+    if (b instanceof TDate) b = "date " + b.raw;
+    if (Array.isArray(a) || Array.isArray(b)) {
+      return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every(function (x, i) { return same(x, b[i]); });
+    }
+    if (plainObj(a) || plainObj(b)) {
+      if (!plainObj(a) || !plainObj(b)) return false;
+      var ka = Object.keys(a), kb = Object.keys(b);
+      return ka.length === kb.length && ka.every(function (k) { return same(a[k], b[k]); });
+    }
+    return a === b;
+  }
+  // a JSON form of parsed data, floats marked, for comparing with Python's tomllib
+  function plain(v) {
+    if (v instanceof TFloat) return { float: Number.isFinite(v.v) ? (Object.is(v.v, -0) ? "-0.0" : v.v) : String(v.v) };
+    if (v instanceof TDate) return { date: v.raw };
+    if (typeof v === "bigint") return { bigint: String(v) };
+    if (Array.isArray(v)) return v.map(plain);
+    if (plainObj(v)) { var o = obj(); Object.keys(v).forEach(function (k) { o[k] = plain(v[k]); }); return o; }
+    return v;
+  }
+
+  return { TFloat: TFloat, TDate: TDate, obj: obj, own: own, TomlError: TomlError, parse: parse, parseValue: parseValue,
+           dump: dump, repr: repr, check: check,
+           same: same, plain: plain, get: get, plainObj: plainObj, fmtFloat: fmtFloat };
+})();
+if (typeof module !== "undefined") module.exports = HB;
+</script>
+
+<script id="hb-ui">
+"use strict";
+(function () {
+  if (typeof document === "undefined") return;
+  var SCHEMA = JSON.parse(document.getElementById("hb-schema").textContent);
+  var doc = HB.obj();
+  var fields = [];          // {key, el, read()}
+  var sectionEls = {};      // name -> details element
+  var navLinks = {};
+  var $ = function (id) { return document.getElementById(id); };
+
+  function el(tag, attrs, kids) {
+    var e = document.createElement(tag);
+    Object.keys(attrs || {}).forEach(function (k) {
+      if (k === "text") e.textContent = attrs[k];
+      else if (k === "cls") e.className = attrs[k];
+      else if (k.slice(0, 2) === "on") e.addEventListener(k.slice(2), attrs[k]);
+      else e.setAttribute(k, attrs[k]);
+    });
+    (kids || []).forEach(function (c) { if (c) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+    return e;
+  }
+  function has(o, k) { return HB.plainObj(o) && Object.prototype.hasOwnProperty.call(o, k); }
+  function getIn(section, key) { return has(doc[section], key) ? doc[section][key] : undefined; }
+  function setIn(section, key, val, dflt) {
+    if (val === undefined || (dflt !== undefined && HB.same(val, dflt))) {
+      if (has(doc[section], key)) delete doc[section][key];
+      if (HB.plainObj(doc[section]) && !Object.keys(doc[section]).length) delete doc[section];
+    } else {
+      if (!HB.plainObj(doc[section])) doc[section] = HB.obj();
+      doc[section][key] = val;
+    }
+    changed();
+  }
+  function shown(v) {
+    if (Array.isArray(v)) return v.length ? HB.repr(v) : "[]";
+    if (typeof v === "string") return v === "" ? '""' : JSON.stringify(v);
+    return HB.repr(v);
+  }
+
+  var NOCHANGE = {};   // what an editor returns while its text can't be read: the setting stays as it was
+
+  /* Text: one line, or a box that keeps line breaks once the value has one (a pasted rescue note). */
+  function textBox(attrs, multiline) {
+    var wrap = el("div", {}), input = null;
+    function make(multi) {
+      var e = multi ? el("textarea", Object.assign({ rows: "4", spellcheck: "false" }, attrs))
+                    : el("input", Object.assign({ type: "text", spellcheck: "false" }, attrs));
+      if (input) input.replaceWith(e); else wrap.appendChild(e);
+      input = e;
+    }
+    make(!!multiline);
+    return {
+      el: wrap,
+      read: function (v) {
+        var text = typeof v === "string" ? v : v === undefined ? "" : HB.repr(v);
+        if (/[\r\n]/.test(text) && input.tagName === "INPUT") make(true);
+        input.value = text;
+      },
+      write: function () { return input.value; },
+    };
+  }
+
+  /* A list: one item a line where that is exact; as a TOML list where it isn't (an item with a line
+     break, an empty one, spaces at its ends, not a string), and always for a command's arguments. */
+  function exactAsLines(v, ints) {
+    return Array.isArray(v) && v.every(function (x) {
+      return ints ? typeof x === "number" && Number.isInteger(x)
+                  : typeof x === "string" && x !== "" && !/[\r\n]/.test(x) && x === x.trim();
+    });
+  }
+  function listBox(attrs, opts) {
+    var ta = el("textarea", Object.assign({ spellcheck: "false", rows: opts.argv ? "3" : "3" }, attrs));
+    var say = el("p", { cls: "note", hidden: "" }), err = el("p", { cls: "msg-fail", hidden: "" });
+    var wrap = el("div", {}, [ta, say, err]);
+    var asToml = false;
+    function mode(toml) {
+      asToml = toml;
+      say.hidden = !toml;
+      say.textContent = opts.argv ? 'A TOML list, each argument exactly as it is passed: ["sh", "-c", "..."].'
+        : "Written as a TOML list here, so that every item stays exactly as it is.";
+      ta.placeholder = toml ? (opts.dflt && opts.dflt.length ? HB.repr(opts.dflt) : '["...", "..."]')
+        : (opts.dflt && opts.dflt.length ? opts.dflt.join("\n") : "one per line");
+    }
+    mode(!!opts.argv);
+    return {
+      el: wrap,
+      read: function (v) {
+        err.hidden = true;
+        mode(!!opts.argv || (v !== undefined && !exactAsLines(v, opts.ints)));
+        if (v === undefined) ta.value = "";
+        else if (asToml) ta.value = HB.repr(v);
+        else ta.value = v.map(String).join("\n");
+      },
+      write: function () {
+        err.hidden = true;
+        if (!asToml) {
+          var items = ta.value.split("\n").map(function (x) { return x.trim(); }).filter(function (x) { return x; });
+          return opts.ints ? items.map(function (x) { var n = Number(x); return Number.isInteger(n) ? n : x; }) : items;
+        }
+        if (!ta.value.trim()) return [];
+        try {
+          var v = HB.parseValue(ta.value);
+          if (!Array.isArray(v)) throw new HB.TomlError("a list in [ ], not " + HB.repr(v));
+          return v;
+        } catch (e) {
+          if (!(e instanceof HB.TomlError)) throw e;
+          err.hidden = false;
+          err.textContent = "Not a TOML list yet: " + e.message + " (the setting keeps its last good value)";
+          return NOCHANGE;
+        }
+      },
+    };
+  }
+
+  /* ---- one plain setting ---- */
+  function field(sec, k) {
+    var key = sec.name + "." + k.key, id = "f-" + key.replace(/\./g, "-");
+    var dflt = k.type === "float" ? new HB.TFloat(k.default) : k.default;
+    var box = el("div", { cls: "field", "data-key": key });
+    var reset = el("button", { cls: "link reset", type: "button", text: "reset", title: "back to hb's default (leave it out)" });
+    box.appendChild(el("div", { cls: "field-head" }, [
+      el("label", { for: id }, [el("code", { text: k.key })]),
+      el("span", { cls: "badge set", text: "set" }),
+      reset,
+      el("span", { cls: "default", text: "default: " + shown(dflt) }),
+    ]));
+    var input, read, write, event = "input";
+    if (k.type === "bool") {
+      event = "change";
+      input = el("select", { id: id }, [
+        el("option", { value: "", text: "— hb's default: " + k.default + " —" }),
+        el("option", { value: "true", text: "true" }), el("option", { value: "false", text: "false" })]);
+      var odd = null;   // a value of the wrong type, from a pasted file: shown, and kept until changed
+      read = function (v) {
+        if (odd) { odd.remove(); odd = null; }
+        if (v !== undefined && typeof v !== "boolean") {
+          odd = el("option", { value: "\u0001", text: HB.repr(v) + " (not true or false)" });
+          input.appendChild(odd);
+          input.value = "\u0001";
+          return;
+        }
+        input.value = typeof v === "boolean" ? String(v) : "";
+      };
+      write = function () {
+        if (input.value === "\u0001") return NOCHANGE;
+        return input.value === "" ? undefined : input.value === "true";
+      };
+    } else if (k.enum) {
+      event = "change";
+      var opts = [el("option", { value: "\u0000", text: "— hb's default: " + shown(k.default) + " —" })];
+      var vals = k.enum.slice();
+      vals.forEach(function (v) { opts.push(el("option", { value: v, text: v === "" ? '"" (empty)' : v })); });
+      input = el("select", { id: id }, opts);
+      var stray = null;
+      read = function (v) {
+        if (stray) { stray.remove(); stray = null; }
+        if (v !== undefined && (typeof v !== "string" || vals.indexOf(v) < 0)) {
+          stray = el("option", { value: "\u0001", text: HB.repr(v) + " (not one hb takes)" });
+          input.appendChild(stray);
+          input.value = "\u0001";
+          return;
+        }
+        input.value = typeof v === "string" ? v : "\u0000";
+      };
+      write = function () { return input.value === "\u0001" ? NOCHANGE : input.value === "\u0000" ? undefined : input.value; };
+    } else if (k.type === "str") {
+      var tb = textBox({ id: id, placeholder: k.default === "" ? "not set" : k.default }, k.multiline);
+      input = tb.el; read = tb.read; write = tb.write;
+    } else if (k.type === "int" || k.type === "float") {
+      input = el("input", { id: id, type: "number", step: k.type === "float" || SCHEMA.anyNumber.indexOf(key) >= 0 ? "any" : "1",
+                            placeholder: HB.repr(dflt) });
+      read = function (v) {
+        input.value = typeof v === "number" || typeof v === "bigint" ? String(v) : (v instanceof HB.TFloat ? HB.fmtFloat(v.v) : "");
+      };
+      write = function () {
+        if (input.value.trim() === "") return undefined;
+        var x = Number(input.value);
+        if (!Number.isFinite(x)) return NOCHANGE;
+        if (k.type === "float" || !Number.isInteger(x)) return new HB.TFloat(x);
+        return Number.isSafeInteger(x) ? x : BigInt(input.value.trim());
+      };
+    } else if (k.type === "list" && k.itemEnum) {
+      event = "change";
+      input = el("div", { cls: "choices", id: id });
+      var boxes = k.itemEnum.map(function (v) {
+        var cb = el("input", { type: "checkbox", value: v });
+        input.appendChild(el("label", {}, [cb, v]));
+        return cb;
+      });
+      read = function (v) {
+        var list = Array.isArray(v) ? v : (v === undefined ? k.default : []);
+        boxes.forEach(function (cb) { cb.checked = list.indexOf(cb.value) >= 0; });
+      };
+      write = function () {   // what the boxes don't cover (a name hb doesn't know) stays as it was
+        var cur = getIn(sec.name, k.key), extra = Array.isArray(cur) ? cur.filter(function (x) { return k.itemEnum.indexOf(x) < 0; }) : [];
+        return boxes.filter(function (cb) { return cb.checked; }).map(function (cb) { return cb.value; }).concat(extra);
+      };
+    } else if (k.type === "list") {
+      var lb = listBox({ id: id }, { argv: k.item === "argv", ints: k.item === "int", dflt: k.default });
+      input = lb.el; read = lb.read;
+      write = function () {
+        var v = lb.write();
+        if (v !== NOCHANGE && !v.length && getIn(sec.name, k.key) === undefined) return undefined;   // cleared, never set
+        return v;
+      };
+    }
+    box.appendChild(input);
+    box.appendChild(el("p", { cls: "note", text: k.note }));
+    var msgs = el("ul", { cls: "msgs" });
+    box.appendChild(msgs);
+    function sync() {
+      var v = getIn(sec.name, k.key);
+      box.classList.toggle("is-set", v !== undefined);
+    }
+    input.addEventListener(event, function () {
+      var v = write();
+      if (v === NOCHANGE) return;
+      setIn(sec.name, k.key, v, dflt);
+      sync();
+    });
+    reset.addEventListener("click", function () { setIn(sec.name, k.key, undefined); read(undefined); sync(); });
+    fields.push({ key: key, el: box, msgs: msgs, read: function () { read(getIn(sec.name, k.key)); sync(); },
+                  text: (key + " " + k.note).toLowerCase() });
+    return box;
+  }
+
+  /* ---- lists of tables, and fw.zones ---- */
+  function subField(f, get, put) {
+    var wrap = el("div", { cls: "sub" });
+    wrap.appendChild(el("label", { text: f.key + (f.required ? " (required)" : "") }));
+    var input, v = get();
+    if (f.type === "bool") {
+      input = el("select", {}, [el("option", { value: "", text: "— not set —" }), el("option", { value: "true", text: "true" }),
+                                el("option", { value: "false", text: "false" })]);
+      if (v !== undefined && typeof v !== "boolean") input.appendChild(el("option", { value: "\u0001", text: HB.repr(v) + " (not true or false)" }));
+      input.value = typeof v === "boolean" ? String(v) : v === undefined ? "" : "\u0001";
+      input.addEventListener("change", function () {
+        if (input.value !== "\u0001") put(input.value === "" ? undefined : input.value === "true");
+      });
+    } else if (f.type === "int") {
+      input = el("input", { type: "number", step: "1" });
+      input.value = typeof v === "number" || typeof v === "bigint" ? String(v) : "";
+      input.addEventListener("input", function () {
+        var x = Number(input.value);
+        if (input.value.trim() === "") put(undefined);
+        else if (Number.isSafeInteger(x)) put(x);
+      });
+    } else if (f.type === "str") {
+      var tb = textBox({}, false);
+      tb.read(v);
+      input = tb.el;
+      input.addEventListener("input", function () { var t = tb.write(); put(t === "" ? undefined : t); });
+    } else {   // list, argv
+      var lb = listBox({}, { argv: f.type === "argv" });
+      lb.read(v);
+      input = lb.el;
+      input.addEventListener("input", function () {
+        var items = lb.write();
+        if (items !== NOCHANGE) put(items.length ? items : undefined);
+      });
+    }
+    wrap.appendChild(input);
+    wrap.appendChild(el("p", { cls: "note", text: f.note }));
+    return wrap;
+  }
+  function itemEditor(spec, item, title, onRemove, onChange) {
+    var card = el("div", { cls: "item" });
+    card.appendChild(el("div", { cls: "item-head" }, [el("strong", { text: title }),
+      el("button", { type: "button", text: "remove", onclick: onRemove })]));
+    spec.fields.forEach(function (f) {
+      card.appendChild(subField(f, function () { return item[f.key]; }, function (v) {
+        if (v === undefined) delete item[f.key]; else item[f.key] = v;
+        onChange();
+      }));
+    });
+    var other = Object.keys(item).filter(function (k) { return !spec.fields.some(function (f) { return f.key === k; }); });
+    if (other.length) card.appendChild(el("div", { cls: "extra" }, [
+      "Not fields hb reads here, kept as they are: ",
+      el("code", { text: other.map(function (k) { return k + " = " + HB.repr(item[k]); }).join(", ") })]));
+    return card;
+  }
+  function structField(sec, k) {
+    var key = sec.name + "." + k.key;
+    var box = el("div", { cls: "field", "data-key": key });
+    var reset = el("button", { cls: "link reset", type: "button", text: "remove all", title: "leave it out" });
+    box.appendChild(el("div", { cls: "field-head" }, [el("label", {}, [el("code", { text: k.key })]),
+      el("span", { cls: "badge set", text: "set" }), reset,
+      el("span", { cls: "default", text: k.struct.kind === "zones" ? "[fw.zones.NAME] tables" :
+        k.struct.kind === "tables" ? "[[" + key + "]] tables" : "a list of { ... } tables" })]));
+    box.appendChild(el("p", { cls: "note", text: k.note }));
+    var list = el("div", { cls: "items" }), msgs = el("ul", { cls: "msgs" }), controls = el("div", { cls: "row" });
+    box.appendChild(list); box.appendChild(controls); box.appendChild(msgs);
+    function current() { return getIn(sec.name, k.key); }
+    function store(v) {
+      var empty = v === undefined || (Array.isArray(v) && !v.length) || (HB.plainObj(v) && !Object.keys(v).length);
+      setIn(sec.name, k.key, empty ? undefined : v);
+      box.classList.toggle("is-set", !empty);
+    }
+    function render() {
+      list.textContent = ""; controls.textContent = "";
+      var v = current();
+      box.classList.toggle("is-set", v !== undefined);
+      if (k.struct.kind === "zones") {
+        var zones = HB.plainObj(v) ? v : HB.obj();
+        Object.keys(zones).forEach(function (z) {
+          if (!HB.plainObj(zones[z])) {
+            list.appendChild(el("div", { cls: "extra" }, ["fw.zones." + z + " isn't a table: ", el("code", { text: HB.repr(zones[z]) })]));
+            return;
+          }
+          list.appendChild(itemEditor(k.struct, zones[z], "[fw.zones." + z + "]", function () {
+            delete zones[z]; store(zones); render();
+          }, function () { store(zones); }));
+        });
+        var name = el("input", { type: "text", placeholder: "zone name, e.g. public", spellcheck: "false" });
+        controls.appendChild(name);
+        controls.appendChild(el("button", { type: "button", text: "add zone", onclick: function () {
+          var z = name.value.trim();
+          if (!z || has(zones, z)) { name.focus(); return; }
+          zones[z] = HB.obj(); store(zones); render();
+        } }));
+      } else {
+        var items = Array.isArray(v) ? v : [];
+        items.forEach(function (item, idx) {
+          if (!HB.plainObj(item)) {
+            list.appendChild(el("div", { cls: "extra" }, ["item " + (idx + 1) + " isn't a table: ", el("code", { text: HB.repr(item) })]));
+            return;
+          }
+          list.appendChild(itemEditor(k.struct, item, (k.struct.kind === "tables" ? "[[" + key + "]] " : "") + "#" + (idx + 1), function () {
+            items.splice(idx, 1); store(items); render();
+          }, function () { store(items); }));
+        });
+        controls.appendChild(el("button", { type: "button", text: "add one", onclick: function () {
+          items.push(HB.obj()); store(items); render();
+        } }));
+      }
+    }
+    reset.addEventListener("click", function () { setIn(sec.name, k.key, undefined); render(); });
+    fields.push({ key: key, el: box, msgs: msgs, read: render, text: (key + " " + k.note).toLowerCase() });
+    return box;
+  }
+
+  /* ---- the page ---- */
+  function build() {
+    var form = $("form"), nav = $("nav");
+    SCHEMA.groups.forEach(function (g) {
+      nav.appendChild(el("h3", { text: g.name }));
+      g.sections.forEach(function (name) {
+        var sec = SCHEMA.sections.filter(function (s) { return s.name === name; })[0];
+        var body = el("div", { cls: "body" });
+        if (sec.note) body.appendChild(el("p", { cls: "intro", text: sec.note }));
+        sec.keys.forEach(function (k) { body.appendChild(k.struct ? structField(sec, k) : field(sec, k)); });
+        var extra = el("div", { cls: "extra", hidden: "" });
+        body.appendChild(extra);
+        var state = el("span", { cls: "state" });
+        var d = el("details", { cls: "section", id: "s-" + name }, [
+          el("summary", {}, [el("h2", { text: sec.title }), el("code", { text: "[" + name + "]" }), state]), body]);
+        d._state = state; d._extra = extra;
+        sectionEls[name] = d;
+        form.appendChild(d);
+        var count = el("span", { cls: "count", hidden: "" });
+        var a = el("a", { href: "#s-" + name, onclick: function (e) { e.preventDefault(); reveal(name); } },
+                   [el("span", { text: sec.title }), count]);
+        a._count = count;
+        navLinks[name] = a;
+        nav.appendChild(a);
+      });
+    });
+    var other = el("details", { cls: "section", id: "s-other", hidden: "" }, [
+      el("summary", {}, [el("h2", { text: "Not hb's" }), el("code", { text: "other tables" })]),
+      el("div", { cls: "body" }, [el("p", { cls: "intro", text: "Tables and keys in the file that hb has no section for. They are kept in the output; hb config check warns about each." }),
+        el("div", { id: "other-list" })])]);
+    sectionEls._other = other;
+    form.appendChild(other);
+  }
+
+  function reveal(name, key) {
+    var d = sectionEls[name] || sectionEls._other;
+    d.open = true;
+    var target = d;
+    if (key) fields.forEach(function (f) { if (f.key === key) target = f.el; });
+    target.scrollIntoView({ behavior: "smooth", block: "start" });
+    target.classList.add("flash");
+    setTimeout(function () { target.classList.remove("flash"); }, 1200);
+  }
+
+  function readAll() {
+    fields.forEach(function (f) { f.read(); });
+    SCHEMA.sections.forEach(function (sec) {
+      var d = sectionEls[sec.name], t = doc[sec.name];
+      if (HB.plainObj(t) && Object.keys(t).length) d.open = true;
+    });
+  }
+
+  function renderUnknown() {
+    var known = HB.obj();
+    SCHEMA.sections.forEach(function (s) { known[s.name] = s.keys.map(function (k) { return k.key; }); });
+    SCHEMA.sections.forEach(function (sec) {
+      var box = sectionEls[sec.name]._extra, t = doc[sec.name];
+      box.textContent = "";
+      var extra = HB.plainObj(t) ? Object.keys(t).filter(function (k) { return known[sec.name].indexOf(k) < 0; }) : [];
+      box.hidden = !extra.length;
+      if (!extra.length) return;
+      box.appendChild(el("p", { style: "margin:0 0 6px", text: "Not settings hb knows (a typo?). They stay in the file until you remove them:" }));
+      extra.forEach(function (k) {
+        box.appendChild(el("div", {}, [el("code", { text: k + " = " + HB.repr(t[k]) }), " ",
+          el("button", { cls: "link", type: "button", text: "remove", onclick: function () {
+            delete t[k]; if (!Object.keys(t).length) delete doc[sec.name]; changed(); } })]));
+      });
+    });
+    var list = $("other-list"), others = Object.keys(doc).filter(function (k) { return !known[k]; });
+    list.textContent = "";
+    sectionEls._other.hidden = !others.length;
+    others.forEach(function (k) {
+      list.appendChild(el("div", { cls: "extra" }, [el("code", { text: (HB.plainObj(doc[k]) ? "[" + k + "] " : k + " = ") + HB.repr(doc[k]) }), " ",
+        el("button", { cls: "link", type: "button", text: "remove", onclick: function () { delete doc[k]; changed(); } })]));
+    });
+  }
+
+  var pending = null;
+  function changed() {
+    if (pending) return;
+    pending = setTimeout(function () { pending = null; refresh(); }, 60);
+  }
+  function refresh() {
+    $("output").textContent = HB.dump(doc, SCHEMA);
+    var res = HB.check(doc, SCHEMA);
+    var v = $("verdict");
+    v.className = "verdict " + res.verdict.level;
+    v.textContent = res.verdict.text;
+    var ul = $("problems");
+    ul.textContent = "";
+    var byKey = HB.obj();
+    res.problems.forEach(function (p) {
+      (byKey[p.key] = byKey[p.key] || []).push(p);
+      var sec = p.key.split(".")[0].replace(/\[.*/, "");
+      var li = el("li", { onclick: function () { reveal(sec, p.key.replace(/\[.*$/, "")); } },
+        [el("span", { cls: "lvl msg-" + p.level, text: p.level }), p.text]);
+      ul.appendChild(li);
+    });
+    if (!res.problems.length) ul.appendChild(el("li", { cls: "muted", text: "Nothing to say." }));
+    fields.forEach(function (f) {
+      var mine = [];
+      Object.keys(byKey).forEach(function (k) { if (k === f.key || k.indexOf(f.key + "[") === 0) mine = mine.concat(byKey[k]); });
+      f.msgs.textContent = "";
+      mine.forEach(function (p) { f.msgs.appendChild(el("li", { cls: "msg-" + p.level, text: p.text })); });
+      f.el.classList.toggle("has-fail", mine.some(function (p) { return p.level === "fail"; }));
+      f.el.classList.toggle("has-warn", mine.some(function (p) { return p.level === "warn"; }));
+    });
+    SCHEMA.sections.forEach(function (sec) {
+      var t = doc[sec.name], n = HB.plainObj(t) ? Object.keys(t).length : 0;
+      var bad = res.problems.filter(function (p) { return p.key.split(".")[0] === sec.name && p.level !== "hint"; });
+      var a = navLinks[sec.name], c = a._count;
+      c.hidden = !n && !bad.length;
+      c.textContent = bad.length ? "!" + (n ? " " + n : "") : String(n);
+      c.className = "count" + (bad.some(function (p) { return p.level === "fail"; }) ? " bad" : bad.length ? " meh" : "");
+      sectionEls[sec.name]._state.textContent = n ? n + " set" : "";
+    });
+    renderUnknown();
+  }
+
+  function load(text, source) {
+    var msg = $("import-msg");
+    try {
+      var data = HB.parse(text);
+      doc = data;
+      readAll();
+      refresh();
+      msg.className = "muted";
+      msg.textContent = "Read " + (source || "the text") + ": " + Object.keys(doc).length + " tables. Edit it on the left.";
+      showTab("out");
+      return true;
+    } catch (e) {
+      if (!(e instanceof HB.TomlError)) throw e;
+      msg.className = "msg-fail";
+      msg.textContent = "Not read: line " + e.line + ": " + e.message + ". hb can't read it either: fix it and read it again.";
+      var v = $("verdict");
+      v.className = "verdict fail";
+      v.textContent = "fail: line " + e.line + ": " + e.message;
+      return false;
+    }
+  }
+
+  function showTab(which) {
+    $("pane-out").hidden = which !== "out";
+    $("pane-in").hidden = which !== "in";
+    $("tab-out").setAttribute("aria-selected", String(which === "out"));
+    $("tab-in").setAttribute("aria-selected", String(which === "in"));
+  }
+
+  function filter(q) {
+    q = q.trim().toLowerCase();
+    var visible = HB.obj();
+    fields.forEach(function (f) {
+      var on = !q || f.text.indexOf(q) >= 0;
+      f.el.classList.toggle("hidden", !on);
+      if (on) visible[f.key.split(".")[0]] = true;
+    });
+    SCHEMA.sections.forEach(function (sec) {
+      var on = !q || visible[sec.name] || sec.title.toLowerCase().indexOf(q) >= 0;
+      sectionEls[sec.name].hidden = !on;
+      navLinks[sec.name].classList.toggle("hidden", !on);
+      if (q && on) sectionEls[sec.name].open = true;
+    });
+  }
+
+  function init() {
+    build();
+    readAll();
+    refresh();
+    $("tab-out").addEventListener("click", function () { showTab("out"); });
+    $("tab-in").addEventListener("click", function () { showTab("in"); });
+    $("act-import").addEventListener("click", function () { showTab("in"); $("import-text").focus(); });
+    $("import-read").addEventListener("click", function () { load($("import-text").value, "the pasted text"); });
+    $("import-file").addEventListener("change", function (e) {
+      var f = e.target.files[0];
+      if (f) f.text().then(function (t) { $("import-text").value = t; load(t, f.name); });
+    });
+    document.addEventListener("dragover", function (e) { e.preventDefault(); });
+    document.addEventListener("drop", function (e) {
+      e.preventDefault();
+      var f = e.dataTransfer.files[0];
+      if (f) f.text().then(function (t) { $("import-text").value = t; load(t, f.name); });
+    });
+    $("act-copy").addEventListener("click", function () {
+      var text = $("output").textContent, b = $("act-copy");
+      (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(
+        function () { b.textContent = "Copied"; setTimeout(function () { b.textContent = "Copy"; }, 1200); },
+        function () { showTab("out"); var r = document.createRange(); r.selectNodeContents($("output"));
+                      var s = getSelection(); s.removeAllRanges(); s.addRange(r); });
+    });
+    $("act-download").addEventListener("click", function () {
+      var url = URL.createObjectURL(new Blob([$("output").textContent], { type: "text/plain" }));
+      var a = el("a", { href: url, download: "hb.toml" });
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    });
+    $("act-clear").addEventListener("click", function () {
+      if (Object.keys(doc).length && !confirm("Start over? What you set here goes.")) return;
+      doc = HB.obj();
+      Object.keys(sectionEls).forEach(function (k) { sectionEls[k].open = false; });
+      readAll(); refresh();
+    });
+    $("filter").addEventListener("input", function (e) { filter(e.target.value); });
+    window.hbPage = { load: load, doc: function () { return doc; } };   // for tests
+  }
+  init();
+})();
+</script>
+</body>
+</html>
