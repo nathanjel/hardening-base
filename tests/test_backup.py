@@ -118,6 +118,20 @@ class CoverageTest(unittest.TestCase):
         self.assertEqual(rc, 2, line)
         self.assertRegex(line, r"^fail: last backup 0 h ago; the repository's disk is 9[7-9]% full, \S+ free: "
                                r"the next one may not fit \(backup.repo_fail_pct\)$")
+        with open(f"{d}/state/hb-backup/last-ok", "w") as f:              # Codex 10 Dec: stale AND full: the
+            f.write(f"{now - 30 * 3600}\n")                                # full disk isn't hidden behind it
+        rc, line = check(1000)
+        self.assertEqual(rc, 2, line)
+        self.assertRegex(line, r"^fail: last backup 30 h ago; the repository's disk is 9[7-9]% full, \S+ free: the next")
+        self.assertRegex(check(512)[1], r"^warn: last good backup 30 h ago; the repository's disk is 5[0-2]% full")
+        with open(f"{d}/state/hb-backup/last-ok", "w") as f:
+            f.write(f"{now}\n")
+        with open(f"{d}/hb.toml") as f:                                    # restic's "local:" spelling of a folder
+            text = f.read().replace(f'repo = "{d}/repo"', f'repo = "local:{d}/repo"')
+        with open(f"{d}/hb.toml", "w") as f:
+            f.write(text)
+        self.assertEqual(check(1000)[0], 2)
+        self.config([f"{d}/a"])
         with open(f"{d}/hb.toml") as f:                                    # its own limits
             text = f.read().replace("[backup]\n", "[backup]\nrepo_warn_pct = 99\nrepo_fail_pct = 100\n")
         with open(f"{d}/hb.toml", "w") as f:

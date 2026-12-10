@@ -312,9 +312,12 @@ def chk_bug_fixes(cfg):
         if value not in lists[key]:
             return 1, f"{UU_FIXES} is written, but apt doesn't read it as {key} (another file clears the list?)"
         return 0, "unattended-upgrades takes the bug fixes too (<codename>-updates), not only the security updates"
+    # what the box's own rules take is theirs, and a broad one ("origin=Ubuntu") takes the bug fixes
+    # too: only what hb knows is said (Codex review 10 Dec)
     if any("-updates" in v for k in FIXES_LINE_KEYS for v in lists[k]):
-        return 0, "bug fixes too, by this box's own apt settings (upgrade.bug_fixes is false: hb adds nothing)"
-    return 0, "security updates only; the bug fixes (<codename>-updates) wait for apt upgrade (upgrade.bug_fixes)"
+        return 0, "hb adds nothing (upgrade.bug_fixes is false); this box's own apt settings name <codename>-updates"
+    return 0, ("hb adds nothing (upgrade.bug_fixes is false): unattended-upgrades takes what this box's apt "
+               "settings allow (the distribution's default: security updates only)")
 
 
 
@@ -997,11 +1000,23 @@ def first_night(cfg, debian=False):
 
 
 def verdict_apt(cfg, st):
-    """Debian, Ubuntu: (rc, line) when unattended-upgrades or dpkg needs telling about, else None."""
+    """Debian, Ubuntu: (rc, line) when unattended-upgrades or dpkg needs telling about, else None:
+    the worst of its settings and of what it did (a timer out of place mustn't hide a half-installed
+    package: Codex review 10 Dec); as bad, the settings first (they say what apply changes)."""
+    found = []
     for name, chk in (("unattended", chk_unattended), ("apt_timer", chk_apt_timer), ("bug_fixes", chk_bug_fixes)):
         rc, line = chk(cfg)
         if rc:
-            return rc, f"{['ok', 'warn', 'fail'][rc]}: {line}" + (" (sudo hb upgrade apply)" if name != "unattended" and rc == 1 else "")
+            found.append((rc, f"{['ok', 'warn', 'fail'][rc]}: {line}"
+                              + (" (sudo hb upgrade apply)" if name != "unattended" and rc == 1 else "")))
+    ran = verdict_apt_run(cfg, st)
+    if ran:
+        found.append(ran)
+    return max(found, key=lambda f: f[0]) if found else None      # max keeps the first of the worst
+
+
+def verdict_apt_run(cfg, st):
+    """What unattended-upgrades and dpkg did: (rc, line), or None when all went well."""
     if st.get("dpkg_audit"):
         return 2, f"fail: {st['dpkg_audit']}"
     a = st.get("apt")

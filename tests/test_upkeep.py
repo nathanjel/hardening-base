@@ -557,6 +557,11 @@ class DebianUpgradeTest(unittest.TestCase):
         self.assertFalse(self.fake.did("snap", "refresh") or self.fake.did("systemctl", "reboot"))
         self.assertEqual(up.verdict(c), (2, "fail: dpkg left php8.5-fpm half-installed or half-configured "
                                             "(dpkg --audit; sudo dpkg --configure -a)"))
+        os.unlink(up.UU_DROPIN)                                 # Codex 10 Dec: a timer out of place (a warning)
+        self.fake.reload()                                      # mustn't hide it
+        self.assertEqual(up.verdict(c)[0], 2)
+        self.assertIn("half-installed", up.verdict(c)[1])
+        up.fix_apt_timer(c)
         self.fake.audit, self.fake.pgrep = "", "dpkg"           # dpkg runs: half-done by design, not asked
         self.fake.calls.clear()
         self.assertEqual(up.do_run(c, now=NIGHT), 2)
@@ -638,8 +643,9 @@ class DebianUpgradeTest(unittest.TestCase):
 
     def test_bug_fixes_come_with_the_security_updates_when_asked(self):
         c = cfg(snaps=[])
-        self.assertEqual(up.chk_bug_fixes(c), (0, "security updates only; the bug fixes (<codename>-updates) wait for "
-                                                  "apt upgrade (upgrade.bug_fixes)"))
+        self.assertEqual(up.chk_bug_fixes(c), (0, "hb adds nothing (upgrade.bug_fixes is false): unattended-upgrades "
+                                                  "takes what this box's apt settings allow (the distribution's "
+                                                  "default: security updates only)"))
         on = cfg(snaps=[], bug_fixes=True)
         rc, line = up.chk_bug_fixes(on)
         self.assertEqual((rc, line), (1, "will let unattended-upgrades take the release's bug fixes too, not only its "
@@ -665,8 +671,8 @@ class DebianUpgradeTest(unittest.TestCase):
         self.assertEqual(up.do_plan(c, apply=True, yes=True), 0)
         self.assertFalse(os.path.exists(up.UU_FIXES))
         self.fake.aptconf = APT_CONFIG + 'Unattended-Upgrade::Allowed-Origins:: "${distro_id}:${distro_codename}-updates";\n'
-        self.assertEqual(up.chk_bug_fixes(c), (0, "bug fixes too, by this box's own apt settings (upgrade.bug_fixes "
-                                                  "is false: hb adds nothing)"))
+        self.assertEqual(up.chk_bug_fixes(c), (0, "hb adds nothing (upgrade.bug_fixes is false); this box's own apt "
+                                                  "settings name <codename>-updates"))
         self.assertIsNone(up.fix_bug_fixes(c))                              # nothing of hb's to remove
         with open(os.path.join(self.root, "etc/os-release"), "w") as f:     # Debian: by its codename
             f.write("ID=debian\nVERSION_CODENAME=trixie\n")

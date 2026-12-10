@@ -2,6 +2,8 @@
 import os
 import sys
 import tempfile
+import shutil
+import subprocess
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir, "lib"))
@@ -43,6 +45,29 @@ class ConfigTest(unittest.TestCase):
     def test_unknown_key_raises(self):
         with self.assertRaises(KeyError):
             config.get(self.load_text(""), "k8s.nope")
+
+    def test_a_setting_of_the_wrong_type_is_found(self):
+        # Codex review 10 Dec: an allowlist written as a string matched every path, letter by letter
+        data = {"integrity": {"web_writable_allowed": "/srv/site/uploads"}, "upgrade": {"enabled": "yes", "snaps": []},
+                "busy": {"max_load": 2, "idle_minutes": 1.5}, "fw": {"zones": []}, "health": {"disk_warn_pct": True}}
+        self.assertEqual(sorted(config.wrong_types(data)), sorted([
+            "integrity.web_writable_allowed: a list, not '/srv/site/uploads'",
+            "upgrade.enabled: true or false, not 'yes'",
+            "busy.idle_minutes: a whole number, not 1.5",                 # max_load 2 is fine: a decimal takes it
+            "fw.zones: a table, not []",
+            "health.disk_warn_pct: a whole number, not True"]))
+        self.assertEqual(config.wrong_types({"fw": {"zones": {"public": {"services": ["ssh"]}}}, "nope": 1}), [])
+        # Codex round 2: hb certs and hb disk take decimals where their defaults are whole
+        self.assertEqual(config.wrong_types({"certs": {"warn_days": 7.5}, "disk": {"show_gb": 0.5, "stale_gb": 1.5}}), [])
+        self.assertEqual(config.wrong_types({"certs": {"warn_days": "7"}}), ["certs.warn_days: a number, not '7'"])
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(f"{d}/hb.toml", "w") as f:                               # hb config check says so, as a failure
+            f.write('[integrity]\nweb_writable_allowed = "/srv/site/uploads"\n')
+        r = subprocess.run([os.path.join(config.REPO, "tools", "hb-config"), "check"], capture_output=True, text=True,
+                           env={**os.environ, "HB_CONFIG": f"{d}/hb.toml"}, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.strip()), (2, f"fail: {d}/hb.toml: integrity.web_writable_allowed: "
+                                                               "a list, not '/srv/site/uploads'"))
 
     def test_unknown_keys_flags_typos(self):
         data = {"harden": {"remove_acounts": []}, "extra": {}}

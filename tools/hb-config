@@ -5,6 +5,9 @@
   hb config path      print the host file in use
   hb config show      print the merged configuration
   hb config check     parse the host file and flag unknown keys (exit 0 ok, 1 warn, 2 fail)
+
+A setting whose type isn't its default's fails the check (a list written as a string, "yes" for
+true): a mistyped allowlist, for one, would match every path, letter by letter.
 """
 import os
 import sys
@@ -42,6 +45,10 @@ def check():
         data = config.read_host_file()
     except (OSError, tomllib.TOMLDecodeError) as e:
         print(f"fail: {p}: {e}")
+        return 2
+    wrong = config.wrong_types(data)
+    if wrong:                      # a mistyped setting can quietly turn a check off: never only a note
+        print(f"fail: {p}: {'; '.join(wrong)}")
         return 2
     notes = []
     unknown = config.unknown_keys(data)

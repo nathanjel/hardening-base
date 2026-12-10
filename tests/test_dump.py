@@ -115,6 +115,7 @@ class DumpTest(unittest.TestCase):
         c = copy.deepcopy(config.DEFAULTS)
         c["backup"]["dumps"] = [{"images": ["postgres", "postgresql"], "command": PG}] if dumps is None else dumps
         c["backup"]["paths"] = [p.replace("/var/lib/hb", self.state) for p in paths]
+        c["backup"]["repo"] = "/srv/restic"                              # hb's backup takes them off the box
         if max_mb is not None:
             c["backup"]["dumps_max_mb"] = max_mb
         return c
@@ -836,23 +837,32 @@ class DumpTest(unittest.TestCase):
         self.assertIn("isn't in backup.paths", dump.verdict(cfg)[1])
         cfg["backup"]["repo"] = ""
         self.assertEqual(dump.verdict(cfg), (1, "warn: the dumps stay on this box (no backup.repo yet)"))
+        cfg["backup"]["paths"] = [self.state]                              # Codex 10 Dec: paths alone copy nothing
+        self.assertEqual(dump.verdict(cfg), (1, "warn: the dumps stay on this box (no backup.repo yet)"))
         cfg["backup"]["elsewhere"] = "the provider's nightly backups"             # the whole disk is, the dumps with it
         rc, line = dump.verdict(cfg)
         self.assertEqual(rc, 0, line)
         self.assertRegex(line, r"^ok: 3 dumps made 0 h ago, [0-9.]+ MB; off the box with the provider's nightly backups$")
-        cfg["backup"]["repo"] = "/srv/restic"                              # hb's own backup: its paths count again
+        cfg["backup"]["repo"], cfg["backup"]["paths"] = "/srv/restic", []  # hb's own backup: its paths count again
         self.assertIn("isn't in backup.paths", dump.verdict(cfg)[1])
 
     def test_the_timer_stands_aside_where_hb_backup_dumps(self):
         ran = []
         c = copy.deepcopy(config.DEFAULTS)
+        timer = ["active"]
         with mock.patch.object(dump.os, "geteuid", lambda: 0), \
                 mock.patch.object(dump.config, "load", lambda: c), \
                 mock.patch.object(dump, "do_run", lambda cfg: ran.append(1) or 0), \
+                mock.patch.object(dump.util, "run", lambda *cmd, **kw: (0 if timer[0] == "active" else 3, timer[0] + "\n", "")
+                                  if cmd[:3] == ("systemctl", "is-active", "hb-backup.timer") else (1, "", "")), \
                 contextlib.redirect_stdout(io.StringIO()):
             c["backup"]["repo"] = "s3:somewhere"
             self.assertEqual(dump.main(["hb-dump", "run", "--timer"]), 0)
             self.assertEqual(ran, [])
+            timer[0] = "inactive"                                           # Codex 10 Dec: a repository, no backups
+            self.assertEqual(dump.main(["hb-dump", "run", "--timer"]), 0)
+            self.assertEqual(ran, [1])
+            ran.clear()
             self.assertEqual(dump.main(["hb-dump", "run"]), 0)                 # by hand, or the backup's: runs
             c["backup"]["repo"] = ""
             self.assertEqual(dump.main(["hb-dump", "run", "--timer"]), 0)     # a box without backups
@@ -882,6 +892,10 @@ class DumpTest(unittest.TestCase):
                 self.assertIsNone(dump.into_twice("p", [*dump.KUBECTL, "exec"], 10, timeout=dump.STREAM_WAIT - 1)[4])
                 self.assertIsNone(dump.into_twice("p", ["docker", "exec"], 10, timeout=600)[4])   # not kubectl's
                 self.assertEqual(len(calls), 2)
+                broke = 'error: unable to upgrade connection: container not found ("postgresql")'   # Codex 10 Dec:
+                calls.clear()                                                                       # for good
+                self.assertIsNone(dump.into_twice("p", [*dump.KUBECTL, "exec"], 10, timeout=dump.STREAM_WAIT + 60)[4])
+                self.assertEqual(len(calls), 1)
             # a server on the box: never a second try (what was checked before the first may not hold)
             calls.clear()
             t = {"prefix": [], "command": ["x"], "started": (300, "500")}
@@ -1374,7 +1388,7 @@ class HostTest(unittest.TestCase):
             rec = dump.dump_all(b)
         self.assertEqual(rec["errors"], {"host": "pid 200 (mariadbd) can't be looked at: Permission denied"})
         cfg = copy.deepcopy(config.DEFAULTS)
-        cfg["backup"].update(dumps_auto=["mysql"], paths=[self.state])
+        cfg["backup"].update(dumps_auto=["mysql"], paths=[self.state], repo="/srv/restic")
         self.assertEqual(dump.verdict(cfg), (1, "warn: the box's servers couldn't be listed (sudo hb dump status)"))
         with mock.patch.object(dump, "program", lambda pid: (None, None)):     # gone: nothing to say
             self.assertEqual(dump.host_places(), ([], None))
@@ -1823,7 +1837,7 @@ class HostTest(unittest.TestCase):
     def test_a_server_on_the_box_nothing_dumps_is_noted(self):
         self.box()
         cfg = copy.deepcopy(config.DEFAULTS)
-        cfg["backup"].update(dumps_auto=["postgres"], paths=[self.state])
+        cfg["backup"].update(dumps_auto=["postgres"], paths=[self.state], repo="/srv/restic")
         with mock.patch.object(dump, "redis_conf", lambda pid, name: None), \
                 mock.patch.object(dump, "dump_one", lambda t, dest, limit, timeout=0: (None, 5, None)), \
                 mock.patch.object(dump, "list_databases", lambda t, scratch, timeout=0: ([b"app"], None)):
@@ -1895,7 +1909,7 @@ class EngineTest(unittest.TestCase):
 
     def cfg(self, auto=("postgres", "mysql", "redis"), dumps=()):
         c = copy.deepcopy(config.DEFAULTS)
-        c["backup"].update(dumps_auto=list(auto), dumps=list(dumps), paths=[self.state])
+        c["backup"].update(dumps_auto=list(auto), dumps=list(dumps), paths=[self.state], repo="/srv/restic")
         return c
 
     def test_running_containers_by_their_names(self):

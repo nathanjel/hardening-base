@@ -305,8 +305,9 @@ hours_since() { echo $(( ($(date +%s) - $1) / 3600 )); }
 # How full the filesystem holding a repository that is a folder is ("81 99G"), or nothing: a
 # repository restic reaches over the network (s3:, sftp:, rest:, ...) has no disk of ours to read.
 repo_disk() {
-  [ -d "$REPO" ] || return 0                       # a remote one isn't a folder (nor one not made yet)
-  df -P -h "$REPO" 2>/dev/null | awk 'NR == 2 {sub(/%$/, "", $5); print $5, $4}'
+  local path="${REPO#local:}"                      # restic's own spelling of a folder (Codex review 10 Dec)
+  [ -d "$path" ] || return 0                       # a remote one isn't a folder (nor one not made yet)
+  df -P -h "$path" 2>/dev/null | awk 'NR == 2 {sub(/%$/, "", $5); print $5, $4}'
 }
 
 cmd_check() {
@@ -320,17 +321,19 @@ cmd_check() {
   ok="$(cat "$STATUS/last-ok" 2>/dev/null)"
   [ -n "$ok" ] || { echo "warn: no backup yet (hb backup init, then hb backup run)"; return 1; }
   h="$(hours_since "$ok")"
-  [ "$h" -ge "$fail" ] && { echo "fail: last good backup $h h ago"; return 2; }
-  [ "$h" -ge "$warn" ] && { echo "warn: last good backup $h h ago"; return 1; }
-  local pct free disk=""
+  # the disk first: an old backup's warning mustn't hide a disk the next one won't fit on (Codex 10 Dec)
+  local pct free disk="" full=0
   read -r pct free <<< "$(repo_disk)"
   if [ -n "$pct" ]; then
     disk="; the repository's disk is $pct% full, $free free"
-    [ "$pct" -ge "$(cfg backup.repo_fail_pct)" ] \
-      && { echo "fail: last backup $h h ago$disk: the next one may not fit (backup.repo_fail_pct)"; return 2; }
-    [ "$pct" -ge "$(cfg backup.repo_warn_pct)" ] \
-      && { echo "warn: last backup $h h ago$disk (backup.repo_warn_pct; hb backup maintain prunes by keep_*)"; return 1; }
+    [ "$pct" -ge "$(cfg backup.repo_warn_pct)" ] && full=1
+    [ "$pct" -ge "$(cfg backup.repo_fail_pct)" ] && full=2
   fi
+  [ "$h" -ge "$fail" ] && { echo "fail: last good backup $h h ago${disk}"; return 2; }
+  [ "$full" = 2 ] && { echo "fail: last backup $h h ago$disk: the next one may not fit (backup.repo_fail_pct)"; return 2; }
+  [ "$h" -ge "$warn" ] && { echo "warn: last good backup $h h ago${disk}"; return 1; }
+  [ "$full" = 1 ] \
+    && { echo "warn: last backup $h h ago$disk (backup.repo_warn_pct; hb backup maintain prunes by keep_*)"; return 1; }
   read -r _ _ rc 2>/dev/null < "$STATUS/last-run"
   [ "${rc:-0}" -eq 3 ] && { echo "warn: last backup $h h ago skipped unreadable files (see $STATUS/last-run.log)"; return 1; }
   local missing left

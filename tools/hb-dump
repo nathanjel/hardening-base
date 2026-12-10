@@ -168,6 +168,8 @@ STREAM_BROKE = re.compile(r"error (?:reading from|writing to) error stream|webso
                           r"|error dialing backend|error sending request|http2: client connection lost"
                           r"|The connection to the server .* was refused|net/http: TLS handshake timeout")
 STREAM_WAIT = 30                                # seconds: a restarting kubelite is back by then
+# ... but not when the same words carry what no second try changes (Codex review 10 Dec)
+STREAM_FOR_GOOD = re.compile(r"not found|does not exist|forbidden|unauthorized", re.I)
 STREAM_LOST = "lost its kubectl stream"         # "(run twice: the first lost its kubectl stream)"
 LIST_TIMEOUT = 300                              # seconds for one container's list of databases
 RUN_SECONDS = 4 * 3600                          # for a whole run: what's left after it isn't run
@@ -1396,6 +1398,13 @@ def exec_cmd(t, command):
     return [*t["prefix"], *command]
 
 
+def backup_timer_on():
+    """Whether hb-backup.timer is scheduled (active), so it dumps with each backup: enabled but
+    stopped, it runs nothing (Codex review 10 Dec)."""
+    rc, out, _ = util.run("systemctl", "is-active", "hb-backup.timer", timeout=30)
+    return rc == 0 and out.strip() == "active"
+
+
 def into_twice(part, cmd, limit, over=None, timeout=TIMEOUT, env=None, creds=None, again=True):
     """into(), once more when a signal hb didn't send ended it, or kubectl's stream to the pod
     broke: (exit code, error output, stop, bytes, why it ran twice or None)."""
@@ -1411,7 +1420,7 @@ def into_twice(part, cmd, limit, over=None, timeout=TIMEOUT, env=None, creds=Non
     # kubectl's stream broke: on a busy box the API server, in the same process as the leader
     # elections, can miss a lease and restart; it is back within seconds
     elif again and stop is None and rc and rc > 0 and cmd[:len(KUBECTL)] == KUBECTL and STREAM_BROKE.search(err) \
-            and end - time.monotonic() > STREAM_WAIT:
+            and not STREAM_FOR_GOOD.search(err) and end - time.monotonic() > STREAM_WAIT:
         retried = STREAM_LOST
         time.sleep(STREAM_WAIT)
         rc, err, stop, size = into(part, cmd, limit, over, end - time.monotonic(), env=env, creds=creds)
@@ -1733,10 +1742,14 @@ def verdict(cfg, now=None):
         return 2, f"fail: {problem}"
     if not configured(b):
         return 0, "ok: not configured (backup.dumps and backup.dumps_auto are empty)"
-    notes = ([] if in_paths(b["paths"], folder()) else
-             [f"{folder()} isn't in backup.paths"] if b["repo"] else
-             [] if b["elsewhere"] else                 # the whole disk is backed up, the dumps with it
-             ["the dumps stay on this box (no backup.repo yet)"])
+    # where the dumps go from here: hb's backup (if its paths take the folder), the provider's backup
+    # of the whole disk, or nowhere (backup.paths alone copies nothing: Codex review 10 Dec)
+    if b["repo"]:
+        notes = [] if in_paths(b["paths"], folder()) else [f"{folder()} isn't in backup.paths"]
+    elif b["elsewhere"]:
+        notes = []
+    else:
+        notes = ["the dumps stay on this box (no backup.repo yet)"]
     rec = read_record()
     if not rec:
         return 1, "warn: " + "; ".join(["no dumps yet (sudo hb dump run, or the next backup)"] + notes)
@@ -1959,9 +1972,10 @@ def main(argv):
         print(f"error: {problem}", file=sys.stderr)
         return 2
     if verb == "run":
-        if "--timer" in argv[2:] and cfg["backup"]["repo"]:
+        if "--timer" in argv[2:] and cfg["backup"]["repo"] and backup_timer_on():
             # hb backup dumps first with each backup, and its restic reads the dumps after the lock
-            # is gone: a timer's run then could swap the folder in the middle of that read
+            # is gone: a timer's run then could swap the folder in the middle of that read. Only
+            # when hb-backup.timer runs: a repository named without it dumps here (Codex 10 Dec)
             print("hb backup dumps the databases with each backup: hb-dump.timer isn't needed here")
             return 0
         return do_run(cfg)

@@ -340,6 +340,45 @@ def get(cfg, dotted):
     return node
 
 
+# whole-number defaults the tools read as any number (hb certs' thresholds, hb disk's sizes)
+ANY_NUMBER = {"certs.warn_days", "certs.fail_days", "certs.crl_warn_days", "certs.crl_max_age_hours",
+              "disk.show_gb", "disk.stale_gb"}
+
+
+def wrong_types(data, defaults=DEFAULTS, prefix=""):
+    """Settings whose type isn't their default's, as "key: what it should be": a list written
+    as a string, for one, which an allowlist reads letter by letter (Codex review 10 Dec). A
+    decimal default takes a whole number too; unknown keys are unknown_keys'."""
+    found = []
+    for key, val in data.items():
+        if key not in defaults:
+            continue
+        d, name = defaults[key], prefix + key
+        if isinstance(d, dict):
+            if not isinstance(val, dict):
+                found.append(f"{name}: a table, not {val!r}")
+            elif d:
+                found += wrong_types(val, d, f"{name}.")
+            continue
+        if isinstance(d, bool):
+            ok, want = isinstance(val, bool), "true or false"
+        elif isinstance(d, int) and name in ANY_NUMBER:
+            ok, want = isinstance(val, (int, float)) and not isinstance(val, bool), "a number"
+        elif isinstance(d, int):
+            ok, want = isinstance(val, int) and not isinstance(val, bool), "a whole number"
+        elif isinstance(d, float):
+            ok, want = isinstance(val, (int, float)) and not isinstance(val, bool), "a number"
+        elif isinstance(d, str):
+            ok, want = isinstance(val, str), "a string"
+        elif isinstance(d, list):
+            ok, want = isinstance(val, list), "a list"
+        else:
+            continue
+        if not ok:
+            found.append(f"{name}: {want}, not {val!r}")
+    return found
+
+
 def unknown_keys(data, defaults=DEFAULTS, prefix=""):
     """Dotted keys in a host file that hb doesn't know, usually typos. A table
     whose default is empty ({}, such as fw.zones) holds names the user picks;
