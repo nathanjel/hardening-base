@@ -404,10 +404,10 @@ elif me == "sudo" and "-k" in a and "--" in a:          # as runuser's user: CMD
     nopasswd = None                                     # the last rule matching CMD decides
     for f in [os.environ["HB_SUDOERS"]] + [os.path.join(sdir, f) for f in sorted(os.listdir(sdir)) if "." not in f]:
         for line in open(f).read().splitlines():
-            m = re.match(r"\s*(\S+)\s+ALL\s*=\s*\((ALL|root)(?:\s*:\s*ALL)?\)\s+(.*)$", line)
+            m = re.match(r"\\s*(\\S+)\\s+ALL\\s*=\\s*\\((ALL|root)(?:\\s*:\\s*ALL)?\\)\\s+(.*)$", line)
             if not m or line.lstrip().startswith("Defaults"): continue
             if not (m.group(1) == who or (m.group(1).startswith("%") and m.group(1)[1:] in mine)): continue
-            tags = re.match(r"((?:(?:NO)?(?:PASSWD|SETENV|EXEC):\s*)*)(.*)", m.group(3))
+            tags = re.match(r"((?:(?:NO)?(?:PASSWD|SETENV|EXEC):\\s*)*)(.*)", m.group(3))
             if tags.group(2).strip() == "ALL" or fnmatch.fnmatchcase(cmd, tags.group(2).strip()):
                 nopasswd = "NOPASSWD:" in tags.group(1)
     if nopasswd is None:
