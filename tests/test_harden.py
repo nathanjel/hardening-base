@@ -1,14 +1,18 @@
 """hb-harden's sshd drop-in (root_login and x11 share it), its journal item, its admins item and its
 NOPASSWD audit, as (namespace) root with sshd, systemctl, systemd-analyze, journalctl and the
 account tools faked; the other items not managed."""
+import fcntl
 import json
 import os
+import re
+import select
 import shutil
 import struct
 import zlib
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
@@ -316,7 +320,7 @@ class HardenTest(unittest.TestCase):
 # box's sudo is sudo-rs: sudo --version says so, visudo refuses timestamp_type and passprompt, and
 # sudo -l -U skips those lines (saying so on stderr) and lists the commands only.
 ACCOUNTS = """#!/usr/bin/env python3
-import json, os, re, shutil, sys, zlib
+import fnmatch, json, os, re, shutil, sys, zlib
 d = {d!r}
 me, a = os.path.basename(sys.argv[0]), sys.argv[1:]
 with open(d + "/calls.log", "a") as f:
@@ -327,11 +331,16 @@ U, G = db["users"], db["groups"]
 def gid(g): return 2000 + zlib.crc32(g.encode()) % 50000
 def primary(u): return U[u].get("primary", u)
 RS = os.path.exists(d + "/sudo-rs")                    # this box's sudo is sudo-rs
-def pw(u): return f"{{u}}:x:1000:{{gid(primary(u))}}::{{U[u].get('dir', '/home/' + u)}}:{{U[u]['shell']}}"
+def uid(u): return U[u].get("uid", 1000)
+def pw(u): return f"{{u}}:x:{{uid(u)}}:{{gid(primary(u))}}::{{U[u].get('dir', '/home/' + u)}}:{{U[u]['shell']}}"
 if me == "getent":
     kind, name = (a + [None])[:2]
     if kind == "passwd" and name is None:
         print("\\n".join(pw(u) for u in U)); sys.exit(0)
+    if kind == "shadow" and name in U:
+        print(f"{{name}}:{{U[name].get('pw', '!')}}:19000:0:99999:7:::"); sys.exit(0)
+    if kind == "passwd" and name is not None and name.isdigit():
+        name = next((u for u in U if str(uid(u)) == name), name)
     if kind == "passwd" and name in U:
         print(pw(name)); sys.exit(0)
     if kind == "group":
@@ -368,6 +377,7 @@ elif me == "groupadd":
 elif me == "usermod":
     g, name = a[a.index("-aG") + 1], a[-1]
     if g not in G or name not in U: sys.exit(6)
+    if os.path.exists(f"{{d}}/usermod-fails-for-{{name}}"): sys.exit(10)
     G[g].append(name); save()
 elif me == "gpasswd":
     name, g = a[a.index("-d") + 1], a[-1]
@@ -379,8 +389,37 @@ elif me == "visudo":
         os.path.join(os.environ["HB_SUDOERS_DIR"], f) for f in os.listdir(os.environ["HB_SUDOERS_DIR"])]
     bad = ["BROKEN"] + (["timestamp_type", "passprompt"] if RS else [])     # sudo-rs's visudo: unknown settings
     sys.exit(1 if any(b in open(f).read() for f in files if os.path.isfile(f) for b in bad) else 0)
+elif me in ("sudo", "sudo.ws", "sudo-rs") and a == ["-K"]:      # as runuser's user: its open sudo closed
+    who = os.environ.get("HB_FAKE_AS", "")
+    outside = who not in G.get("hb-admins", [])
+    sys.exit(1 if os.path.exists(f"{{d}}/{{me}}-K-fails") or (outside and os.path.exists(f"{{d}}/K-fails-outside")) else 0)
+elif me in ("sudo.ws", "sudo-rs") and a == ["--version"]:
+    print("Sudo version 1.9.17p2" if me == "sudo.ws" else "sudo-rs 0.2.13-0ubuntu1.2")
 elif me == "sudo" and a == ["--version"]:
     print("sudo-rs 0.2.13-0ubuntu1.2" if RS else "Sudo version 1.9.17p2")
+elif me == "sudo" and "-k" in a and "--" in a:          # as runuser's user: CMD as root, as sudo judges it
+    who, cmd = os.environ.get("HB_FAKE_AS", ""), a[a.index("--") + 1]
+    mine = {{primary(who)}} | {{g for g in G if who in G[g]}}
+    sdir = os.environ["HB_SUDOERS_DIR"]
+    nopasswd = None                                     # the last rule matching CMD decides
+    for f in [os.environ["HB_SUDOERS"]] + [os.path.join(sdir, f) for f in sorted(os.listdir(sdir)) if "." not in f]:
+        for line in open(f).read().splitlines():
+            m = re.match(r"\s*(\S+)\s+ALL\s*=\s*\((ALL|root)(?:\s*:\s*ALL)?\)\s+(.*)$", line)
+            if not m or line.lstrip().startswith("Defaults"): continue
+            if not (m.group(1) == who or (m.group(1).startswith("%") and m.group(1)[1:] in mine)): continue
+            tags = re.match(r"((?:(?:NO)?(?:PASSWD|SETENV|EXEC):\s*)*)(.*)", m.group(3))
+            if tags.group(2).strip() == "ALL" or fnmatch.fnmatchcase(cmd, tags.group(2).strip()):
+                nopasswd = "NOPASSWD:" in tags.group(1)
+    if nopasswd is None:
+        print(f"Sorry, user {{who}} is not allowed to execute '{{cmd}}' as root on box.", file=sys.stderr); sys.exit(1)
+    if nopasswd: sys.exit(0)
+    if "-n" in a:
+        print("sudo: a password is required", file=sys.stderr); sys.exit(1)
+    with open("/dev/tty", "w") as out:                  # a terminal can't be opened r+ (it doesn't seek)
+        out.write(f"[sudo] password for {{who}}: "); out.flush()
+    with open("/dev/tty") as tty:
+        typed = tty.readline().strip()
+    sys.exit(0 if typed and typed == U.get(who, {{}}).get("typed") else 1)
 elif me == "sudo":
     if a[:2] != ["-l", "-U"]: sys.exit(1)
     u = a[2]
@@ -414,6 +453,19 @@ elif me == "sudo":
     if bound and not RS:
         print(f"Runas and Command-specific defaults for {{u}}:\\n" + "\\n".join("    " + b for b in bound) + "\\n")
     print(f"User {{u}} {{may}} on box:\\n" + "\\n".join("    " + c for c in cmds))
+elif me == "runuser":                                  # runuser -u NAME -- CMD...: CMD as NAME (logged as such)
+    who, cmd = a[a.index("-u") + 1], a[a.index("--") + 1:]
+    with open(d + "/calls.log", "a") as f:
+        f.write("as " + who + ": " + os.path.basename(cmd[0]) + " " + " ".join(cmd[1:]) + "\\n")
+    os.execve(cmd[0], cmd, {{**os.environ, "HB_FAKE_AS": who}})
+elif me == "loginctl":
+    if a[:1] == ["show-session"]:
+        prop = a[a.index("-p") + 1]
+        owners = json.load(open(d + "/sessions.json")) if os.path.exists(d + "/sessions.json") else {{}}
+        print({{"Timestamp": "Thu 2026-12-10 09:00:00 UTC", "RemoteHost": "203.0.113.7",
+               "User": owners.get(a[1], "")}}.get(prop, ""))
+    elif a[:1] == ["terminate-session"]:
+        sys.exit(1 if os.path.exists(d + "/terminate-fails") else 0)
 elif me == "hb-totp":
     sys.exit(0 if a[:1] == ["ready"] and all(os.path.exists(f"{{d}}/enrolled/{{u}}") for u in a[1:]) else 1)
 """
@@ -457,13 +509,14 @@ class Accounts(unittest.TestCase):
         d = self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.bin, self.sudoers_d, self.pam = f"{d}/bin", f"{d}/sudoers.d", f"{d}/pam-sudo"
-        for sub in ("bin", "sudoers.d", "enrolled", "libexec", "home"):
+        for sub in ("bin", "sudoers.d", "enrolled", "libexec", "home", "proc", "probe"):
             os.makedirs(f"{d}/{sub}")
             os.chmod(f"{d}/{sub}", 0o755)
         with open(f"{self.bin}/accounts", "w") as f:
             f.write(ACCOUNTS.format(d=d))
         os.chmod(f"{self.bin}/accounts", 0o755)
-        for name in ("getent", "id", "useradd", "userdel", "groupadd", "usermod", "gpasswd", "visudo", "sudo", "hb-totp"):
+        for name in ("getent", "id", "useradd", "userdel", "groupadd", "usermod", "gpasswd", "visudo", "sudo", "hb-totp",
+                     "runuser", "loginctl"):
             os.symlink("accounts", f"{self.bin}/{name}")
         self.tree = f"{d}/opt/hb"                     # stands in for /opt/hb: hb-totp is a file there, not a link
         os.makedirs(f"{self.tree}/tools")
@@ -495,14 +548,17 @@ class Accounts(unittest.TestCase):
         with open(self.toml, "w") as f:
             f.write("[harden]\n" + "".join(f"{line}\n" for line in lines) + extra)
 
-    def tool(self, *args, env=None):
+    def tool(self, *args, env=None, noexec=None):
+        """hb-harden as (namespace) root; noexec: a folder mounted noexec first (its own mount namespace)."""
         env = {**os.environ, "HB_CONFIG": self.toml, "HB_HOST_FILE": self.toml, "HB_STATE": f"{self.d}/state",
                "HB_SUDOERS": f"{self.d}/sudoers", "HB_SUDOERS_DIR": self.sudoers_d, "HB_PAM_SUDO": self.pam, "HB_PAM_SUDO_I": self.pam_i,
-               "HB_TOTP": self.totp,
+               "HB_TOTP": self.totp, "HB_PROC": f"{self.d}/proc", "HB_PROBE_DIR": f"{self.d}/probe",
                "HB_ROOT_ONLY_TOP": self.d, "HB_HOME_BASE": f"{self.d}/home", "PATH": self.bin + os.pathsep + os.environ["PATH"],
                **(env or {})}
-        return subprocess.run(["unshare", "-r", os.path.join(REPO, "tools", "hb-harden"), *args], env=env,
-                              capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+        cmd = ["unshare", "-r", os.path.join(REPO, "tools", "hb-harden"), *args]
+        if noexec:
+            cmd = ["unshare", "-rm", "sh", "-c", 'mount -t tmpfs -o noexec none "$0" && exec "$@"', noexec, *cmd[2:]]
+        return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                               start_new_session=True)
 
     def line(self, item, env=None):
@@ -1199,6 +1255,505 @@ class NopasswdTest(Accounts):
                     f'nopasswd_allowed = ["svc ALL=(root) NOPASSWD: {self.helper}"]')
         self.assertTrue(self.line("nopasswd").startswith("ok "))
 
+
+
+HB_RULE = ("# Managed by hb harden (harden.admins); changes made here are overwritten.\n"
+           "%hb-admins ALL=(ALL) ALL\n")
+
+
+def gid_of(group):
+    """The fake group database's gid for a group (as ACCOUNTS computes it)."""
+    return 2000 + zlib.crc32(group.encode()) % 50000
+
+
+@unittest.skipUnless(can_fake_root(), "needs unprivileged user namespaces (unshare -r)")
+class TakingSudoAway(Accounts):
+    """Taking someone out of hb's group takes their sudo (A4): their open sudo is closed before and
+    after, the last ones go only through sudo from outside the group, and sessions opened while
+    in it are found and, when someone says so at a terminal, ended."""
+    USERS = {"alice": {"shell": "/bin/bash", "uid": 1001}, "bob": {"shell": "/bin/bash", "uid": 1002},
+             "carol": {"shell": "/bin/bash", "uid": 1003, "pw": "$6$salt$hash"}, "dave": {"shell": "/bin/bash", "uid": 1004}}
+
+    def setUp(self):
+        super().setUp()
+        self.db(dict(self.USERS), {"hb-admins": ["alice", "bob"], "systemd-journal": [], "docker": [], "microk8s": []})
+        self.write(f"{self.sudoers_d}/10-hb-admins", HB_RULE)
+
+    def process(self, pid, uid, gids, cgroup="/user.slice/user-1000.slice/session-3.scope", ppid=1, name="bash"):
+        """A process in the fake /proc: uid (real; or 4 of them), gids (its Gid, then its Groups)."""
+        uids = uid if isinstance(uid, (list, tuple)) else [uid] * 4
+        os.makedirs(f"{self.d}/proc/{pid}", exist_ok=True)
+        self.write(f"{self.d}/proc/{pid}/status",
+                   f"Name:\t{name}\nPPid:\t{ppid}\nUid:\t" + "\t".join(map(str, uids)) +
+                   f"\nGid:\t{gids[0]}\t{gids[0]}\t{gids[0]}\t{gids[0]}\nGroups:\t" + " ".join(map(str, gids[1:])) + "\n")
+        self.write(f"{self.d}/proc/{pid}/cgroup", f"0::{cgroup}\n")
+
+    def ran_sudo(self, uid, gids):
+        """This run came through sudo from a session of uid with these groups: hb-harden (self) ←
+        sudo (real uid uid, root otherwise) ← the person's shell."""
+        self.process(400, uid, gids, name="bash")
+        self.process(500, [uid, 0, 0, 0], gids, ppid=400, name="sudo")
+        os.makedirs(f"{self.d}/proc/self", exist_ok=True)
+        self.write(f"{self.d}/proc/self/status", "Name:\tpython3\nPPid:\t500\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\n")
+
+    def calls(self):
+        with open(f"{self.d}/calls.log") as f:
+            return [l.strip() for l in f if l.startswith(("as ", "gpasswd", "loginctl terminate", "systemctl"))]
+
+    def members(self):
+        return self.read_db()["groups"]["hb-admins"]
+
+    def carol_may_sudo(self, rule="carol ALL=(ALL) NOPASSWD: ALL"):
+        self.write(f"{self.sudoers_d}/20-carol", rule + "\n")
+
+    def test_the_last_ones_go_then_the_rule(self):
+        self.carol_may_sudo()
+        self.config("admins = []")
+        self.assertIn("harden.admins = []: alice bob out of hb-admins (their open sudo closed), then hb's sudo rule",
+                      self.line("admins"))
+        self.ran_sudo(1003, [1003, 1003])                              # carol: never in hb-admins
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertEqual(self.members(), [], r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(f"{self.sudoers_d}/10-hb-admins"))
+        calls = [re.sub(r"-- \S*/\.hb-probe\.\w+/ok", "-- PROBE", c) for c in self.calls()]
+        self.assertEqual(calls, ["as carol: sudo -n -k -- PROBE",
+                                        "as alice: sudo -K", "gpasswd -d alice hb-admins", "as alice: sudo -K",
+                                        "as bob: sudo -K", "gpasswd -d bob hb-admins", "as bob: sudo -K"])
+        self.assertIn("not managed", self.line("admins"))
+        backups = [os.path.join(p, f) for p, _, fs in os.walk(f"{self.d}/state/backup") for f in fs]
+        self.assertTrue(any(b.endswith("10-hb-admins") for b in backups), backups)
+        self.assertIn("not needed (no sudo rule of hb's)", self.line("admin_sessions"))
+
+    def test_the_last_ones_go_only_through_sudo_from_outside_the_group(self):
+        self.carol_may_sudo()
+        self.config("admins = []")
+        gid = gid_of("hb-admins")
+        for name, env, caller, why in (
+                ("root, no sudo", {}, None, "didn't come through sudo from a person's account"),
+                ("a member", {"SUDO_USER": "alice"}, (1001, [1001, gid]), "you (alice) are in hb-admins yourself"),
+                # out of the group in the database, but this login began while in it (R3.2)
+                ("an old session", {"SUDO_USER": "carol"}, (1003, [1003, gid]), "still has hb-admins's group"),
+                ("someone else's session", {"SUDO_USER": "carol"}, (1004, [1004]), "isn't carol's"),
+                # carol may run hb harden apply, and nothing else: nobody could put it back
+                ("no full sudo", {"SUDO_USER": "carol"}, (1003, [1003]), "can't run everything with sudo")):
+            with self.subTest(name):
+                shutil.rmtree(f"{self.d}/proc")
+                os.makedirs(f"{self.d}/proc")
+                if caller:
+                    self.ran_sudo(*caller)
+                self.carol_may_sudo("carol ALL=(ALL) /usr/local/bin/hb harden apply" if name == "no full sudo"
+                                    else "carol ALL=(ALL) ALL")
+                r = self.tool("apply", "--yes", env=env)
+                self.assertIn(why, r.stdout + r.stderr)
+                self.assertEqual(self.members(), ["alice", "bob"])
+                self.assertEqual(self.rule(), HB_RULE)
+                self.assertFalse(any(c.startswith("gpasswd") for c in self.calls()))
+
+    def test_a_run_cut_short_after_the_members_ends_with_the_rule(self):
+        self.carol_may_sudo()
+        self.db(dict(self.USERS), {"hb-admins": [], "systemd-journal": [], "docker": [], "microk8s": []})
+        self.config("admins = []")
+        self.ran_sudo(1003, [1003])
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertFalse(os.path.exists(f"{self.sudoers_d}/10-hb-admins"))
+
+    def test_one_taken_out_while_others_stay_and_their_open_sudo_with_every_sudo(self):
+        for name in ("sudo.ws", "sudo-rs"):                            # Ubuntu: both beside sudo
+            shutil.copy(f"{self.bin}/accounts", f"{self.bin}/{name}")
+        self.tool("apply", "--yes")                                    # alice listed, bob not
+        self.assertEqual(self.members(), ["alice"])
+        self.assertEqual(self.calls()[:7], ["as bob: sudo -K", "as bob: sudo.ws -K", "as bob: sudo-rs -K",
+                                            "gpasswd -d bob hb-admins",
+                                            "as bob: sudo -K", "as bob: sudo.ws -K", "as bob: sudo-rs -K"])
+
+    def test_an_open_sudo_that_can_t_be_closed_keeps_the_membership(self):
+        open(f"{self.d}/sudo-K-fails", "w").close()
+        r = self.tool("apply", "--yes")
+        self.assertEqual(self.members(), ["alice", "bob"])
+        self.assertIn("couldn't close bob's open sudo", r.stdout + r.stderr)
+        self.assertIn("bob stays in hb-admins for now", r.stdout + r.stderr)
+
+    def test_the_person_running_it_is_never_taken_out(self):
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "bob"})
+        self.assertIn("bob", self.members())
+        self.assertIn("you (bob) stay in hb-admins: take yourself out from another admin's sudo", r.stdout + r.stderr)
+        self.assertIn("you (bob) out of hb-admins (not in harden.admins): not from your own sudo",
+                      self.line("admins", env={"SUDO_USER": "bob"}))
+
+    def test_admins_left_out_of_hb_toml_take_nothing_apart(self):
+        self.carol_may_sudo()
+        self.ran_sudo(1003, [1003])
+        self.config("")                                                # [harden] without admins: the default []
+        self.assertIn("not managed", self.line("admins"))
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        os.remove(self.toml)                                           # no hb.toml at all
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertEqual(self.members(), ["alice", "bob"])
+        self.assertEqual(self.rule(), HB_RULE)
+
+    def test_a_rule_that_isn_t_hbs_shape_or_a_group_granted_elsewhere_is_left_alone(self):
+        self.carol_may_sudo()
+        self.ran_sudo(1003, [1003])
+        self.config("admins = []")
+        header = HB_RULE.splitlines()[0] + "\n"
+        for rule in (header + "%wheel ALL=(ALL) ALL\n",                 # a distribution's group
+                     HB_RULE + "bob ALL=(ALL) NOPASSWD: ALL\n",          # edited
+                     header + "%hb-admins ALL=(ALL) ALL\n%hb-admins ALL=(ALL) ALL\n"):
+            with self.subTest(rule=rule):
+                self.write(f"{self.sudoers_d}/10-hb-admins", rule)
+                self.assertIn("not managed", self.line("admins"))
+                self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+                self.assertEqual(self.members(), ["alice", "bob"])
+        self.write(f"{self.sudoers_d}/10-hb-admins", HB_RULE)
+        self.write(f"{self.sudoers_d}/30-also", "%hb-admins ALL=(ALL) /usr/bin/systemctl\n")   # granted elsewhere too
+        self.assertIn("FAIL  admins         sudo rules outside hb's grant hb-admins too", self.line("admins"))
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertEqual(self.members(), ["alice", "bob"])
+
+    def test_a_rule_file_with_more_in_it_than_sudo_shows_as_comments_is_left_alone(self):
+        self.carol_may_sudo()
+        self.ran_sudo(1003, [1003])
+        self.config("admins = []")
+        for extra in ("#1003 ALL=(ALL) ALL\n", "#includedir /etc/sudoers.local\n"):   # sudo reads both
+            with self.subTest(extra=extra):
+                self.write(f"{self.sudoers_d}/10-hb-admins", HB_RULE + extra)
+                self.assertIn("not managed", self.line("admins"))
+                self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+                self.assertEqual(self.members(), ["alice", "bob"])
+                self.assertTrue(os.path.exists(f"{self.sudoers_d}/10-hb-admins"))
+
+    def test_a_full_rule_the_caller_can_t_use_doesn_t_count(self):
+        # Codex round 3: sudo goes by the last rule that matches, and a key-only account has no
+        # password to give: NOPASSWD: ALL listed first, PASSWD: ALL after it, and NOPASSWD only for hb
+        self.carol_may_sudo("carol ALL=(ALL) NOPASSWD: ALL\ncarol ALL=(ALL) PASSWD: ALL\n"
+                            "carol ALL=(ALL) NOPASSWD: /usr/local/bin/hb harden apply")
+        self.ran_sudo(1003, [1003])
+        self.config("admins = []")
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertIn("sudo doesn't let you (carol) run everything as root without a password", r.stdout + r.stderr)
+        self.assertEqual(self.members(), ["alice", "bob"])
+        self.assertFalse(any(c.startswith("gpasswd") for c in self.calls()))
+        self.carol_may_sudo("carol ALL=(ALL) PASSWD: ALL\ncarol ALL=(ALL) NOPASSWD: /usr/bin/true\n"   # round 4: a
+                            "carol ALL=(ALL) NOPASSWD: /usr/local/bin/hb harden apply")             # harmless one
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "carol"})                                  # isn't enough
+        self.assertIn("sudo doesn't let you (carol) run everything as root without a password", r.stdout + r.stderr)
+        self.assertEqual(self.members(), ["alice", "bob"])
+        self.assertEqual(os.listdir(self.d + "/probe"), [])                                         # cleaned up
+        self.carol_may_sudo("carol ALL=(ALL) PASSWD: ALL\ncarol ALL=(ALL) NOPASSWD: ALL")   # the last one wins
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertEqual(self.members(), [])
+
+    def test_at_a_terminal_the_caller_shows_their_password(self):
+        users = dict(self.USERS)
+        users["carol"] = {**users["carol"], "typed": "carols-password"}
+        self.db(users, {"hb-admins": ["alice", "bob"], "systemd-journal": [], "docker": [], "microk8s": []})
+        self.carol_may_sudo("carol ALL=(ALL) ALL")
+        self.ran_sudo(1003, [1003])
+        self.config("admins = []")
+        out = self.tool_tty("apply", env={"SUDO_USER": "carol"}, script=[
+            ("apply admins?", None, "y"), ("[sudo] password for carol:", None, "not-it")])
+        self.assertIn("it asked for your password", out)
+        self.assertEqual(self.members(), ["alice", "bob"])
+        out = self.tool_tty("apply", env={"SUDO_USER": "carol"}, script=[
+            ("apply admins?", None, "y"), ("[sudo] password for carol:", None, "carols-password")])
+        self.assertEqual(self.members(), [], out)
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "carol"})              # nothing asks with --yes
+        self.assertEqual(self.members(), [])
+
+    def test_a_probe_that_can_t_run_says_so(self):
+        # Codex round 5: Debian's and Ubuntu's /run is noexec; a probe that can't run proves nothing
+        self.carol_may_sudo()
+        self.ran_sudo(1003, [1003])
+        self.config("admins = []")
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "carol"}, noexec=f"{self.d}/probe")
+        self.assertIn("doesn't run there (mounted noexec?)", r.stdout + r.stderr)
+        self.assertEqual(self.members(), ["alice", "bob"])
+
+    def handover(self, carol_rule):
+        self.db(dict(self.USERS), {"hb-admins": ["bob"], "systemd-journal": [], "docker": [], "microk8s": []})
+        open(f"{self.d}/enrolled/bob", "w").close()                       # bob has a code; alice, coming, not yet
+        self.carol_may_sudo(carol_rule)
+        self.ran_sudo(1003, [1003])                                        # carol: never in hb's groups
+        return self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+
+    def test_a_handover_keeps_someone_with_a_code(self):
+        # Codex round 5: run by someone allowed only hb harden apply, bob (the one with a code) would
+        # leave before alice has one, and nobody could enrol her
+        r = self.handover("carol ALL=(ALL) NOPASSWD: /usr/local/bin/hb harden apply")
+        self.assertIn("bob stay in hb-admins for now: nobody staying has a code yet (sudo hb totp enrol alice)",
+                      r.stdout + r.stderr)
+        self.assertEqual(sorted(self.members()), ["alice", "bob"])
+        self.assertIn("admins: not applied", r.stdout + r.stderr)          # held, not done
+        open(f"{self.d}/enrolled/alice", "w").close()                     # alice enrolled: bob goes
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertEqual(self.members(), ["alice"])
+
+    def test_a_handover_through_a_full_rule_goes_ahead(self):
+        self.handover("carol ALL=(ALL) NOPASSWD: ALL")                     # carol gets back in herself
+        self.assertEqual(self.members(), ["alice"])
+
+    def test_a_handover_s_fallback_needs_a_rule_for_everything(self):
+        # Codex round 6: a wildcard that happens to cover the probe isn't what enrolling someone takes
+        self.handover(f"carol ALL=(ALL) NOPASSWD: /usr/local/bin/hb harden apply\ncarol ALL=(ALL) NOPASSWD: {self.d}/probe/*")
+        self.assertEqual(sorted(self.members()), ["alice", "bob"])
+
+    def test_the_grant_moves_to_a_new_group_only_with_a_code_there(self):
+        # Codex round 6: harden.admin_group changed: everyone in the old group loses the grant at once
+        open(f"{self.d}/enrolled/bob", "w").close()                       # the only code, in hb-admins
+        self.carol_may_sudo("carol ALL=(ALL) NOPASSWD: /usr/local/bin/hb harden apply")
+        self.config('admins = ["alice"]', 'admin_group = "ops"', 'admin_groups = ["systemd-journal"]',
+                    'admin_not_in = ["docker", "microk8s"]')
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertIn("hb's grant stays with hb-admins for now: nobody in ops has a code yet", r.stdout + r.stderr)
+        with open(f"{self.sudoers_d}/10-hb-admins") as f:
+            self.assertIn("%hb-admins ALL=(ALL) ALL", f.read())
+        open(f"{self.d}/enrolled/alice", "w").close()                     # alice, in ops, enrolled: it moves
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        with open(f"{self.sudoers_d}/10-hb-admins") as f:
+            self.assertIn("%ops ALL=(ALL) ALL", f.read())
+
+    def test_a_move_run_through_the_grant_that_moves_waits(self):
+        # Codex round 7: bob's sudo is hb-admins' grant itself, the one moving to ops
+        open(f"{self.d}/enrolled/bob", "w").close()
+        gid = gid_of("hb-admins")
+        self.ran_sudo(1002, [1002, gid])
+        self.config('admins = ["alice"]', 'admin_group = "ops"', 'admin_groups = ["systemd-journal"]',
+                    'admin_not_in = ["docker", "microk8s"]')
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "bob"})
+        self.assertIn("hb's grant stays with hb-admins for now", r.stdout + r.stderr)
+        self.assertIn("you (bob) are in hb-admins yourself", r.stdout + r.stderr)
+        with open(f"{self.sudoers_d}/10-hb-admins") as f:
+            self.assertIn("%hb-admins ALL=(ALL) ALL", f.read())
+
+    def test_a_move_from_an_empty_group_still_needs_a_way_in(self):
+        # Codex round 8: hb-admins empty; carol, in ops, would meet the code gate there without a code
+        self.db(dict(self.USERS), {"hb-admins": [], "ops": ["carol"], "systemd-journal": [], "docker": [], "microk8s": []})
+        self.carol_may_sudo("carol ALL=(ALL) ALL")
+        self.ran_sudo(1003, [1003, gid_of("ops")])
+        self.config('admins = ["alice"]', 'admin_group = "ops"', 'admin_groups = ["systemd-journal"]',
+                    'admin_not_in = ["docker", "microk8s"]')
+        r = self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertIn("hb's grant stays with hb-admins for now", r.stdout + r.stderr)
+        with open(f"{self.sudoers_d}/10-hb-admins") as f:
+            self.assertIn("%hb-admins ALL=(ALL) ALL", f.read())
+
+    def test_a_list_that_can_t_be_rewritten_keeps_every_name(self):
+        os.makedirs(f"{self.d}/state/harden", exist_ok=True)
+        listed = f"{self.d}/state/harden/sudo-to-close"
+        with open(listed, "w") as f:
+            f.write("dave\nmallory\n")
+        real = shutil.which("grep")
+        shim = f"{self.bin}/grep"
+        with open(shim, "w") as f:                                         # the rewrite's write fails (a full disk)
+            f.write(f'#!/bin/sh\ncase "$1" in -vxF) printf mallory; exit 2;; esac\nexec {real} "$@"\n')
+        os.chmod(shim, 0o755)
+        r = self.tool("apply", "--yes")                                   # bob leaves meanwhile: on it too
+        self.assertIn("couldn't update", r.stdout + r.stderr)
+        with open(listed) as f:
+            self.assertEqual(f.read(), "bob\ndave\nmallory\n")
+        os.remove(shim)
+        self.tool("apply", "--yes")
+        with open(listed) as f:
+            self.assertEqual(f.read(), "")
+
+    def test_a_rollback_that_fails_keeps_the_ones_coming_in(self):
+        self.db(dict(self.USERS), {"hb-admins": ["bob"], "systemd-journal": [], "docker": [], "microk8s": []})
+        open(f"{self.d}/visudo-refuses-files", "w").close()               # the rule step fails after bob is out
+        open(f"{self.d}/usermod-fails-for-bob", "w").close()              # and bob can't be put back
+        r = self.tool("apply", "--yes")
+        self.assertIn("couldn't put bob back in hb-admins", r.stdout + r.stderr)
+        self.assertEqual(self.members(), ["alice"])                        # alice holds the grant
+        self.assertIn("nobody in hb-admins can sudo yet (no code enrolled)", r.stdout + r.stderr)   # but no code yet
+
+    def test_no_removal_without_the_retry_written_down_first(self):
+        os.makedirs(f"{self.d}/state/harden/sudo-to-close.new")            # can't be written
+        r = self.tool("apply", "--yes")
+        self.assertIn("couldn't write down", r.stdout + r.stderr)
+        self.assertIn("bob", self.members())
+        self.assertFalse(any(c.startswith("gpasswd") for c in self.calls()))
+
+    def test_a_handover_that_fails_later_puts_the_one_leaving_back(self):
+        self.db(dict(self.USERS), {"hb-admins": ["bob"], "systemd-journal": [], "docker": [], "microk8s": []})
+        open(f"{self.d}/visudo-refuses-files", "w").close()               # the rule step fails after bob is out
+        self.tool("apply", "--yes")
+        self.assertEqual(self.members(), ["bob"])                          # back; alice's joining undone
+
+    def test_a_primary_group_member_stops_the_teardown_before_anything(self):
+        self.carol_may_sudo()
+        self.ran_sudo(1003, [1003])
+        users = dict(self.USERS)
+        users["bob"] = {**users["bob"], "primary": "hb-admins"}
+        self.db(users, {"hb-admins": ["alice"], "systemd-journal": [], "docker": [], "microk8s": []})
+        self.config("admins = []")
+        self.assertIn("bob has hb-admins as their primary group", self.line("admins"))
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertEqual(self.members(), ["alice"])
+        self.assertEqual(self.calls(), [])
+
+    def test_a_close_that_fails_after_leaving_is_remembered_and_retried(self):
+        open(f"{self.d}/K-fails-outside", "w").close()                 # bob's second sudo -K fails
+        r = self.tool("apply", "--yes")
+        self.assertEqual(self.members(), ["alice"], r.stdout + r.stderr)
+        self.assertIn("bob left hb-admins, but their open sudo is still to close", self.line("admins"))
+        os.remove(f"{self.d}/K-fails-outside")
+        self.tool("apply", "--yes")
+        self.assertEqual(self.calls()[-1], "as bob: sudo -K")
+        self.assertNotIn("still to close", self.line("admins"))
+
+    def test_an_admin_coming_in_stays_when_one_leaving_can_t_be_taken_out(self):
+        self.db(dict(self.USERS), {"hb-admins": ["bob"], "systemd-journal": [], "docker": [], "microk8s": []})
+        open(f"{self.d}/sudo-K-fails", "w").close()                    # bob's open sudo can't be closed
+        self.tool("apply", "--yes")                                    # alice listed: in; bob: stays for now
+        self.assertEqual(sorted(self.members()), ["alice", "bob"])
+
+    def test_a_group_hb_doesn_t_grant_is_left_alone(self):
+        self.write(f"{self.sudoers_d}/10-hb-admins", "%hb-admins ALL=(ALL) ALL\n")   # someone's own, not hb's
+        self.config("admins = []")
+        self.ran_sudo(1003, [1003])
+        self.assertIn("not managed", self.line("admins"))
+        self.assertIn("not needed", self.line("admin_sessions"))
+        self.tool("apply", "--yes", env={"SUDO_USER": "carol"})
+        self.assertEqual(self.members(), ["alice", "bob"])
+        self.assertEqual(self.calls(), [])
+
+    def sessions_setup(self):
+        """alice listed and settled; dave, never listed now, has a session and a service from before;
+        alice's own session carries the group too (she's in it)."""
+        self.tool("apply", "--yes")
+        open(f"{self.d}/enrolled/alice", "w").close()
+        gid = gid_of("hb-admins")
+        self.process(700, 1004, [1004, 1004, gid], "/user.slice/user-1004.slice/session-7.scope")
+        self.process(701, 1004, [1004, 1004, gid], "/user.slice/user-1004.slice/session-7.scope")
+        self.process(702, 1004, [1004, 1004, gid], "/system.slice/dave-app.service")
+        self.process(703, 1001, [1001, 1001, gid], "/user.slice/user-1001.slice/session-9.scope")
+        self.process(704, 1004, [1004, 1004], "/user.slice/user-1004.slice/session-8.scope")   # a new login of his
+        self.process(705, 1004, [1004, 1004, gid], "/")                     # in no session or unit (a container's)
+        self.process(706, 1004, [1004, 1004, gid], "/")                     # another one: each is named
+        self.process(707, 1004, [1004, 1004, gid], "/user.slice/user-1001.slice/session-9.scope")   # in alice's
+        self.write(f"{self.d}/sessions.json", json.dumps({"7": "1004", "8": "1004", "9": "1001"}))
+
+    def test_old_sessions_are_listed(self):
+        self.sessions_setup()
+        line = self.line("admin_sessions")
+        self.assertTrue(line.startswith("todo  admin_sessions dave, out of hb-admins, can still sudo from what was open "
+                                        "before: "), line)
+        self.assertIn("session 7 (since Thu 2026-12-10 09:00:00 UTC, from 203.0.113.7)", line)
+        self.assertIn("dave-app.service", line)
+        self.assertIn("process 705, in no session or unit", line)
+        self.assertIn("process 706, in no session or unit", line)
+        self.assertIn("a process in session 9, which is alice's", line)
+        self.assertNotIn("alice, out of", line)                       # a member: her own session isn't listed
+        self.assertNotIn("session 8", line)
+        self.assertEqual(self.tool("check").stdout.strip(), "warn: pending admin_sessions")
+        with open(f"{self.d}/calls.log") as f:
+            before = f.read().count("loginctl")
+        self.tool("check")
+        with open(f"{self.d}/calls.log") as f:
+            self.assertEqual(f.read().count("loginctl"), before)       # check looks nothing up
+
+    def test_sudo_rs_alone_has_no_old_sessions_to_end(self):
+        self.sessions_setup()
+        open(f"{self.d}/sudo-rs", "w").close()
+        self.assertIn("not needed (sudo-rs looks groups up at each sudo)", self.line("admin_sessions"))
+
+    def test_sessions_end_only_on_a_yes_typed_at_a_terminal(self):
+        self.sessions_setup()
+        r = self.tool("apply", "--yes")                                # --yes never answers it
+        self.assertIn("only when someone says so at a terminal", r.stdout + r.stderr)
+        out = self.tool_tty("apply", "--yes", timeout=20)              # --yes at a terminal: still not asked
+        self.assertIn("only when someone says so at a terminal", out)
+        r = self.tool("apply")                                         # no terminal at all
+        self.assertFalse(any(c.startswith("loginctl") for c in self.calls()))
+        out = self.tool_tty("apply", script=[("apply admin_sessions?", None, "y"),
+                                             ("end dave's 1 session(s) opened while dave was in hb-admins?", None, "n")])
+        self.assertIn("dave's sessions stay", out)
+        self.assertFalse(any(c.startswith("loginctl") for c in self.calls()))
+        out = self.tool_tty("apply", script=[("apply admin_sessions?", None, "y"),
+                                             ("end dave's 1 session(s)", None, "y")])
+        self.assertIn("loginctl terminate-session 7", self.calls())
+        self.assertNotIn("loginctl terminate-session 9", self.calls())  # alice's, with dave's process in it
+        self.assertIn("session 9 isn't dave's: end dave's processes in it yourself (sudo kill 707)", out)
+        self.assertIn("ended dave's session 7", out)
+        self.assertIn("dave-app.service runs with hb-admins's group as dave: restart it yourself", out)
+        self.assertFalse(any(c.startswith("systemctl") for c in self.calls()))      # services: named only
+
+    def test_a_session_that_changed_meanwhile_is_left_alone(self):
+        self.sessions_setup()
+
+        def gone():                                                    # dave logged out of it meanwhile
+            for pid in (700, 701):
+                shutil.rmtree(f"{self.d}/proc/{pid}")
+        out = self.tool_tty("apply", script=[("apply admin_sessions?", None, "y"),
+                                             ("end dave's 1 session(s)", gone, "y")])
+        self.assertIn("nothing in session 7 has hb-admins's group any more: left alone", out)
+        self.assertFalse(any(c.startswith("loginctl terminate") for c in self.calls()))
+
+    def test_a_scan_that_fails_is_a_failure_not_a_clean_bill(self):
+        self.sessions_setup()
+        r = self.tool("status", env={"HB_PROC": f"{self.d}/no-such-proc"})
+        line = next(l for l in r.stdout.splitlines() if l.split()[1:2] == ["admin_sessions"])
+        self.assertTrue(line.startswith("FAIL"), line)
+        self.assertIn("the scan of", line)
+
+    def test_someone_put_back_meanwhile_keeps_their_sessions(self):
+        self.sessions_setup()
+
+        def readd():
+            db = self.read_db()
+            db["groups"]["hb-admins"].append("dave")
+            self.db(db["users"], db["groups"])
+        out = self.tool_tty("apply", script=[("apply admin_sessions?", None, "y"),
+                                             ("end dave's 1 session(s)", readd, "y")])
+        self.assertIn("dave is in hb-admins again: their sessions stay", out)
+        self.assertFalse(any(c.startswith("loginctl") for c in self.calls()))
+
+    def tool_tty(self, *args, script=(), env=None, timeout=60):
+        """hb-harden with a terminal of its own: for each (prompt, then, answer) in script, wait for
+        the prompt, call then, and type the answer. Returns what it printed."""
+        master, slave = os.openpty()
+
+        def own_terminal():
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+        envs = {**os.environ, "HB_CONFIG": self.toml, "HB_HOST_FILE": self.toml, "HB_STATE": f"{self.d}/state",
+                "HB_SUDOERS": f"{self.d}/sudoers", "HB_SUDOERS_DIR": self.sudoers_d, "HB_PAM_SUDO": self.pam,
+                "HB_PAM_SUDO_I": self.pam_i, "HB_TOTP": self.totp, "HB_PROC": f"{self.d}/proc", "HB_PROBE_DIR": f"{self.d}/probe",
+                "HB_ROOT_ONLY_TOP": self.d, "HB_HOME_BASE": f"{self.d}/home",
+                "PATH": self.bin + os.pathsep + os.environ["PATH"], **(env or {})}
+        p = subprocess.Popen(["unshare", "-r", os.path.join(REPO, "tools", "hb-harden"), *args], env=envs,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             preexec_fn=own_terminal, pass_fds=(slave,))
+        os.close(slave)
+        seen, watch = b"", [master]
+        try:
+            for prompt, then, answer in script:
+                deadline = time.monotonic() + 30
+                # read -p writes its prompt to stderr; sudo writes its own to the terminal
+                while prompt.encode() not in seen:
+                    ready, _, _ = select.select([p.stdout] + watch, [], [], max(0.0, deadline - time.monotonic()))
+                    if not ready:
+                        self.fail(f"no prompt {prompt!r} in {seen.decode(errors='replace')!r}")
+                    for fd in ready:
+                        if fd is master:
+                            try:
+                                seen += os.read(master, 4096)
+                            except OSError:                     # the terminal's last process is gone
+                                watch.clear()
+                            continue
+                        chunk = os.read(p.stdout.fileno(), 4096)
+                        if not chunk:
+                            self.fail(f"ended before {prompt!r}: {seen.decode(errors='replace')!r}")
+                        seen += chunk
+                seen = seen.replace(prompt.encode(), b"<asked>", 1)
+                if then:
+                    then()
+                os.write(master, answer.encode() + b"\n")
+            rest, _ = p.communicate(timeout=timeout)
+        finally:
+            os.close(master)
+            if p.poll() is None:
+                p.kill()
+        return (seen + rest).decode(errors="replace")
 
 if __name__ == "__main__":
     unittest.main()

@@ -175,21 +175,34 @@ only hb's rule applies.
 Take the name out of `harden.admins`, check and install `hb.toml`, then:
 
 ```sh
-sudo hb harden apply                # the account leaves hb-admins (the last admin: see below)
-sudo loginctl terminate-user NAME   # then its sessions end
+sudo hb harden apply                # the account leaves hb-admins; then its old sessions (below)
 sudo -l -U NAME                     # what it may still run with sudo: nothing listed, no sudo
 ```
 
-Ending the sessions is part of it: a login that was open still carries the group it had, and
-classic sudo goes by the groups of the session it runs in, so with a sudo still open there it
-could go on. A root shell already open (`sudo -i`) ends with the session too. The person can log
-in again at once, as an SSH user without sudo.
+`apply` closes the person's open sudo (`sudo -K` as them, with every sudo installed), takes them
+out of `hb-admins`, and closes it once more. It never takes out the person running it: do that
+from another admin's sudo. In a handover, the ones leaving stay until someone keeps a way in: an
+admin who stays (or arrives) with a code enrolled, or the account that ran `apply`, if sudo lets
+it run everything without `hb-admins`. Until then `apply` says so, and names the `hb totp enrol`
+to run.
+
+Then the sessions they had open. A login keeps the groups it began with, and classic sudo goes
+by those, so a terminal opened while the person was an admin could still use `hb-admins`'s rule.
+The `admin_sessions` item finds them: `sudo hb harden status` lists each such session (when it
+began, where from) and each service still running with the group. On a terminal, `apply` asks
+before ending a person's sessions (`--yes` never answers that: run it without), and ends them
+with `loginctl terminate-session`, leaving their other sessions alone. A root shell already open
+(`sudo -i`) ends with its session. Services are only named: restart them yourself. The person can
+log in again at once, as an SSH user without sudo. With sudo-rs as the only sudo (Ubuntu's
+default) there is nothing to end: it looks groups up anew at each sudo.
 
 Two cases need more:
-- **The last admin.** With `harden.admins` empty, hb stops managing admins and changes nothing:
-  the group, its member and its sudo rule stay. In place of `sudo hb harden apply` above, take
-  the member out by hand first, `sudo gpasswd -d NAME hb-admins`, then end the sessions. Or leave
-  one admin listed.
+- **The last admin.** With `harden.admins` empty, `apply` takes everyone out of `hb-admins`, the
+  same way, and then removes hb's sudo rule (the code gate in `/etc/pam.d/sudo` stays). It does
+  that only when run through sudo from an account outside `hb-admins`, in a login made after
+  that account left the group (or was never in it): that is the way to root that stays. Before
+  anything changes, sudo itself must let that account in again: at a terminal it asks for the
+  account's password; with `--yes`, only a rule that asks no password will do.
 - **Other ways to sudo.** hb's group is one; the account may have another (the distribution's
   `wheel` or `sudo` group, a file in `/etc/sudoers.d`): `sudo -l -U NAME` names it.
 

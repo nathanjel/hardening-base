@@ -53,10 +53,17 @@ set -u
 source "$(dirname "$(readlink -f "$0")")/../lib/hb.sh"
 need_root
 need_config
+# apply holds hb harden's lock from before it reads hb.toml until it's done: two applies at once
+# would each see the other's half-done work (a name written down to close, then cleared, before
+# its owner left the group)
+if [ "${1:-}" = apply ]; then
+  mkdir -p -m 700 "$HB_STATE/harden" && exec {HB_HARDEN_LOCK}>"$HB_STATE/harden/lock" && flock "$HB_HARDEN_LOCK" \
+    || die "can't take hb harden's lock ($HB_STATE/harden/lock)"
+fi
 
 # admins before files: a sudo rule listed for removal (a launch's bootstrap) goes only once sudo by
 # code is in place, so in one apply the code comes first, then the rule it replaces
-ITEMS=(accounts admins files root_login x11 nopasswd sysctl llmnr journal)
+ITEMS=(accounts admins admin_sessions files root_login x11 nopasswd sysctl llmnr journal)
 SSHD_DROPIN="${HB_SSHD_DIR:-/etc/ssh/sshd_config.d}/10-hb-harden.conf"
 SYSCTL_FILE=/etc/sysctl.d/90-hb.conf
 RESOLVED_DROPIN=/etc/systemd/resolved.conf.d/90-hb.conf
@@ -76,6 +83,10 @@ mapfile -t NOPASSWD_ALLOWED < <(cfg harden.nopasswd_allowed)
 ROOT_ONLY_TOP="${HB_ROOT_ONLY_TOP:-/}"      # tests: where sudocheck's walk starts judging
 HOST_FILE="${HB_HOST_FILE:-/etc/hb/hb.toml}"   # the one hb-totp's hb notify reads (it runs without HB_CONFIG)
 mapfile -t ADMINS < <(cfg harden.admins)
+# an empty list takes hb's grant apart only when hb.toml says so itself: a key left out (or no
+# hb.toml at all) is the default, which manages nothing
+ADMINS_SET=0; "$HB_ROOT/tools/hb-config" has harden.admins && ADMINS_SET=1
+VERB="${1:-status}"
 ADMIN_GROUP="$(cfg harden.admin_group)"
 ADMIN_MINUTES="$(cfg harden.admin_sudo_minutes)"
 ADMIN_SHARED="$(cfg harden.admin_sudo_shared)"
@@ -98,6 +109,8 @@ sudo_rs() {
 }
 [ ${#ADMINS[@]} -eq 0 ] || sudo_rs     # asked once here, so the $(...) below don't each ask again
 SUDOCHECK=(python3 -IB "$HB_ROOT/lib/hbkit/sudocheck.py")
+CARRIERS=(python3 -IB "$HB_ROOT/lib/hbkit/carriers.py")
+PROC="${HB_PROC:-/proc}"
 NAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
 
 # --- files: files and folders that must not exist -------------------------------
@@ -137,6 +150,98 @@ code_sudo_missing() {
   [ ${#why[@]} -gt 0 ] && { out="$(printf '%s; ' "${why[@]}")"; echo "${out%; }"; }
   return 0
 }
+# --- admin_sessions: old sessions of people who left hb's group -------------------
+# carriers_of GROUP — "UID PID WHERE" for each process of someone outside GROUP (group database)
+# whose session still carries its gid; WHERE a session (session-ID), a unit, or process-PID when
+# in neither. Exit 1, saying why, when /proc couldn't be scanned.
+carriers_of() {
+  local gid out uid pid at inside="" x
+  gid="$(getent group "$1" | cut -d: -f3)"
+  [ -n "$gid" ] || return 0
+  for x in $(members "$1"); do inside+=" $(getent passwd "$x" | cut -d: -f3)"; done
+  out="$("${CARRIERS[@]}" carriers --proc "$PROC" "$gid" 2>&1)" || { echo "the scan of $PROC failed: ${out:0:120}"; return 1; }
+  while read -r uid pid at; do
+    [ -n "$uid" ] || continue
+    [[ "$inside " == *" $uid "* ]] && continue
+    [ "$at" = - ] && at="process-$pid"
+    echo "$uid $pid $at"
+  done <<< "$out"
+}
+name_of() { local n; n="$(getent passwd "$1" | cut -d: -f1)"; echo "${n:-uid $1}"; }
+session_owner() { loginctl show-session "$1" -p User --value 2>/dev/null; }
+# where_text UID WHERE — how status names it
+where_text() {
+  local id since from owner
+  case "$2" in
+    session-*)
+      id="${2#session-}" owner="$(session_owner "$id")"
+      if [ "$owner" != "$1" ]; then echo "a process in session $id, which is $(name_of "${owner:-?}")'s"; return; fi
+      since="$(loginctl show-session "$id" -p Timestamp --value 2>/dev/null)"
+      from="$(loginctl show-session "$id" -p RemoteHost --value 2>/dev/null)"
+      echo "session $id${since:+ (since $since${from:+, from $from})}" ;;
+    process-*) echo "process ${2#process-}, in no session or unit" ;;
+    *) echo "$2" ;;
+  esac
+}
+chk_admin_sessions() {
+  local own lines uid at out=() seen
+  own="$(rule_group)"
+  [ -n "$own" ] || { echo "not needed (no sudo rule of hb's)"; return 0; }
+  classic_sudo || { echo "not needed (sudo-rs looks groups up at each sudo)"; return 0; }
+  lines="$(carriers_of "$own")" || { echo "$lines"; return 2; }
+  [ -z "$lines" ] && { echo "no session of someone outside $own still has its group"; return 0; }
+  # check runs every 15 minutes and shows only the item's name: no lookups for it
+  [ "$VERB" = check ] && { echo "sessions from before someone left $own: sudo hb harden status"; return 1; }
+  for uid in $(awk '{print $1}' <<< "$lines" | sort -un); do
+    seen=""
+    for at in $(awk -v u="$uid" '$1 == u {print $3}' <<< "$lines" | sort -u); do seen+="${seen:+, }$(where_text "$uid" "$at")"; done
+    out+=("$(name_of "$uid"), out of $own, can still sudo from what was open before: $seen")
+  done
+  printf '%s; ' "${out[@]}" | sed 's/; $//'
+  echo " (sessions: sudo hb harden apply asks to end them, or sudo loginctl terminate-session ID; units: sudo systemctl restart UNIT; processes: sudo kill PID)"
+  return 1
+}
+# ask_tty QUESTION — y/N from the terminal itself: never answered by --yes
+ask_tty() { local a; read -r -p "$1 [y/N] " a </dev/tty || return 1; [[ $a == [yY]* ]]; }
+fix_admin_sessions() {
+  local own lines uid name n at failed=0 sessions id owner now
+  own="$(rule_group)"
+  [ -n "$own" ] || return 0
+  if [ "$HB_YES" = 1 ] || ! { : </dev/tty; } 2>/dev/null; then
+    log "  sessions are ended only when someone says so at a terminal (not --yes): sudo hb harden apply, or sudo loginctl terminate-session ID"
+    return 1
+  fi
+  lines="$(carriers_of "$own")" || { log "  $lines"; return 1; }
+  for uid in $(awk '{print $1}' <<< "$lines" | sort -un); do
+    name="$(name_of "$uid")"
+    sessions=""
+    for at in $(awk -v u="$uid" '$1 == u {print $3}' <<< "$lines" | sort -u); do
+      case "$at" in
+        session-*)
+          id="${at#session-}"
+          if [ "$(session_owner "$id")" = "$uid" ]; then sessions+=" $id"
+          else log "  session $id isn't $name's: end $name's processes in it yourself (sudo kill $(awk -v u="$uid" -v w="$at" '$1 == u && $3 == w {print $2}' <<< "$lines" | paste -sd' '))"; fi ;;
+        process-*) log "  process ${at#process-} runs with $own's group as $name, in no session: end it yourself (sudo kill ${at#process-})" ;;
+        *) log "  $at runs with $own's group as $name: restart it yourself (sudo systemctl restart $at)" ;;
+      esac
+    done
+    [ -n "$sessions" ] || continue
+    n="$(wc -w <<< "$sessions")"
+    ask_tty "end $name's $n session(s) opened while $name was in $own?" || { log "  $name's sessions stay"; continue; }
+    for id in $sessions; do
+      # just before: still not put back in the group, still theirs, and still carrying the group
+      members "$own" | grep -qxF -- "$name" && { log "  $name is in $own again: their sessions stay"; break; }
+      owner="$(session_owner "$id")"
+      [ "$owner" = "$uid" ] || { log "  session $id isn't $name's any more: left alone"; continue; }
+      now="$(carriers_of "$own")" || { log "  $now"; failed=1; break; }
+      awk -v u="$uid" -v w="session-$id" '$1 == u && $3 == w {f=1} END {exit !f}' <<< "$now" \
+        || { log "  nothing in session $id has $own's group any more: left alone"; continue; }
+      if loginctl terminate-session "$id"; then log "  ended $name's session $id"; else log "  couldn't end session $id"; failed=1; fi
+    done
+  done
+  return $failed
+}
+
 chk_files() {
   local f present=() held=() why=""
   for f in "${REMOVE_FILES[@]}"; do
@@ -276,6 +381,153 @@ members() {
   { cut -d: -f4 <<< "$line" | tr ',' '\n'; getent passwd | awk -F: -v g="$gid" '$4 == g {print $1}'; } | grep -v '^$' | sort -u
 }
 primary_group() { getent group "$(getent passwd "$1" | cut -d: -f4)" 2>/dev/null | cut -d: -f1; }
+# rule_group — the group hb's own sudo rule grants: the file with hb's header, one "%GROUP
+# ALL=(ALL) ALL" and nothing else but comments and that group's Defaults, for a group that isn't one
+# a distribution gives sudo to; else nothing. The only group whose sudo hb takes away by itself
+# (never harden.admin_group alone).
+RESERVED_GROUPS=" root wheel sudo admin adm "
+rule_group() {
+  local g text
+  [ "$(head -1 "$ADMIN_RULE" 2>/dev/null)" = "# Managed by hb harden (harden.admins); changes made here are overwritten." ] || return 0
+  # what sudo reads in it (sudocheck's reader: "#include" and "#UID" grants aren't comments to
+  # sudo; an include makes it exit 2)
+  text="$("${SUDOCHECK[@]}" lines "$ADMIN_RULE" 2>/dev/null)" || return 0
+  text="$(cut -d: -f2- <<< "$text")"
+  g="$(sed -nE 's/^%([a-z_][a-z0-9_-]{0,31})[[:space:]]+ALL=\(ALL\)[[:space:]]+ALL[[:space:]]*$/\1/p' <<< "$text")"
+  [ -n "$g" ] && [ "$(wc -l <<< "$g")" = 1 ] || return 0
+  [[ $RESERVED_GROUPS == *" $g "* ]] && return 0
+  grep -vxE "%$g[[:space:]]+ALL=\(ALL\)[[:space:]]+ALL[[:space:]]*" <<< "$text" | grep -vE "^Defaults:%$g[[:space:]]" | grep -q . \
+    && return 0
+  echo "$g"
+}
+# other_grants GROUP — lines in sudo's other files that name GROUP (%GROUP, %:GROUP, %#GID) as FILE:N:TEXT
+other_grants() {
+  local f text id any="%:?$1"
+  id="$(getent group "$1" | cut -d: -f3)" && [ -n "$id" ] && any+="|%:?#$id"
+  for f in "$SUDOERS" "$SUDOERS_DIR"/*; do
+    [ -f "$f" ] && [ "$f" != "$ADMIN_RULE" ] || continue
+    case "${f##*/}" in *.*|*~) [ "$f" = "$SUDOERS" ] || continue ;; esac
+    text="$(sudoers_lines "$f")" || { echo "$text"; continue; }
+    grep -E "^[0-9]+:(.*[^A-Za-z0-9_.#%:-])?($any)([^A-Za-z0-9_.-]|\$)" <<< "$text" | in_file "$f"
+  done
+}
+# full_sudo USER — sudo lists a rule letting USER run anything as root (a rule other than hb's, for
+# someone outside hb's group): what keeps a way to root, and to put hb's grant back
+full_sudo() {
+  LC_ALL=C sudo -l -U "$1" 2>/dev/null | sed -n '/may run the following commands/,$p' \
+    | grep -qE '^[[:space:]]+\((ALL|root)( : ALL)?\)[[:space:]]+((NO)?(PASSWD|SETENV|EXEC):[[:space:]]*)*ALL[[:space:]]*$'
+}
+# can_get_back USER — sudo itself, run as USER, lets them run as root a command made just now
+# under a random name (no rule can have named it: only a rule for everything lets it through), with
+# no password or the one they type at this terminal (sudo judges which rule wins, its Defaults, its
+# PAM). With --yes or no terminal, only without a password. 2, saying so, when the probe itself
+# won't run. It is made beside hb's own folder: hb runs from there, so programs may (/run, /tmp
+# and /var can be mounted noexec; Debian's and Ubuntu's /run is).
+PROBE_DIR="${HB_PROBE_DIR:-$(dirname "$HB_ROOT")}"
+can_get_back() {
+  local sudo_path dir rc
+  sudo_path="$(command -v sudo)" || return 1
+  dir="$(mktemp -d "$PROBE_DIR/.hb-probe.XXXXXXXX")" || { echo "can't make a probe in $PROBE_DIR"; return 2; }
+  { chmod 755 "$dir" && printf '#!/bin/sh\nexit 0\n' > "$dir/ok" && chmod 755 "$dir/ok"; } || { rm -rf "$dir"; echo "can't make a probe in $PROBE_DIR"; return 2; }
+  "$dir/ok" 2>/dev/null || { rm -rf "$dir"; echo "a program made in $PROBE_DIR doesn't run there (mounted noexec?)"; return 2; }
+  if [ "$HB_YES" != 1 ] && { : </dev/tty; } 2>/dev/null; then
+    echo "  sudo asks $1 for their password: that they get back in once hb's rule is gone" >/dev/tty
+    runuser -u "$1" -- "$sudo_path" -k -- "$dir/ok" </dev/tty >/dev/null 2>/dev/tty; rc=$?
+  else
+    runuser -u "$1" -- "$sudo_path" -n -k -- "$dir/ok" </dev/null >/dev/null 2>&1; rc=$?
+  fi
+  rm -rf "$dir"
+  return $rc
+}
+# sudo_kinds — each sudo installed, once (by the file it is): sudo, and on Ubuntu sudo.ws (classic)
+# and sudo-rs beside it, whichever of them sudo is
+sudo_kinds() {
+  local p path real seen=" "
+  for p in sudo sudo.ws sudo-rs; do
+    path="$(command -v "$p" 2>/dev/null)" || continue
+    real="$(readlink -f "$path")"
+    [[ $seen == *" $real "* ]] && continue
+    seen+="$real "
+    echo "$path"
+  done
+}
+# classic_sudo — a classic sudo (sudo.ws) is installed: it goes by the groups of the session it runs
+# in, so an old session can still use a group its user has left (sudo-rs looks them up anew)
+classic_sudo() {
+  local p
+  while read -r p; do LC_ALL=C "$p" --version 2>/dev/null | head -1 | grep -q '^Sudo version' && return 0; done < <(sudo_kinds)
+  return 1
+}
+# forget_sudo NAME — NAME's open sudo closed, with every sudo installed (sudo -K as NAME needs no
+# password); 1, saying so, when one couldn't
+forget_sudo() {
+  local p
+  while read -r p; do
+    runuser -u "$1" -- "$p" -K >/dev/null 2>&1 || { log "  couldn't close $1's open sudo ($p -K)"; return 1; }
+  done < <(sudo_kinds)
+}
+# Names whose open sudo is still to close: they left hb's group, and sudo -K failed after that. Kept
+# here, because they're no longer members for the next run to find.
+TO_CLOSE="$HB_STATE/harden/sudo-to-close"
+to_close() { [ -f "$TO_CLOSE" ] && grep -v '^$' "$TO_CLOSE"; return 0; }
+# remember_close NAME / forget_close NAME — the list rewritten beside it and renamed over it, only
+# when every read and write worked (a full disk keeps the old list, and says so)
+remember_close() {
+  mkdir -p "${TO_CLOSE%/*}" || return 1
+  { if [ -f "$TO_CLOSE" ]; then cat -- "$TO_CLOSE" || return 1; fi; echo "$1"; } > "$TO_CLOSE.new" \
+    && sort -u -o "$TO_CLOSE.new" "$TO_CLOSE.new" && mv "$TO_CLOSE.new" "$TO_CLOSE" || { rm -f "$TO_CLOSE.new"; return 1; }
+}
+forget_close() {
+  local rc
+  grep -vxF -- "$1" "$TO_CLOSE" > "$TO_CLOSE.new"; rc=$?     # 1: nothing left, which is fine
+  [ $rc -le 1 ] && mv "$TO_CLOSE.new" "$TO_CLOSE" || { rm -f "$TO_CLOSE.new"; return 1; }
+}
+close_left() {
+  local x failed=0
+  for x in $(to_close); do
+    if forget_sudo "$x"; then          # every sudo's: only then is the name taken off
+      forget_close "$x" || { log "  couldn't update $TO_CLOSE ($x stays on it)"; failed=1; }
+    else failed=1; fi
+  done
+  return $failed
+}
+# take_out NAME GROUP — NAME out of GROUP, and their open sudo closed before and after: a run cut
+# short leaves NAME a member (done again next time), or out with the second close remembered
+take_out() {
+  forget_sudo "$1" || { log "  $1 stays in $2 for now (the next apply tries again)"; return 1; }
+  # written down before they leave: once out of the group, nothing else would bring the second close back
+  remember_close "$1" || { log "  couldn't write down $TO_CLOSE: $1 stays in $2 for now"; return 1; }
+  gpasswd -d "$1" "$2" >/dev/null || { log "  gpasswd -d $1 $2 failed"; return 1; }
+  REMOVED+=("$1:$2")
+  close_left || return 1
+  log "  took $1 out of $2, and closed their open sudo"
+}
+# restore_removed — this apply's removals put back, when a later step fails (with the rule as it
+# was, they were admins): an admin leaving and one coming in never both end up out
+# 1 when one couldn't be put back: then the ones coming in stay too (someone keeps the grant)
+restore_removed() {
+  local m bad=0
+  for m in "${REMOVED[@]}"; do
+    usermod -aG "${m#*:}" "${m%%:*}" >/dev/null 2>&1 || { log "  couldn't put ${m%%:*} back in ${m#*:}"; bad=1; }
+  done
+  [ ${#REMOVED[@]} -gt 0 ] && [ $bad = 0 ] && log "  put back in: ${REMOVED[*]} (this apply didn't finish)"
+  return $bad
+}
+# caller_outside GROUP — this run came through sudo from an account outside GROUP, both in the
+# group database and in the session sudo was run from (one opened while it was a member still
+# carries the group); else says why not
+caller_outside() {
+  local gid line uid groups
+  { [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ]; } || { echo "this run didn't come through sudo from a person's account"; return 1; }
+  members "$1" | grep -qxF -- "$SUDO_USER" && { echo "you ($SUDO_USER) are in $1 yourself"; return 1; }
+  gid="$(getent group "$1" | cut -d: -f3)"
+  line="$("${CARRIERS[@]}" caller --proc "$PROC")" || { echo "the session sudo was run from can't be told"; return 1; }
+  read -r uid groups <<< "$line"
+  [ "$uid" = "$(getent passwd "$SUDO_USER" | cut -d: -f3)" ] || { echo "the session sudo was run from isn't $SUDO_USER's"; return 1; }
+  [ -n "$gid" ] && [[ ,$groups, == *,$gid,* ]] && { echo "the session you ran sudo from still has $1's group (a login from before you left it)"; return 1; }
+  full_sudo "$SUDO_USER" || { echo "you ($SUDO_USER) can't run everything with sudo by a rule of your own, so nobody could put it back"; return 1; }
+  return 0
+}
 # Defaults that change how long sudo stays open, whether it asks, whose password it asks for, or
 # which PAM stack asks (sudoers(5)): set anywhere but hb's own rule, they could undo the gate
 RISKY_DEFAULTS='timestamp_timeout|timestamp_type|tty_tickets|timestampowner|timestampdir|authenticate|exempt_group|rootpw|targetpw|runaspw|pam_service|pam_login_service|pam_askpass_service'
@@ -388,8 +640,23 @@ admin_rule_text() {
     "%$ADMIN_GROUP ALL=(ALL) ALL"
 }
 chk_admins() {
-  [ ${#ADMINS[@]} -eq 0 ] && { echo "not managed"; return 0; }
-  local u g x todo=() waiting=() pam prc lrc out tree
+  local u g x todo=() waiting=() pam prc lrc out tree own left
+  local closing; closing="$(to_close | paste -sd' ')"
+  if [ ${#ADMINS[@]} -eq 0 ]; then
+    own="$(rule_group)"
+    if [ "$ADMINS_SET" = 0 ] || [ -z "$own" ]; then
+      [ -n "$closing" ] && { echo "$closing left hb's group, but their open sudo is still to close"; return 1; }
+      echo "not managed"; return 0
+    fi
+    for x in $(members "$own"); do
+      [ "$(primary_group "$x")" = "$own" ] && { echo "$x has $own as their primary group; hb can't take them out: usermod -g by hand"; return 2; }
+    done
+    out="$(other_grants "$own")"
+    [ -n "$out" ] && { echo "sudo rules outside hb's grant $own too ($(head -2 <<< "$out" | tr '\n' ';' | sed 's/;$//; s/;/; /g')): hb won't take it apart"; return 2; }
+    left="$(members "$own" | paste -sd' ')"
+    echo "harden.admins = []: ${left:+$left out of $own (their open sudo closed), then }hb's sudo rule ($ADMIN_RULE) goes; only through sudo from an account outside $own with a full sudo rule of its own, in a login made after it left the group${closing:+; the open sudo of $closing still to close}"
+    return 1
+  fi
   [[ $ADMIN_GROUP =~ $NAME_RE ]] || { echo "harden.admin_group: '$ADMIN_GROUP' isn't a group name"; return 2; }
   [[ $ADMIN_MINUTES =~ ^[0-9]+$ ]] || { echo "harden.admin_sudo_minutes must be a whole number"; return 2; }
   case "$ADMIN_SHARED" in true|false) ;; *) echo "harden.admin_sudo_shared must be true or false"; return 2 ;; esac
@@ -455,8 +722,13 @@ chk_admins() {
     for g in "${ADMIN_GROUPS[@]}"; do in_group "$u" "$g" || todo+=("$u into $g"); done
     for g in "${ADMIN_NOT_IN[@]}"; do in_group "$u" "$g" && todo+=("$u out of $g (root without sudo)"); done
   done
-  for x in $(members "$ADMIN_GROUP"); do listed "$x" "${ADMINS[@]}" || todo+=("$x out of $ADMIN_GROUP (not in harden.admins)"); done
+  for x in $(members "$ADMIN_GROUP"); do
+    listed "$x" "${ADMINS[@]}" && continue
+    if [ "$x" = "${SUDO_USER:-}" ]; then todo+=("you ($x) out of $ADMIN_GROUP (not in harden.admins): not from your own sudo, from another admin's")
+    else todo+=("$x out of $ADMIN_GROUP (not in harden.admins)"); fi
+  done
   [ "$(cat "$ADMIN_RULE" 2>/dev/null)" = "$(admin_rule_text)" ] || todo+=("the sudo rule ($ADMIN_RULE)")
+  [ -n "$closing" ] && todo+=("$closing left $ADMIN_GROUP, but their open sudo is still to close")
   [ $prc -eq 1 ] && todo+=("sudo to ask $ADMIN_GROUP's members for their code ($PAM_SUDO)")
   [ $lrc -eq 1 ] && todo+=("sudo -i to ask them too ($PAM_SUDO_I)")
   if [ ${#todo[@]} -gt 0 ]; then out="$(printf '%s; ' "${todo[@]}")"; echo "${out%; }"; return 1; fi
@@ -500,8 +772,32 @@ undo_added() {
   return 0
 }
 fix_admins() {
-  local u g x
-  ADDED=() CREATED=()
+  local u g x why own
+  ADDED=() CREATED=() REMOVED=()
+  close_left || true                    # those who left earlier, their open sudo not yet closed
+  if [ ${#ADMINS[@]} -eq 0 ]; then      # the last ones: everyone out, then hb's rule
+    own="$(rule_group)"
+    { [ "$ADMINS_SET" = 1 ] && [ -n "$own" ]; } || return 0
+    why="$(caller_outside "$own")" || {
+      log "  not taking $own's sudo away: $why. Run it through sudo from an account outside $own that has a full sudo rule of its own, in a login made after it left the group"
+      return 1; }
+    for x in $(members "$own"); do
+      [ "$(primary_group "$x")" = "$own" ] && { log "  $x has $own as their primary group: nothing changed"; return 1; }
+    done
+    [ -z "$(other_grants "$own")" ] || { log "  sudo rules outside hb's grant $own too: nothing changed"; return 1; }
+    # last, before anything goes: sudo itself lets the caller back in (with --yes: no password asked)
+    why="$(can_get_back "$SUDO_USER")"; case $? in
+      0) ;;
+      2) log "  not taking $own's sudo away: $why, so hb can't tell whether you ($SUDO_USER) get back in"; return 1 ;;
+      *) log "  not taking $own's sudo away: sudo doesn't let you ($SUDO_USER) run everything as root$([ "$HB_YES" = 1 ] && echo " without a password (with --yes nothing can ask for one: run it at a terminal)" || echo " (it asked for your password)"), so nobody could put it back"
+         return 1 ;;
+    esac
+    keep_copy "$ADMIN_RULE" || { log "  couldn't keep a copy of $ADMIN_RULE: nothing changed"; return 1; }
+    for x in $(members "$own"); do take_out "$x" "$own" || return 1; done
+    rm -f "$ADMIN_RULE" || return 1
+    log "  removed hb's sudo rule ($ADMIN_RULE); the code gate in $PAM_SUDO stays, asking $own's members (none)"
+    return 0
+  fi
   getent group "$ADMIN_GROUP" >/dev/null || groupadd -r "$ADMIN_GROUP" || return 1
   for u in "${ADMINS[@]}"; do
     if ! getent passwd "$u" >/dev/null; then
@@ -522,14 +818,63 @@ fix_admins() {
     done
     for g in "${ADMIN_NOT_IN[@]}"; do in_group "$u" "$g" && { gpasswd -d "$u" "$g" >/dev/null || { undo_added; return 1; }; }; done
   done
+  local leaving=() held=0
   for x in $(members "$ADMIN_GROUP"); do
-    listed "$x" "${ADMINS[@]}" || gpasswd -d "$x" "$ADMIN_GROUP" >/dev/null || { undo_added; return 1; }
+    listed "$x" "${ADMINS[@]}" && continue
+    # never the person running this: they'd lose the sudo this very change came through
+    [ "$x" = "${SUDO_USER:-}" ] && { log "  you ($x) stay in $ADMIN_GROUP: take yourself out from another admin's sudo"; continue; }
+    leaving+=("$x")
   done
-  gate_and_rule || { undo_added; return 1; }
+  # hb's grant moving to another group (harden.admin_group changed): the old group's members lose it,
+  # and the code gate moves to the new group's (the one running this among them, maybe), so the same
+  # check, even with nobody left in the old group
+  local moving="" was
+  was="$(rule_group)"
+  [ -n "$was" ] && [ "$was" != "$ADMIN_GROUP" ] && moving="$was"
+  if { [ ${#leaving[@]} -gt 0 ] || [ -n "$moving" ]; } && ! keeps_a_way_in "$moving"; then
+    [ ${#leaving[@]} -gt 0 ] && log "  ${leaving[*]} stay in $ADMIN_GROUP for now: nobody staying has a code yet (sudo hb totp enrol ${ADMINS[0]}), and $KEEP_WHY"
+    [ -n "$moving" ] && log "  hb's grant stays with $moving for now: nobody in $ADMIN_GROUP has a code yet (sudo hb totp enrol ${ADMINS[0]}), and $KEEP_WHY"
+    leaving=() held=1
+  fi
+  for x in "${leaving[@]}"; do
+    # not undo_added on a failure: an admin coming in stays in (a handover), the rule stays as it is
+    take_out "$x" "$ADMIN_GROUP" || return 1
+  done
+  if [ $held = 1 ] && [ -n "$moving" ]; then
+    :                                    # the grant stays where it is until someone in the new group has a code
+  else gate_and_rule || {
+    if restore_removed; then undo_added
+    else
+      log "  the ones coming in stay (${ADDED[*]}): someone keeps $ADMIN_GROUP's grant"
+      local m enrolled=0
+      for m in $(members "$ADMIN_GROUP"); do "$TOTP" ready "$m" >/dev/null 2>&1 && enrolled=1; done
+      [ $enrolled = 1 ] || log "  nobody in $ADMIN_GROUP can sudo yet (no code enrolled): from the sudo you ran this with, sudo hb totp enrol NAME"
+    fi
+    return 1; }
+  fi
   for u in "${ADMINS[@]}"; do
     "$TOTP" ready "$u" >/dev/null 2>&1 || log "  $u can't sudo until enrolled: sudo hb totp enrol $u"
   done
-  return 0
+  return $held
+}
+# keeps_a_way_in [OLD-GROUP] — once the ones leaving are out (or hb's grant has moved on from
+# OLD-GROUP), someone still gets to root: an admin listed (or the one running this, who stays a
+# member) in the group with a code enrolled, root itself running this, or the one who ran it from
+# outside hb's groups, old and new (caller_outside: account, session and a full rule of their own,
+# none of it through the grant that moves or the gate that asks a code), whom sudo lets in
+# (can_get_back: what enrolling someone takes). Else KEEP_WHY says why not.
+keeps_a_way_in() {
+  local u why g
+  for u in "${ADMINS[@]}" ${SUDO_USER:+"$SUDO_USER"}; do
+    in_group "$u" "$ADMIN_GROUP" && "$TOTP" ready "$u" >/dev/null 2>&1 && return 0
+  done
+  { [ -z "${SUDO_USER:-}" ] || [ "$SUDO_USER" = root ]; } && return 0     # root, without sudo
+  for g in "$ADMIN_GROUP" ${1:+"$1"}; do
+    why="$(caller_outside "$g")" || { KEEP_WHY="$why"; return 1; }
+  done
+  why="$(can_get_back "$SUDO_USER")" && return 0
+  KEEP_WHY="${why:-sudo doesn't let you ($SUDO_USER) run everything as root without hb's group}"
+  return 1
 }
 gate_and_rule() {
   local u tmp
