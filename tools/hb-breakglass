@@ -32,8 +32,14 @@ later, the new kit stays in root's folder and the command says where:
                any Windows PC or the provider's console, the key passphrase,
                the account password (for sudo and the console), 10 recovery
                codes for the code prompt (hb totp) and, with backup.repo, the
-               password of a restic key made for the kit (the previous kit's
-               restic key is removed)
+               password of a restic key made for the kit
+The kit's restic key is kept track of exactly (its repository's id and its own): the previous
+kit's key is queued for removal and removed, and stays queued (check warns) until a removal or a
+complete restic key list of that repository shows it gone. An add whose result isn't known
+(restic failed, timed out, or was stopped) keeps its password in root's folder: the old kit keeps
+working, and the next kit or status finds out whether the key was made (a key made but never
+handed out is queued for removal too). Keys of kits from before hb kept track are left to you:
+status lists them.
 Copy DIR off the server, print kit.html, put rescue.key and kit.html on a USB
 stick, delete DIR; `check` reminds you while it, or an earlier kit's folder, is
 still there, until the kit has been used once, and when it hasn't been used for
@@ -61,6 +67,7 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import fcntl  # noqa: E402
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
 from hbkit import config, distro, sudocheck, util  # noqa: E402
 
@@ -84,6 +91,38 @@ def load_state():
 
 def save_state(st):
     util.write_json(state_path(), st)
+
+
+def kit_lock_path():
+    return os.path.join(util.state_dir("breakglass"), "lock")
+
+
+KIT_LOCK = None      # the kit lock main holds: handed to restic key add, so it stays held while that runs
+
+
+def try_kit_lock():
+    """The kit lock's fd if it's free now, else None (a kit is being made): status doesn't wait."""
+    fd = os.open(kit_lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+    except BlockingIOError:
+        os.close(fd)
+        return None
+
+
+# Logins have a file and a short lock of their own: a rescue login never waits for a kit being made.
+def logins_path():
+    return os.path.join(util.state_dir("breakglass"), "logins.json")
+
+
+def last_login(st):
+    """(when, via) of the last login of the rescue account: logins.json, or for kits from before
+    it, state.json's fields (so a kit already tested stays tested)."""
+    rec = util.read_json(logins_path(), None) if os.path.exists(logins_path()) else None
+    if rec and rec.get("last_login"):
+        return rec["last_login"], rec.get("last_login_via")
+    return st.get("last_login"), st.get("last_login_via")
 
 
 def settings(cfg):
@@ -231,9 +270,8 @@ def sessions_text(uid):
 def do_login(cfg):
     user, uid = settings(cfg)
     via = sessions_text(uid)
-    st = load_state()
-    st.update(last_login=time.time(), last_login_via=via)
-    save_state(st)
+    with util.Lock(os.path.join(util.state_dir("breakglass"), "logins.lock")):
+        util.write_json(logins_path(), {"last_login": time.time(), "last_login_via": via})
     # Its own transient unit: the login doesn't wait for the SMS, and a quick
     # logout (which stops user@<uid>.service) doesn't cut it off.
     # --every-time: each login texts, however soon after the last (a test, say); only
@@ -263,29 +301,293 @@ def restic_env(cfg):
     return dict(os.environ, RESTIC_REPOSITORY=b["repo"], RESTIC_PASSWORD_FILE=b["password_file"])
 
 
-def restic_add_key(cfg, password, user):
-    """The new key's id, or raises RuntimeError."""
+# --- the kit's backup key -----------------------------------------------------------------
+# state.json, written only under the kit lock:
+#   restic_kit             {repository_id, key_id}: the key of the kit handed out
+#   restic_adding          {repository_id, password_file, since}: a key add whose result isn't known
+#   restic_keys_to_remove  [{repository_id, key_id}]: keys of kits no longer handed out
+#   restic_key             (kits from before hb kept track) the active kit's key as recorded then:
+#                          the newest hb-kit key, which could be another box's
+#   restic_unknown         {keys: [{key_id, repository_id or null}], repository_id, before}: a kit
+#                          from before was replaced; its key (as recorded then) and kit keys no
+#                          record names, made before `before`, are left for a person; check warns
+#                          until a complete list of that repository shows none of them left
+
+def restic(cfg, *args, password_file=None, timeout=300, **kw):
     env = restic_env(cfg)
-    with tempfile.NamedTemporaryFile("w", dir=util.state_dir("breakglass"), delete=True) as f:
-        os.chmod(f.name, 0o600)
-        f.write(password + "\n")
-        f.flush()
-        rc, _, err = util.run("restic", "key", "add", "--new-password-file", f.name, "--host", RESTIC_HOST,
-                              "--user", user, timeout=300, env=env)
-    if rc != 0:
-        raise RuntimeError(f"restic key add: {err.strip()}")
-    rc, out, err = util.run("restic", "key", "list", "--json", timeout=300, env=env)
-    if rc != 0:
-        raise RuntimeError(f"restic key list: {err.strip()}")
-    mine = [k for k in json.loads(out) if k.get("hostName") == RESTIC_HOST]
-    if not mine:
-        raise RuntimeError("restic key list doesn't show the new key")
-    return max(mine, key=lambda k: k.get("created", ""))["id"]
+    if password_file:
+        env["RESTIC_PASSWORD_FILE"] = password_file
+    return util.run("restic", *args, timeout=timeout, env=env, **kw)
 
 
-def restic_remove_key(cfg, key_id):
-    rc, _, err = util.run("restic", "key", "remove", key_id, timeout=300, env=restic_env(cfg))
-    return None if rc == 0 else err.strip()
+STAGED = "restic-adding-"
+
+
+def sweep_staged():
+    """Staged passwords no record points to (a stop between the state write and the unlink): gone.
+    Only from a state file read whole: a read that failed would make every one look orphaned."""
+    try:
+        with open(state_path()) as f:
+            keep = (json.load(f).get("restic_adding") or {}).get("password_file")
+    except FileNotFoundError:                          # no state at all: nothing points to them
+        keep = None
+    except (OSError, ValueError, AttributeError):
+        return
+    d = util.state_dir("breakglass")
+    for name in os.listdir(d):
+        path = os.path.join(d, name)
+        if name.startswith(STAGED) and path != keep:
+            os.unlink(path)
+
+
+def retire_legacy(st, before=None, rid=None, listed=()):
+    """A kit from before hb kept track is being replaced: its recorded key, and kit keys no record
+    names made before this rotation, are left for a person (the old way recorded the newest hb-kit
+    key: maybe another box's). before: when (restic's created time of the new key, or now). The
+    review's repository is only one whose list shows the recorded key (listed: ids just listed in
+    rid): the new kit's could be another."""
+    if st.get("restic_key"):
+        key = st.pop("restic_key")
+        seen = rid if rid and key in listed else None
+        review = st.setdefault("restic_unknown", {"keys": []})
+        review["keys"].append({"key_id": key, "repository_id": seen})
+        review.setdefault("before", before or time.strftime("%Y-%m-%d %H:%M:%S"))
+        if seen and not review.get("repository_id"):
+            review["repository_id"] = seen
+
+
+def repository_id(cfg, password_file=None):
+    """("ok", id), ("wrong", None) when the password opens no key (restic exits 12), or ("error", why)."""
+    rc, out, err = restic(cfg, "cat", "config", password_file=password_file)
+    if rc == 12:
+        return "wrong", None
+    if rc != 0:
+        return "error", (err or out).strip()[:200] or f"restic cat config: exit {rc}"
+    try:
+        return "ok", json.loads(out)["id"]
+    except (ValueError, KeyError, TypeError):
+        return "error", "restic cat config: unreadable output"
+
+
+def key_list(cfg, password_file=None):
+    """(complete, keys, why): complete only when restic exits 0 with nothing on stderr (it skips a key
+    it can't read, says so there, and still exits 0)."""
+    rc, out, err = restic(cfg, "key", "list", "--json", password_file=password_file)
+    if rc != 0:
+        return False, [], (err or out).strip()[:200] or f"restic key list: exit {rc}"
+    try:
+        keys = json.loads(out)
+    except ValueError:
+        return False, [], "restic key list: unreadable output"
+    return not err.strip(), keys, err.strip()[:200]
+
+
+def kits_key(key, user):
+    return key.get("hostName") == RESTIC_HOST and key.get("userName") == user
+
+
+def queue_removal(st, pair):
+    if pair and pair not in st.setdefault("restic_keys_to_remove", []):
+        st["restic_keys_to_remove"].append(pair)
+
+
+def settle_adding(cfg, st, user):
+    """A key add whose result wasn't known, found out where it can be: the staged password opens
+    nothing (the add didn't happen): forgotten; it opens a key of that repository, the kit's (host
+    and user): that key was never handed out, so in one write it's queued for removal and the add
+    forgotten. Anything else (a read error, another repository) keeps it. Says what it found, or None."""
+    add = st.get("restic_adding")
+    if not add:
+        return None
+    since = datetime.date.fromtimestamp(add.get("since", 0))
+    pw = add.get("password_file", "")
+    if not os.path.isfile(pw):
+        return f"a backup key add of {since} can't be checked: its password file {pw} is gone"
+    found, rid = repository_id(cfg, pw)
+    if found == "wrong":
+        # conclusive only in the repository it was added to: another one would say the same
+        now, cur = repository_id(cfg)
+        if now != "ok" or cur != add.get("repository_id"):
+            return (f"a backup key add of {since} can't be checked: backup.repo isn't the repository it was added "
+                    f"to now{'' if now == 'ok' else f' ({cur or 0})'}")
+        st.pop("restic_adding")
+        save_state(st)
+        os.unlink(pw)
+        return f"a backup key add of {since} didn't happen"
+    if found == "error":
+        return f"a backup key add of {since} can't be checked yet: {rid}"
+    if rid != add.get("repository_id"):
+        return f"a backup key add of {since} can't be checked: its password opens another repository ({rid[:8]})"
+    _, keys, why = key_list(cfg, pw)
+    current = [k for k in keys if k.get("current")]
+    if not current:
+        return f"a backup key add of {since} can't be checked yet: {why or 'no current key listed'}"
+    if not kits_key(current[0], user):
+        return (f"a backup key add of {since}: its password opens key {current[0].get('id', '')[:8]}, which isn't "
+                f"the kit's ({RESTIC_HOST}, {user}): look at sudo hb backup restic key list")
+    queue_removal(st, {"repository_id": rid, "key_id": current[0]["id"]})
+    st.pop("restic_adding")
+    save_state(st)
+    os.unlink(pw)
+    return f"a backup key added by a kit that didn't finish ({current[0]['id'][:8]}) was never handed out: queued for removal"
+
+
+def remove_queued(cfg, st):
+    """Remove the queued keys of this repository; an entry goes once a removal of it succeeds, or a
+    complete list shows it gone. Says what's left, if anything."""
+    found, rid = repository_id(cfg)
+    if found != "ok":
+        return f"queued backup keys not removed: {rid or 'the repository password opens nothing'}"
+    left = []
+    for pair in list(st.get("restic_keys_to_remove", [])):
+        if pair["repository_id"] != rid:
+            left.append(pair["key_id"][:8] + " (another repository)")
+            continue
+        rc, _, err = restic(cfg, "key", "remove", pair["key_id"])
+        if rc != 0:
+            complete, keys, _ = key_list(cfg)
+            if not (complete and all(k.get("id") != pair["key_id"] for k in keys)):
+                left.append(f"{pair['key_id'][:8]} ({err.strip()[:80]})")
+                continue
+        st["restic_keys_to_remove"].remove(pair)
+        save_state(st)
+    return "previous kits' backup keys not removed yet: " + ", ".join(left) if left else None
+
+
+def add_kit_key(cfg, st, k, user):
+    """The new kit's backup key, added and identified exactly; then the previous kit's queued and the
+    queue removed. None, or why the kit can't go on (the old kit still works)."""
+    note = settle_adding(cfg, st, user)
+    if st.get("restic_adding"):
+        return f"{note}; settle that first (sudo hb breakglass status)"
+    sweep_staged()
+    found, rid = repository_id(cfg)
+    if found != "ok":
+        return f"the backup repository: {rid or 'its password opens nothing'}"
+    pw = os.path.join(util.state_dir("breakglass"), f"restic-adding-{time.strftime('%Y%m%d-%H%M%S')}.pw")
+    util.write_atomic(pw, k["restic_password"] + "\n", mode=0o600)
+    st["restic_adding"] = {"repository_id": rid, "password_file": pw, "since": int(time.time())}
+    save_state(st)
+    # the kit lock goes with it: if this run is stopped, the lock stays held until restic is done,
+    # so status can't decide meanwhile that the add didn't happen
+    rc, out, err = restic(cfg, "key", "add", "--new-password-file", pw, "--host", RESTIC_HOST, "--user", user,
+                          pass_fds=(KIT_LOCK.fd,) if KIT_LOCK else ())
+    m = re.search(r"saved new key with ID ([0-9a-f]{64})", out + err)
+    if not m:
+        return (f"restic key add: {(err or out).strip()[:200] or f'exit {rc}'}; whether the key was made isn't "
+                "known yet: the next kit or sudo hb breakglass status finds out")
+    new = m.group(1)
+    _, keys, why = key_list(cfg)
+    mine = [x for x in keys if x.get("id") == new]
+    if not mine or not kits_key(mine[0], user):
+        return (f"the new backup key {new[:8]} isn't listed as the kit's ({why or 'not listed, or another host or user'}): "
+                "the next kit or sudo hb breakglass status settles it")
+    # handed out from here (the kit's secrets are kept): one write
+    queue_removal(st, st.get("restic_kit"))
+    retire_legacy(st, mine[0].get("created"), rid, {x.get("id") for x in keys})   # left to a person
+    st["restic_kit"] = {"repository_id": rid, "key_id": new}
+    st.pop("restic_adding")
+    save_state(st)
+    os.unlink(pw)
+    left = remove_queued(cfg, st)
+    if left:
+        print(f"note: {left}")
+    return None
+
+
+def keys_verdict(st):
+    """From state alone (check runs every 15 minutes: no repository access): (1, why) while a key is
+    queued or an add unsettled, else (0, None)."""
+    why = []
+    if st.get("restic_adding"):
+        why.append(f"a backup key add of {datetime.date.fromtimestamp(st['restic_adding'].get('since', 0))} "
+                   "isn't settled: sudo hb breakglass status")
+    q = st.get("restic_keys_to_remove", [])
+    if q:
+        why.append(f"previous kits' backup keys still to remove: {', '.join(p['key_id'][:8] for p in q)} (the next kit "
+                   "removes them; or sudo hb backup restic key remove ID, which status then sees)")
+    if st.get("restic_unknown"):
+        why.append("a kit from before hb kept track was replaced, and its backup key may still work: "
+                   "sudo hb breakglass status lists what to look at")
+    return (1, "; ".join(why)) if why else (0, None)
+
+
+def stored_lines(st):
+    """What state says about the backup keys, when the repository isn't looked at."""
+    lines = []
+    if st.get("restic_key"):
+        lines.append(f"the kit's backup key as recorded before hb kept track: {st['restic_key'][:8]} (unverified)")
+    for e in (st.get("restic_unknown") or {}).get("keys", []):
+        lines.append(f"backup key of a replaced kit from before hb kept track, as recorded: {e['key_id'][:8]} (unverified)")
+    return lines
+
+
+def settle_for_status(cfg, st, user):
+    """status's look at the repository, under the kit lock: an unsettled add, queued keys gone
+    meanwhile (a complete list), and keys of kits from before hb kept track. Lines to show."""
+    lines = []
+    note = settle_adding(cfg, st, user)
+    if note:
+        lines.append(note)
+    legacy, review = st.get("restic_key"), st.get("restic_unknown")
+    if not (st.get("restic_keys_to_remove") or legacy or review):
+        return lines
+    found, rid = repository_id(cfg)
+    complete, keys, why = key_list(cfg) if found == "ok" else (False, [], rid)
+    if not complete:
+        return lines + [f"backup keys can't be listed completely: {why or 'restic key list'}"] + stored_lines(st)
+    by_id = {k.get("id"): k for k in keys}
+    for pair in list(st.get("restic_keys_to_remove", [])):
+        if pair["repository_id"] == rid and pair["key_id"] not in by_id:
+            st["restic_keys_to_remove"].remove(pair)
+            save_state(st)
+            lines.append(f"backup key {pair['key_id'][:8]} is gone: no longer queued")
+    if not (legacy or review):
+        return lines
+    # From before hb kept track, a kit's key was recorded as the newest hb-kit key, which could be
+    # another box's. So none of them is taken as known: every kit key no record names is shown (made
+    # before the rotation that replaced it, once there was one), the recorded ones marked as such.
+    tracked = (st.get("restic_kit") or {}).get("key_id")
+    queued = {p["key_id"] for p in st.get("restic_keys_to_remove", [])}
+    cutoff = (review or {}).get("before")
+    if review and review.get("repository_id") and review["repository_id"] != rid:
+        lines.append(f"backup keys of a replaced kit from before hb kept track are to look at in repository "
+                     f"{review['repository_id'][:8]}, not this one: point backup.repo there for status to finish it")
+        return lines
+    candidates = [k for k in keys if kits_key(k, user) and k.get("id") != tracked and k.get("id") not in queued
+                  and (cutoff is None or k.get("created", "") < cutoff)]
+    recorded = {legacy} if legacy else set()
+    if review:
+        if not review.get("repository_id"):         # the repository it's about: where its recorded key is seen
+            if any(e["key_id"] in by_id for e in review["keys"]):
+                review["repository_id"] = rid
+                save_state(st)
+        for entry in list(review["keys"]):
+            recorded.add(entry["key_id"])
+            if entry["key_id"] in by_id:
+                if entry.get("repository_id") != rid:
+                    entry["repository_id"] = rid
+                    save_state(st)
+            elif entry.get("repository_id") == rid:  # gone from its own repository
+                review["keys"].remove(entry)
+                save_state(st)
+            else:
+                lines.append(f"backup key {entry['key_id'][:8]}, recorded for a replaced kit, isn't in this repository. "
+                             "It may be in the one used before: point backup.repo there and run sudo hb breakglass "
+                             "status first (it lists what to look at there), remove what is no longer used, then run "
+                             "status there again")
+        if not review["keys"] and not candidates and review.get("repository_id") == rid:
+            st.pop("restic_unknown")
+            save_state(st)
+            lines.append("no backup key of kits from before hb kept track is left")
+    if candidates:
+        lines.append("backup keys of kits from before hb kept track (hb can't tell which box's or kit's each is: check "
+                     "which one the kit you hold opens, then remove the others no longer used: "
+                     "sudo hb backup restic key remove ID): "
+                     + ", ".join(f"{k['id'][:8]} made {k.get('created', '?')}"
+                                 + (" (recorded then as the kit's)" if k.get("id") in recorded else "")
+                                 for k in candidates))
+    return lines
 
 
 KEYGEN = "ssh-keygen"          # tests point it at a stand-in
@@ -528,7 +830,18 @@ def do_kit(cfg, to):
         for w in why:
             print(f"cannot  {w}")
         return 2
-    st = load_state()
+    # a state file that can't be read isn't an empty one: what it keeps track of would be lost
+    try:
+        with open(state_path()) as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        st = {}
+    except (OSError, ValueError) as e:
+        print(f"{state_path()} can't be read ({e}): nothing changed")
+        return 2
+    if not isinstance(st, dict):
+        print(f"{state_path()} isn't what hb writes: nothing changed")
+        return 2
     if st.get("kit_made"):
         q = f"make a new kit? The one made {st['kit_made']} stops working: its key, password, codes and backup key."
     else:
@@ -587,26 +900,31 @@ def make_kit(cfg, st, user, owner, to, kfd):
         print(f"{e}\nnothing changed")
         return 2
 
-    # The backup key first: it is the step most likely to fail (the share), and
-    # nothing else has changed yet. Its id is kept at once so a later run removes it.
+    # The backup key first: it is the step most likely to fail (the share), and nothing else has
+    # changed yet; until it's known exactly, the old kit stays as it is.
+    if st.get("restic_adding") and not k["repo"]:   # can't be settled without its repository
+        st.pop("rotation", None)
+        if before:
+            st["rotation"] = before
+        save_state(st)
+        shutil.rmtree(staging, ignore_errors=True)
+        print("an earlier backup key add isn't settled, and backup.repo is empty now: set it back to that "
+              "repository and run sudo hb breakglass status\nnothing else changed: the previous kit still works")
+        return 2
     if k["repo"]:
-        try:
-            new_id = restic_add_key(cfg, k["restic_password"], user)
-        except RuntimeError as e:
+        why = add_kit_key(cfg, st, k, user)
+        if why:
             st.pop("rotation", None)
             if before:
                 st["rotation"] = before
             save_state(st)
             shutil.rmtree(staging, ignore_errors=True)
-            print(f"{e}\nnothing changed")
+            print(f"{why}\nnothing else changed: the previous kit still works")
             return 2
-        old_id = st.get("restic_key")
-        st["restic_key"] = new_id
+    elif st.get("restic_kit") or st.get("restic_key"):   # no backup now: the old key can only be queued
+        queue_removal(st, st.pop("restic_kit", None))
+        retire_legacy(st)                            # (its repository: the first list that shows its keys)
         save_state(st)
-        if old_id and old_id != new_id:
-            err = restic_remove_key(cfg, old_id)
-            if err:
-                print(f"note: couldn't remove the previous kit's backup key {old_id[:8]}: {err}")
 
     try:
         util.write_atomic(os.path.join(KEYDIR, user),
@@ -685,7 +1003,7 @@ def kit_verdict(cfg):
     if files:
         return 1, "; ".join(files)
     made = st["kit_made"]
-    last = st.get("last_login")
+    last, _ = last_login(st)
     if not last or last < st.get("kit_made_ts", 0):
         return 1, f"kit made {made}, not used yet: log in with it once"
     days = (time.time() - last) / 86400
@@ -707,6 +1025,9 @@ def verdict(cfg):
     if worst == 0:
         rc, line = kit_verdict(cfg)
         worst, parts = rc, [line]
+    rc, line = keys_verdict(load_state())            # whatever the rest says
+    if rc:
+        worst, parts = max(worst, rc), parts + [line]
     label = {0: "ok", 1: "warn", 2: "fail"}[worst]
     return worst, f"{label}: " + "; ".join(parts)
 
@@ -723,10 +1044,33 @@ def do_status(cfg):
         print(f"{['ok', 'todo', 'FAIL'][rc]:<5} {name:<8} {line}")
     rc, line = kit_verdict(cfg)
     print(f"{['ok', 'todo', 'FAIL'][rc]:<5} {'kit':<8} {line}")
-    st = load_state()
-    if st.get("last_login_via"):
-        print(f"      last login {datetime.datetime.fromtimestamp(st['last_login']):%d %b %H:%M}, {st['last_login_via']}")
-    return max(worst, rc)
+    worst = max(worst, rc)
+    fd = try_kit_lock()
+    try:
+        st = load_state()
+        if fd is None:
+            lines = ["a kit is being made right now: the backup keys are shown as they were, not looked up"] \
+                + stored_lines(st)
+        else:
+            sweep_staged()
+            if cfg["backup"]["repo"]:
+                lines = settle_for_status(cfg, st, user)
+            else:
+                lines = stored_lines(st) + (["backup.repo is empty now, so the backup keys above can't be looked up"]
+                                            if stored_lines(st) else [])
+        rc, line = keys_verdict(st)
+        if rc:
+            lines.append(line)
+            worst = max(worst, rc)
+        for line in lines:
+            print(f"      {line}")
+    finally:
+        if fd is not None:
+            os.close(fd)
+    when, via = last_login(st)
+    if via:
+        print(f"      last login {datetime.datetime.fromtimestamp(when):%d %b %H:%M}, {via}")
+    return worst
 
 
 def do_plan(cfg, apply=False, yes=False):
@@ -776,7 +1120,8 @@ def main(argv):
         return 0
     if verb == "login":
         return do_login(cfg)
-    with util.Lock(os.path.join(util.state_dir("breakglass"), "lock")):
+    global KIT_LOCK
+    with util.Lock(kit_lock_path()) as KIT_LOCK:
         if verb == "plan":
             return do_plan(cfg)
         if verb == "apply":

@@ -278,8 +278,8 @@ hb doesn't delete an account while it has processes on the host, or the account 
 Leave the name in `remove_accounts`: should the account appear again, `hb harden check` says so.
 
 **5. What they knew.** Change each secret they saw:
-- the break-glass kit, if they held it or saw it: `sudo hb breakglass kit`, then
-  `sudo hb backup restic key list` shows one key from `hb-kit` (remove an older one by its ID);
+- the break-glass kit, if they held it or saw it: `sudo hb breakglass kit` (the old kit's restic
+  key goes too; if it can't, `sudo hb breakglass status` says so until it's gone);
 - the restic password, if they saw `/etc/hb/secrets/restic-password`. A new key first, then the
   file, then the old key goes (restic won't remove the key it was opened with):
   ```sh
@@ -308,7 +308,7 @@ kit. When that person changes, or the kit was used, make a new one; the old one 
 
 ```sh
 sudo hb breakglass kit
-sudo hb backup restic key list          # one key from hb-kit: if the old one is still there, remove it by its ID
+sudo hb breakglass status               # says so if the old kit's restic key is still to remove
 ```
 
 Copy the folder off the box, print the page, test the kit once, seal it and hand it over (the

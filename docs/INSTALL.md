@@ -514,9 +514,9 @@ starts (a second login while one is still open sends none, and texts depend on
 either way. Log out of every rescue session, seal the kit and hand it over.
 
 A new kit (`hb breakglass kit` again) retires the old one: key, password, codes and restic key.
-If removing the old restic key fails, the command says so and goes on: then
-`sudo hb backup restic key list` shows two keys from `hb-kit`, and
-`sudo hb backup restic key remove ID` takes out the older one.
+hb keeps track of the old restic key until it is gone: if removing it fails, `hb breakglass check`
+warns and `sudo hb breakglass status` names it, until the next kit removes it or you do
+(`sudo hb backup restic key remove ID`; status then sees it gone).
 
 ## 11. fail2ban
 
