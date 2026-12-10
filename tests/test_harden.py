@@ -327,7 +327,7 @@ U, G = db["users"], db["groups"]
 def gid(g): return 2000 + zlib.crc32(g.encode()) % 50000
 def primary(u): return U[u].get("primary", u)
 RS = os.path.exists(d + "/sudo-rs")                    # this box's sudo is sudo-rs
-def pw(u): return f"{{u}}:x:1000:{{gid(primary(u))}}::/home/{{u}}:{{U[u]['shell']}}"
+def pw(u): return f"{{u}}:x:1000:{{gid(primary(u))}}::{{U[u].get('dir', '/home/' + u)}}:{{U[u]['shell']}}"
 if me == "getent":
     kind, name = (a + [None])[:2]
     if kind == "passwd" and name is None:
@@ -610,6 +610,19 @@ class AdminsTest(Accounts):
         self.assertIn("lists alice, the account you're running this from", self.line("accounts", env={"SUDO_USER": "alice"}))
         self.tool("apply", "--yes", env={"SUDO_USER": "alice"})
         self.assertIn("alice", self.read_db()["users"])
+
+    def test_an_account_whose_home_couldn_t_be_kept_isn_t_deleted(self):
+        # Codex docs review, 10 Dec: tar's failure (a full disk) went unchecked before userdel -r
+        home = f"{self.d}/home/olduser"
+        os.makedirs(home)
+        self.db({"olduser": {"shell": "/bin/bash", "dir": home}}, {"systemd-journal": [], "docker": [], "microk8s": []})
+        self.write(f"{self.bin}/tar", "#!/bin/sh\necho 'tar: no space left on device' >&2\nexit 2\n")
+        os.chmod(f"{self.bin}/tar", 0o755)
+        self.config('remove_accounts = ["olduser"]')
+        r = self.tool("apply", "--yes")
+        self.assertIn("olduser", self.read_db()["users"])
+        self.assertIn("couldn't keep olduser's home", r.stdout + r.stderr)
+        self.assertTrue(os.path.isdir(home))
 
     def test_root_without_sudo_and_strangers_are_taken_out(self):
         self.db({"alice": {"shell": "/bin/bash"}, "mallory": {"shell": "/bin/bash"}},

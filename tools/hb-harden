@@ -210,7 +210,9 @@ fix_accounts() {
     if [ -n "$procs" ]; then log "  $u still has processes on the host (pids $procs); not deleting"; failed=1; continue; fi
     home="$(getent passwd "$u" | cut -d: -f6)"
     mkdir -p "$d"
-    [ -d "$home" ] && tar -C / -czf "$d/home-$u.tar.gz" "${home#/}"
+    if [ -d "$home" ] && ! tar -C / -czf "$d/home-$u.tar.gz" "${home#/}"; then
+      log "  couldn't keep $u's home in $d/home-$u.tar.gz; not deleting"; failed=1; continue
+    fi
     userdel -r "$u" 2>&1 | grep -v 'mail spool' >&2
     if getent passwd "$u" >/dev/null; then log "  userdel failed for $u"; failed=1; continue; fi
     log "  deleted $u; home kept in $d/home-$u.tar.gz"
