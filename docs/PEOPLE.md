@@ -102,7 +102,7 @@ Bob logs in now, from the internet: his key, then his code at the prompt that sa
 Each code works once, and enrolling used the one on his screen: he waits for the app to show
 the next one.
 Over WireGuard, if `ssh.key_only_from` lists the tunnel, the key alone is enough. Once he is in,
-you or he confirm from a NEW session:
+you or he confirm, from a NEW SSH connection (opened after the apply, not a tmux window):
 
 ```sh
 sudo hb ssh confirm
@@ -155,7 +155,7 @@ sudo useradd -m -s /bin/bash carol
 
 Then add her key to `ssh.keys`. With `ssh.codes`, enrol her (`sudo hb totp enrol carol`, as in
 step 3 above) before applying, or `hb ssh apply` refuses. Then check and install `hb.toml`,
-`sudo hb ssh apply`, a first login from a NEW session, and `sudo hb ssh confirm`.
+`sudo hb ssh apply`, a first login over a NEW SSH connection, and `sudo hb ssh confirm`.
 
 Don't put her in groups that are root by another name: `docker`, `microk8s`, `lxd`, `disk`.
 
@@ -202,7 +202,7 @@ Add the new key as another line for the same user, and keep the old one until th
 ```sh
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply
 sudo hb ssh apply
-# log in with the new key, from a NEW session, then:
+# log in with the new key, a NEW SSH connection, then:
 sudo hb ssh confirm
 ```
 
@@ -260,7 +260,7 @@ Also look for them in `clean.users`, `share.user` and `webshell.user`.
 ```sh
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply
 sudo hb ssh apply                   # removes /etc/ssh/authorized_keys/bob, takes bob out of hb-ssh
-# from a NEW session:
+# from a NEW SSH connection (opened after the apply, not in tmux):
 sudo hb ssh confirm
 sudo loginctl terminate-user bob    # ends bob's sessions, and what runs in them
 sudo hb wg apply                    # if bob had a tunnel

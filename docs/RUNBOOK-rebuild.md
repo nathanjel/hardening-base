@@ -84,9 +84,9 @@ missing; your applications' step below builds them.
 
     sudo hb harden apply
     sudo hb k8s apply                # before WireGuard: no certificate reissue when wg0 appears
-    sudo hb fw apply                 # then from a NEW session: sudo hb fw confirm
+    sudo hb fw apply                 # then from a NEW ssh connection: sudo hb fw confirm
     sudo hb wg apply
-    sudo hb ssh apply                # then from a NEW session: sudo hb ssh confirm
+    sudo hb ssh apply                # then from a NEW ssh connection: sudo hb ssh confirm
     sudo hb share apply && sudo hb share password
     sudo hb webshell apply
     sudo hb alerts apply

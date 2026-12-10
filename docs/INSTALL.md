@@ -45,7 +45,9 @@ Adding people after this, a second admin for example: [PEOPLE.md](PEOPLE.md).
 - **Another way in.** Find the provider's console and rescue boot before step 6 and know how to
   use them. Steps 6 and 8 undo themselves if you don't confirm them, but know the way back anyway.
 - **A terminal you won't lose.** Work in tmux, and keep a second session open while you change
-  SSH or the firewall.
+  SSH or the firewall. The confirm that keeps such a change must come from a NEW SSH connection,
+  opened after the apply, and not from a tmux or screen window: hb checks, and refuses otherwise.
+  When the console is the only way in, `confirm --without-new-login` skips that check.
 - **An authenticator app** on your phone, for step 7: any app that does RFC 6238 codes (Aegis,
   2FAS, Google or Microsoft Authenticator, a password manager).
 
@@ -353,7 +355,7 @@ sudo hb wg peer desk            # the lines the PC pastes into its WireGuard app
 sudo hb fw plan                 # (Ubuntu without firewalld: skip it; there's nothing to compare yet)
 sudo hb fw apply                # starts a 5-minute undo timer
 #   on Ubuntu without firewalld, in its place: sudo apt-get install -y firewalld && sudo hb fw apply
-# from a NEW session, over the internet and over the tunnel:
+# from a NEW SSH connection (opened after the apply, not in tmux), over the internet and over the tunnel:
 sudo hb fw confirm
 sudo hb probe                   # the scan to run from outside, on another network
 ```
@@ -425,7 +427,7 @@ Apply it in two passes, keys first:
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply
 sudo hb ssh plan
 sudo hb ssh apply                   # starts the undo timer (ssh.revert_minutes, 5)
-# from a NEW session, as each account you use:
+# from a NEW SSH connection (opened after the apply, not in tmux), as each account you use:
 sudo hb ssh confirm
 ```
 
@@ -499,7 +501,7 @@ note = "Provider login: in the safe. Call Bob: +1 555 0100."
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply
 sudo hb breakglass apply                # the account (password locked) and its login alert
 sudo hb ssh apply                       # lets the rescue account in through hb-ssh
-# from a NEW session:
+# from a NEW SSH connection (opened after the apply, not in tmux):
 sudo hb ssh confirm
 sudo hb breakglass kit                  # ~/hb-kit-DATE: rescue.key, kit.html, kit.txt
 ```
@@ -633,7 +635,7 @@ ports = ["445/tcp", "7681/tcp"]
 ```sh
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply
 sudo hb fw apply                        # the ports, in the tunnel's zone only
-# from a NEW session, over the tunnel:
+# from a NEW SSH connection over the tunnel (opened after the apply, not in tmux):
 sudo hb fw confirm
 sudo hb share apply
 sudo hb share password                  # the share's own password
@@ -664,7 +666,7 @@ from = ["198.51.100.10/32"]             # the watching box's address
 ```sh
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply
 sudo hb ssh apply                       # makes the account hb-report
-# from a NEW session:
+# from a NEW SSH connection (opened after the apply, not in tmux):
 sudo hb ssh confirm
 ```
 

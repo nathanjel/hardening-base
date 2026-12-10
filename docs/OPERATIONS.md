@@ -213,7 +213,7 @@ People's keys, codes and sudo: [PEOPLE.md](PEOPLE.md). The rest:
 
 | Chore | How |
 |---|---|
-| A firewall change | `sudo hb fw export ZONE` shows a zone as it is; edit `[fw.zones.ZONE]`, install, `sudo hb fw apply`, then `sudo hb fw confirm` from a NEW session |
+| A firewall change | `sudo hb fw export ZONE` shows a zone as it is; edit `[fw.zones.ZONE]`, install, `sudo hb fw apply`, then `sudo hb fw confirm` from a NEW SSH connection, outside tmux |
 | A ban to lift | `sudo hb fail2ban unban ADDRESS`, from another address or over WireGuard |
 | A new PC on WireGuard | its public key into `wg.peers`, install, `sudo hb wg apply`, then `sudo hb wg peer NAME` prints what it pastes |
 | The web shell from the internet | `sudo hb webshell open 2h`; it closes by itself, or `sudo hb webshell close`. After 20 failed logins in an hour it locks: `sudo hb webshell unlock` |

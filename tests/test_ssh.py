@@ -15,7 +15,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
-from tools import load_tool, temp_state  # noqa: E402
+from tools import LISTENER, FakeProc, load_tool, ssh_session, temp_state  # noqa: E402
+from hbkit import guard as guard_mod  # noqa: E402
 
 ssh = load_tool("ssh")
 real_getpwnam = ssh.pwd.getpwnam
@@ -534,6 +535,7 @@ class ApplyTest(unittest.TestCase):
 
     def setUp(self):
         temp_state(self)
+        self.proc = FakeProc(self, ssh_session(200.0))   # confirms come from a new connection (A3)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         root = tempfile.mkdtemp()
         bin_dir = os.path.join(root, "bin")
@@ -738,6 +740,150 @@ class ApplyTest(unittest.TestCase):
                                                   (O, 5, 0xffffffff)])
         with mock.patch.object(ssh.os, "getxattr", lambda path, name, follow_symlinks=True: blob):
             self.assertEqual(ssh.acl_entries("/x")[1], (U, 0, 1001))
+
+    def confirm_from(self, parents, now=400.0, **kw):
+        """Apply at 100 s since boot, then confirm at `now` from a session with these parents."""
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.assertEqual(ssh.GUARD.pending()["applied"]["uptime"], 100.0)
+        self.proc.parents(parents)
+        self.proc.set(uptime=now)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = ssh.do_confirm(**kw)
+        self.proc.set(uptime=100.0)
+        return rc, out.getvalue()
+
+    def refused(self, parents, why, setup=None):
+        rc, out = self.confirm_from(parents) if setup is None else setup()
+        self.assertEqual(rc, 2, out)
+        self.assertIn(why, out)
+        self.assertIn("sudo hb ssh confirm --without-new-login", out)
+        self.assertIsNotNone(ssh.GUARD.pending())             # still waiting: the timer puts it back
+        self.assertEqual(ssh.do_revert(by_timer=False), 0)
+
+    def test_confirm_comes_only_from_a_connection_opened_after_the_change(self):
+        tick = 1 / FakeProc.TCK
+        tmux = [("bash", 300.0, "-bash"), ("tmux: server", 50.0, "tmux")]
+        # tmux -D: the server stays below the login that started it, a new one; who attaches can be anyone
+        tmux_fg = [("bash", 300.0, "-bash"), ("tmux: server", 260.0, "tmux -D")] + ssh_session(250.0)[1:]
+        console = [("bash", 300.0, "-bash"), ("login", 10.0, "login -- alice")]
+        not_listener = [("bash", 300.0, "-bash"), ("sshd-session", 299.0, "sshd-session: alice@pts/0"),
+                        ("sshd", 298.0, "sshd: alice [priv]")]          # sshd -i, started per connection
+        no_listener = [("bash", 300.0, "-bash"), ("sshd-session", 299.0, "sshd-session: alice@pts/0"),
+                       ("sshd-session", 298.0, "sshd-session: alice [priv]"), ("containerd-shim", 1.0, "shim")]
+        reused = [("bash", 300.0, "-bash"), ("sshd-session", 299.0, "x@pts/0"),
+                  ("sshd-session", 350.0, "x [priv]"), LISTENER]        # a parent younger than its child
+        for name, parents, why in (
+                ("an older connection", ssh_session(50.0), "opened before the change"),
+                ("one opened in the same tick", ssh_session(100.0), "opened before the change"),
+                # waiting at the code prompt during apply: its session child is new, the connection isn't (R3.1)
+                ("logged in after, connected before", [("bash", 152.0, "-bash"), ("sshd-session", 150.0, "x@pts/0"),
+                                                       ("sshd-session", 99.0, "x [priv]"), LISTENER],
+                 "opened before the change"),
+                ("tmux", tmux, "runs in tmux"),
+                ("tmux in the foreground", tmux_fg, "runs in tmux"),
+                ("a console login", console, "no SSH connection above this shell"),
+                ("not a listener", not_listener, "isn't the listener"),
+                ("no listener", no_listener, "doesn't lead to the listener"),
+                ("a reused pid", reused, "changed while they were read")):
+            with self.subTest(name):
+                self.refused(parents, why)
+        with self.subTest("another sshd service's listener"):
+            def other():
+                self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+                self.proc.parents(ssh_session(150.0))
+                self.proc.service = 4242                               # the sshd hb reloads is another
+                self.proc.set(uptime=400.0)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = ssh.do_confirm()
+                self.proc.set(uptime=100.0)
+                return rc, out.getvalue()
+            self.refused(None, "isn't the sshd service's listener (4242)", setup=other)
+        for queue in (3, None):                                        # waiting, or sshd's sockets not seen
+            with self.subTest(f"connections waiting when the change was made: {queue}"):
+                def queued():
+                    self.proc.queue = queue
+                    rc_out = self.confirm_from(ssh_session(150.0))
+                    self.proc.queue = 0
+                    return rc_out
+                self.refused(None, "connections were still waiting for sshd", setup=queued)
+        with self.subTest("no sshd service to check against"):
+            def no_service():
+                self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+                self.proc.parents(ssh_session(150.0))
+                self.proc.service = 0
+                self.proc.set(uptime=400.0)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = ssh.do_confirm()
+                self.proc.set(uptime=100.0)
+                return rc, out.getvalue()
+            self.refused(None, "has no main process to check the connection against", setup=no_service)
+        # the next tick, OpenSSH 8.7's layout (sshd all the way), a name with spaces and brackets
+        for parents in (ssh_session(100.0 + tick),
+                        [("bash", 152.0, "-bash"), ("sshd", 151.0, "sshd: alice@pts/0"), ("sshd", 150.0, "sshd: alice [priv]"),
+                         ("sshd", 1.0, "/usr/sbin/sshd -D [listener] 0 of 10-100 startups")],
+                        [("my (odd) shell", 152.0, "x")] + ssh_session(150.0)[1:]):
+            with self.subTest(parents[1][2]):
+                rc, out = self.confirm_from(parents)
+                self.assertEqual(rc, 0, out)
+                self.assertIsNone(ssh.GUARD.pending())
+        self.assertEqual(self.notes[-1][:3], ("info", "ssh.change", "sshd change confirmed"))
+
+    def test_the_moment_is_recorded_once_sshd_has_settled(self):
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.assertEqual(ssh.GUARD.pending()["applied"], {"boot_id": "boot-1", "uptime": 100.0, "ns": " ", "waiting": 0})
+
+    def test_what_waits_for_sshd_is_read_from_ss(self):
+        listen = ('LISTEN 2 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1659,fd=6),("systemd",pid=1,fd=50))\n'
+                  'LISTEN 0 128 10.0.0.5:443 0.0.0.0:* users:(("sshd",pid=1659,fd=7))\n'
+                  'LISTEN 0 128 [::]:8443 [::]:* users:(("sshd",pid=1659,fd=8))\n'                # IPv6 alone
+                  'LISTEN 1 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=3001,fd=3))\n'          # a rescue sshd
+                  'LISTEN 9 4096 203.0.113.1:443 0.0.0.0:* users:(("nginx",pid=77,fd=3))\n')
+        halfopen = ("0 0 192.0.2.4:22 203.0.113.9:51000\n"         # any address: :22 listens on all
+                    "0 0 10.0.0.5:443 203.0.113.9:51001\n"         # sshd's own address
+                    "0 0 203.0.113.1:443 203.0.113.9:51002\n"      # nginx's, the same port
+                    "0 0 192.0.2.4:2222 203.0.113.9:51003\n"       # the rescue sshd's
+                    "0 0 [2001:db8::1]:22 [2001:db8::9]:51004\n"   # IPv6: sshd's :22 is 0.0.0.0, IPv4 only
+                    "0 0 192.0.2.4:8443 203.0.113.9:51005\n"       # IPv4: sshd's :8443 is [::], IPv6 only
+                    "0 0 [2001:db8::1]:8443 [2001:db8::9]:51006\n")  # ...and this one is its
+        answers = {("ss", "-Hltnp"): (0, listen, ""), ("ss", "-Htn", "state", "syn-recv"): (0, halfopen, ""),
+                   ("systemctl", "show", "-p", "MainPID", "--value", "sshd"): (0, "1659\n", "")}
+        run = lambda *a, **k: answers[a]                                 # noqa: E731
+        with mock.patch.object(guard_mod.util, "run", run), \
+                mock.patch.object(guard_mod, "service_pid", self.proc.real["service_pid"]):
+            self.assertEqual(self.proc.real["listen_queue"](), 5)      # 2 queued, 3 half open: the service's only
+            answers[("ss", "-Hltnp")] = (0, 'LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:(("systemd",pid=1,fd=50))\n'
+                                            'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("sshd",pid=3001,fd=3))\n', "")
+            self.assertIsNone(self.proc.real["listen_queue"]())        # socket activation, the service not running
+            answers[("systemctl", "show", "-p", "MainPID", "--value", "sshd")] = (0, "0\n", "")
+            self.assertIsNone(self.proc.real["listen_queue"]())
+
+    def test_a_change_from_another_boot_or_an_older_hb_is_unproven(self):
+        self.assertEqual(ssh.do_apply(self.cfg, yes=True), 0)
+        self.proc.namespaces("time:[4026532001]", "pid:[4026532002]")   # a container's, not the box's
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ssh.do_confirm(), 2)
+        self.assertIn("another time or PID namespace", out.getvalue())
+        shutil.rmtree(os.path.join(self.proc.d, "self", "ns"))
+        self.proc.set(boot="boot-2")                                  # rebooted since (the timer would've gone too)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ssh.do_confirm(), 2)
+        self.assertIn("before the box last started", out.getvalue())
+        self.proc.set(boot="boot-1")
+        pend = ssh.GUARD.pending()
+        del pend["applied"]                                           # written by an hb before A3
+        ssh.util.write_json(ssh.GUARD.path, pend)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ssh.do_confirm(), 2)
+        self.assertIn("didn't record when", out.getvalue())
+        # the way past it, which says what it skipped
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ssh.do_confirm(without_new_login=True), 0)
+        self.assertIn("confirmed without a new login (this change was made by an hb that didn't record when", out.getvalue())
+        self.assertIn("without a new login", self.notes[-1][2])
+        self.assertIsNone(ssh.GUARD.pending())
 
     def test_cycle(self):
         self.assertEqual(ssh.do_plan(self.cfg), 1)
@@ -966,6 +1112,7 @@ class ApplyTest(unittest.TestCase):
         self.assertIn("systemd-run --unit=hb-ssh-revert", self.calls())
         self.assertIn(f"gpasswd -M {ME} hb-ssh", self.calls())
         self.assertNotIn("reload", self.calls())                         # sshd reads groups at each login
+        self.assertEqual(ssh.GUARD.pending()["applied"]["uptime"], 100.0)   # a confirm must come from later (A3)
         self.assertEqual(ssh.verdict(self.cfg)[0], 1)                   # waiting for confirmation
         self.assertEqual(ssh.do_revert(by_timer=True), 0)
         self.assertEqual(self.lines()[-1], f"gpasswd -M {','.join(sorted([ME, 'olduser']))} hb-ssh")

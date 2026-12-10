@@ -4,7 +4,10 @@
   hb ssh status           one line per piece
   hb ssh plan             what apply would change (changes nothing)
   hb ssh apply [--yes]    write the files, reload sshd, start the revert timer
-  hb ssh confirm          keep the change; run it from a NEW ssh session
+  hb ssh confirm          keep the change; only from a NEW ssh connection, opened after apply
+                          (not in tmux or screen): that it lets you in is what it confirms
+  hb ssh confirm --without-new-login
+                          keep it anyway (the console is the only way in, or you checked)
   hb ssh revert           put the previous files back now
   hb ssh check            one-line verdict (exit 0 ok, 1 pending, 2 broken)
 
@@ -1069,26 +1072,28 @@ def do_apply(cfg, yes):
             print(e)
         return 2
 
+    pend = GUARD.applied(pend)
     print(f"\napplied; {'the old files and group come' if sv['files'] else 'the old group comes'} back at "
           f"{guard.until_text(pend)} unless confirmed.")
-    print("Keep this session open. Open a NEW session from the internet"
+    print("Keep this session open. Open a NEW ssh connection from the internet"
           + (" (key, then the 6-digit code at the Password: prompt)" if cfg["ssh"]["codes"] else ""))
     if sv.get("nets") and cfg["ssh"]["codes"]:
         print(f"and one over {', '.join(sv['nets'])} (key only).")
-    print("If they log in, run in one of them:  sudo hb ssh confirm")
+    print("If they log in, run in one of them (not in tmux or screen):  sudo hb ssh confirm")
     return 0
 
 
-def do_confirm():
-    pend, err = GUARD.confirm()
+def do_confirm(without_new_login=False):
+    pend, err = GUARD.confirm(without_new_login)
     if err:
         print(err)
         return 2
     if pend is None:
         print("nothing waiting for confirmation")
         return 0
-    util.notify("info", "ssh.change", "sshd change confirmed")
-    print("confirmed." + (f" The previous files stay in {util.STATE}/backup/{pend.get('run')}/"
+    unchecked = f" without a new login ({pend['unchecked']})" if pend.get("unchecked") else ""
+    util.notify("info", "ssh.change", "sshd change confirmed" + unchecked)
+    print(f"confirmed{unchecked}." + (f" The previous files stay in {util.STATE}/backup/{pend.get('run')}/"
                           if any(pend.get("files", {}).values()) else ""))
     return 0
 
@@ -1177,7 +1182,7 @@ def main(argv):
             if verb == "apply":
                 return do_apply(cfg, "--yes" in argv[2:])
             if verb == "confirm":
-                return do_confirm()
+                return do_confirm("--without-new-login" in argv[2:])
             return do_revert("--timer" in argv[2:])
     print(__doc__.strip(), file=sys.stderr)
     return 2

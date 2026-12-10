@@ -18,7 +18,7 @@ last night: upgrade: 6 packages, rebooted 04:52 (6.18.3 → 6.18.4); backup last
 
 - **Doors.** SSH by key only, with keys only root can change, and a 6-digit code from the
   internet. Personal admin accounts whose `sudo` asks for that code. A firewall and WireGuard,
-  applied with a timer that undoes the change unless you confirm it from a new session.
+  applied with a timer that undoes the change unless you confirm it from a new SSH connection.
   fail2ban that won't ban you, and a printed break-glass kit for one trusted person.
 - **Upkeep.** Nightly updates, with a reboot only when one is needed and nobody is working.
   Snaps are held so they don't refresh at a random hour. Cleanup of build output and caches.
@@ -65,7 +65,7 @@ The phase runbooks (`docs/PHASE1.md` to `PHASE9.md`) record how the first box wa
   `apply` (asks before each item) and `check` (one line: exit 0 ok, 1 warn, 2 fail).
 - **Nothing is lost.** Whatever hb changes is first copied to `/var/lib/hb/backup/<run>/`.
 - **No lockouts.** `hb ssh` and `hb fw` changes undo themselves after a few minutes unless
-  confirmed from a new session.
+  confirmed from a new SSH connection: hb checks that it began after the change.
 - **Root runs root's code.** Timers run a root-owned copy in `/opt/hb`, so nothing running as a
   user can change what root runs.
 - **Nobody is disturbed.** Reboots, snap refreshes and pod restarts wait until nobody is

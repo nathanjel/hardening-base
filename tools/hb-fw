@@ -4,7 +4,10 @@
   hb fw status            one line per managed zone
   hb fw plan              what apply would change (changes nothing)
   hb fw apply [--yes]     write the zones, reload firewalld, start the revert timer
-  hb fw confirm           keep the change; run it from a NEW ssh session
+  hb fw confirm           keep the change; only from a NEW ssh connection, opened after apply
+                          (not in tmux or screen): that it lets you in is what it confirms
+  hb fw confirm --without-new-login
+                          keep it anyway (the console is the only way in, or you checked)
   hb fw revert            put the previous zones back now
   hb fw export ZONE...    zones as they are today, in hb.toml form
   hb fw check             one-line verdict (exit 0 ok, 1 pending, 2 broken)
@@ -449,14 +452,15 @@ def do_apply(cfg, yes):
         print("after the reload these bindings are missing: " + ", ".join(sorted(missing)))
         print("docker puts its own back within seconds; if not: sudo systemctl restart docker")
 
+    pend = GUARD.applied(pend)
     print(f"\napplied; the old zones come back at {guard.until_text(pend)} unless confirmed.")
     print("Keep this session open. Open a NEW ssh session (and one over WireGuard, if you use it).")
-    print("If it logs in, run there:  sudo hb fw confirm")
+    print("If it logs in, run there (not in tmux or screen):  sudo hb fw confirm")
     return 0
 
 
-def do_confirm():
-    pend, err = GUARD.confirm()
+def do_confirm(without_new_login=False):
+    pend, err = GUARD.confirm(without_new_login)
     if err:
         print(err)
         return 2
@@ -464,8 +468,9 @@ def do_confirm():
         print("nothing waiting for confirmation")
         return 0
     zones = ", ".join(pend.get("zones", []))
-    notify("info", "fw.change", f"firewall change confirmed: {zones}")
-    print(f"confirmed: {zones}. The previous files stay in {util.STATE}/backup/{pend.get('run')}/")
+    unchecked = f" without a new login ({pend['unchecked']})" if pend.get("unchecked") else ""
+    notify("info", "fw.change", f"firewall change confirmed{unchecked}: {zones}")
+    print(f"confirmed{unchecked}: {zones}. The previous files stay in {util.STATE}/backup/{pend.get('run')}/")
     return 0
 
 
@@ -584,7 +589,7 @@ def main(argv):
             if verb == "apply":
                 return do_apply(cfg, "--yes" in argv[2:])
             if verb == "confirm":
-                return do_confirm()
+                return do_confirm("--without-new-login" in argv[2:])
             return do_revert("--timer" in argv[2:])
     print(__doc__.strip(), file=sys.stderr)
     return 2

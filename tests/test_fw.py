@@ -9,7 +9,7 @@ import tomllib
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from tools import load_tool, temp_state  # noqa: E402
+from tools import FakeProc, load_tool, ssh_session, temp_state  # noqa: E402
 
 fw = load_tool("fw")
 
@@ -125,6 +125,7 @@ class ApplyTest(unittest.TestCase):
 
     def setUp(self):
         temp_state(self)
+        self.proc = FakeProc(self, ssh_session(200.0))   # confirms come from a new connection (A3)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         root = tempfile.mkdtemp()
         self.etc, self.lib, binDir = (os.path.join(root, n) for n in ("etc", "lib", "bin"))
@@ -160,6 +161,21 @@ class ApplyTest(unittest.TestCase):
     def read(self, name):
         with open(os.path.join(self.etc, name)) as f:
             return f.read()
+
+    def test_confirm_comes_only_from_a_connection_opened_after_the_change(self):
+        self.assertEqual(fw.do_apply(self.cfg, yes=True), 0)
+        self.assertEqual(fw.GUARD.pending()["applied"], {"boot_id": "boot-1", "uptime": 100.0, "ns": " ", "waiting": 0})
+        self.proc.parents(ssh_session(60.0))                          # the shell that applied it
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(fw.do_confirm(), 2)
+        self.assertIn("opened before the change", out.getvalue())
+        self.assertIn("sudo hb fw confirm --without-new-login", out.getvalue())
+        self.assertIsNotNone(fw.GUARD.pending())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(fw.do_confirm(without_new_login=True), 0)
+        self.assertIn("without a new login", self.notes[-1][2])
+        self.assertIsNone(fw.GUARD.pending())
 
     def test_cycle(self):
         self.assertEqual(fw.do_plan(self.cfg), 1)
