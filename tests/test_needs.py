@@ -314,6 +314,11 @@ class NeedsTest(unittest.TestCase):
         rc, out = self.run_needs("check")
         self.assertEqual(rc, 2, out)
         self.assertIn("missing: mdadm (hb alerts). Install: dnf install -y mdadm", out)
+        os.remove(f"{self.root}/etc/mdadm.conf")                       # Debian's and Ubuntu's place (C)
+        write(f"{self.root}/etc/mdadm/mdadm.conf", "ARRAY /dev/md0 metadata=1.2 UUID=x\n")
+        rc, out = self.run_needs("check")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("missing: mdadm (hb alerts)", out)
 
     def test_odd_settings_or_a_crash_give_one_line(self):
         # Fable review 9: never a traceback (hb install would show it as "todo")

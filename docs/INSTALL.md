@@ -29,9 +29,9 @@ before moving on. [hb.toml.example](../hb.toml.example) lists every setting with
 | 10 | [The break-glass kit](#10-the-break-glass-kit) | `hb breakglass` | Recommended |
 | 11 | [fail2ban](#11-fail2ban) | `hb fail2ban` | Optional |
 | 12 | [Kubernetes (microk8s)](#12-kubernetes-microk8s) | `hb k8s`, `hb machines` | Optional |
-| 13 | [Disk alerts](#13-disk-alerts) | `hb alerts` | Optional; Fedora and Amazon Linux |
+| 13 | [Disk alerts](#13-disk-alerts) | `hb alerts` | Optional |
 | 14 | [Cleanup](#14-cleanup) | `hb clean` | Optional |
-| 15 | [Windows shares and the web shell](#15-windows-shares-and-the-web-shell) | `hb share`, `hb webshell` | Optional; Fedora and Amazon Linux |
+| 15 | [Windows shares and the web shell](#15-windows-shares-and-the-web-shell) | `hb share`, `hb webshell` | Optional |
 | 16 | [Watching other boxes](#16-watching-other-boxes) | `hb watch`, `[report]` | Optional |
 | 17 | [Finish](#17-finish) | `hb check`, `hb probe`, `hb rebuild` | Recommended |
 
@@ -345,8 +345,8 @@ expect_tcp = [22, 80, 443]
 Where firewalld already runs, start the zones from what the box has: `sudo hb fw export public`
 prints a zone in this form. On Ubuntu, firewalld usually isn't installed yet, and it lets in SSH
 alone the moment it is: write the zones first, then install it and apply them in one line
-(below). ufw must be off there (`sudo ufw disable`). Ubuntu also needs WireGuard's tools first:
-`sudo apt install wireguard-tools` (`hb wg` installs them itself with dnf only).
+(below). ufw must be off there (`sudo ufw disable`). `hb wg` installs WireGuard's tools itself,
+with dnf or apt.
 
 ```sh
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply
@@ -578,8 +578,8 @@ when settled, rebooted in a nightly window. Add `hb-machines` to the timers.
 
 ## 13. Disk alerts
 
-**Optional**, for a box with RAID or disks smartd can read. Fedora and Amazon Linux for now:
-`hb alerts` installs and looks up smartmontools with dnf and rpm.
+**Optional**, for a box with RAID or disks smartd can read. `hb alerts` installs smartmontools
+with dnf or apt, and finds mdadm's and smartd's files where the distribution keeps them.
 
 ```toml
 [alerts]
@@ -614,8 +614,14 @@ reports look right.
 
 ## 15. Windows shares and the web shell
 
-**Optional**, both need WireGuard (step 6), and each serves one user. `hb share` is for Fedora
-and Amazon Linux for now: it installs Samba with dnf and runs `smb.service`.
+**Optional**, both need WireGuard (step 6), and each serves one user. `hb share` installs Samba
+with dnf or apt. Debian's and Ubuntu's package starts its services on install, so there hb masks
+them first, and `smbd` starts only once its unit, `smb.conf` and the firewall are checked. hb
+checks again before each start or restart it makes. If a check fails, hb stops `smbd`, masks it
+again, and says why. Other drop-ins for `smbd` (in `/etc/systemd/system/smbd.service.d/`) aren't
+allowed there, and neither are firewall rules that might let 445 in from outside the tunnel:
+rich rules that open it, zones that accept everything, ports given by name. A mask you set yourself stays yours: hb
+reports it and leaves it.
 
 ```toml
 [share]

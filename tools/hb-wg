@@ -41,12 +41,12 @@ managed() { [ -n "$ADDRESS" ]; }
 chk_package() {
   managed || { echo "not managed"; return 0; }
   if command -v wg >/dev/null && command -v wg-quick >/dev/null; then
-    local v; v="$(rpm -q --qf '%{VERSION}' wireguard-tools 2>/dev/null)" || v="(not from a package)"
+    local v; v="$(pkg_version wireguard-tools)" || v="(not from a package)"
     echo "wireguard-tools $v"; return 0
   fi
   echo "will install wireguard-tools"; return 1
 }
-fix_package() { dnf install -y -q wireguard-tools; }
+fix_package() { pkg_install wireguard-tools; }
 
 # --- key --------------------------------------------------------------------------
 chk_key() {

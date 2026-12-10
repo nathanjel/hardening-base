@@ -172,7 +172,7 @@ def has_microk8s(_cfg, box):
 
 
 def md_arrays(_cfg, box):
-    return "/etc/mdadm.conf lists arrays" if box["mdadm_conf"] else None
+    return "mdadm.conf lists arrays" if box["mdadm_conf"] else None
 
 
 def git_checkout(_cfg, box):
@@ -459,7 +459,8 @@ def load_box():
     os_id, os_name, like = os_release()
     return {"os": os_id, "os_name": os_name, "family": distro.family_of(os_id, like), "fstype": root_fstype(),
             "microk8s": hb_file("/snap/bin/microk8s") is not None, "git": os.environ.get("HB_NEEDS_GIT") == "1",
-            "mdadm_conf": bool(re.search(r"^\s*ARRAY\b", read("/etc/mdadm.conf"), re.M))}
+            "mdadm_conf": any(re.search(r"^\s*ARRAY\b", read(p), re.M)     # Red Hat's place, then Debian's
+                              for p in ("/etc/mdadm.conf", "/etc/mdadm/mdadm.conf"))}
 
 
 def load_settings():

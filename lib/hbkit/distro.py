@@ -247,3 +247,19 @@ def reboot_required():
     if not os.path.exists(ROOT + "/run/reboot-required"):
         return False, []
     return True, sorted(set(_read("/run/reboot-required.pkgs").split()))
+
+
+MDADM_CONF = {REDHAT: "/etc/mdadm.conf", DEBIAN: "/etc/mdadm/mdadm.conf"}
+SMARTD_CONF = {REDHAT: "/etc/smartmontools/smartd.conf", DEBIAN: "/etc/smartd.conf"}
+SMARTD_UNIT = {REDHAT: "smartd", DEBIAN: "smartmontools"}     # Debian's smartd is an alias enable refuses
+
+
+if __name__ == "__main__":      # for hb's bash tools: lib/hb.sh asks here
+    import sys
+    fam = family()
+    answers = {"family": fam, "package-db": package_db(), "mdadm-conf": MDADM_CONF.get(fam),
+               "smartd-conf": SMARTD_CONF.get(fam), "smartd-unit": SMARTD_UNIT.get(fam)}
+    if len(sys.argv) != 2 or sys.argv[1] not in answers:
+        print("usage: distro.py " + "|".join(answers), file=sys.stderr)
+        sys.exit(2)
+    print(answers[sys.argv[1]] or "")

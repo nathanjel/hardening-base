@@ -35,6 +35,29 @@ keep_copy() {
   mkdir -p "$d$(dirname "$f")" && cp -a "$f" "$d$f"
 }
 
+# --- packages: the box's own tools (hbkit/distro.py decides which: dpkg's database when it's filled
+# in, else rpm's), and the per-family names hb's tools need ---------------------------------------
+distro() { python3 -IB "$HB_ROOT/lib/hbkit/distro.py" "$1"; }
+pkg_db() { distro package-db; }
+pkg_installed() {
+  case "$(pkg_db)" in
+    dpkg) [ "$(dpkg-query -W -f '${db:Status-Status}' "$1" 2>/dev/null)" = installed ] ;;
+    *) rpm -q "$1" >/dev/null 2>&1 ;;
+  esac
+}
+pkg_version() {
+  case "$(pkg_db)" in
+    dpkg) pkg_installed "$1" && dpkg-query -W -f '${Version}' "$1" 2>/dev/null ;;
+    *) rpm -q --qf '%{VERSION}' "$1" 2>/dev/null ;;
+  esac
+}
+pkg_install() {
+  case "$(pkg_db)" in
+    dpkg) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" ;;
+    *) dnf install -y -q "$@" ;;
+  esac
+}
+
 confirm() {
   [ "$HB_YES" = 1 ] && return 0
   local answer

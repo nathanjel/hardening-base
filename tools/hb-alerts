@@ -25,8 +25,9 @@ need_config
 
 ITEMS=(mdadm_program smartmontools smartd_conf smartd)
 HOOKS=/opt/hb/hooks
-MDADM_CONF=/etc/mdadm.conf
-SMARTD_CONF=/etc/smartmontools/smartd.conf
+MDADM_CONF="${HB_MDADM_CONF:-$(distro mdadm-conf)}"
+SMARTD_CONF="${HB_SMARTD_CONF:-$(distro smartd-conf)}"
+SMARTD_UNIT="$(distro smartd-unit)"
 MDADM="$(cfg alerts.mdadm)"
 SMARTD="$(cfg alerts.smartd)"
 
@@ -61,10 +62,10 @@ fix_mdadm_program() {
 # --- smartd -----------------------------------------------------------------------
 chk_smartmontools() {
   [ "$SMARTD" = true ] || { echo "not managed"; return 0; }
-  rpm -q smartmontools >/dev/null && { echo "$(rpm -q smartmontools)"; return 0; }
+  pkg_installed smartmontools && { echo "smartmontools $(pkg_version smartmontools)"; return 0; }
   echo "will install smartmontools"; return 1
 }
-fix_smartmontools() { dnf install -y -q smartmontools; }
+fix_smartmontools() { pkg_install smartmontools; }
 
 chk_smartd_conf() {
   [ "$SMARTD" = true ] || { echo "not managed"; return 0; }
@@ -78,22 +79,22 @@ fix_smartd_conf() {
   keep_copy "$SMARTD_CONF"
   smartd_wanted > "$SMARTD_CONF"
   chmod 644 "$SMARTD_CONF"
-  systemctl is-active -q smartd && systemctl restart smartd
+  systemctl is-active -q "$SMARTD_UNIT" && systemctl restart "$SMARTD_UNIT"
   return 0
 }
 
 chk_smartd() {
   [ "$SMARTD" = true ] || { echo "not managed"; return 0; }
-  rpm -q smartmontools >/dev/null || { echo "install smartmontools first"; return 1; }
-  if systemctl is-enabled -q smartd && systemctl is-active -q smartd; then
+  pkg_installed smartmontools || { echo "install smartmontools first"; return 1; }
+  if systemctl is-enabled -q "$SMARTD_UNIT" && systemctl is-active -q "$SMARTD_UNIT"; then
     echo "smartd running, watching $(smartctl --scan | wc -l) devices"; return 0
   fi
   echo "smartd will be enabled and started"; return 1
 }
 fix_smartd() {
-  systemctl enable --now smartd || return 1
+  systemctl enable --now "$SMARTD_UNIT" || return 1
   sleep 2
-  systemctl is-active -q smartd || { log "  smartd didn't stay up: journalctl -u smartd"; return 1; }
+  systemctl is-active -q "$SMARTD_UNIT" || { log "  smartd didn't stay up: journalctl -u $SMARTD_UNIT"; return 1; }
 }
 
 item_main "$@"

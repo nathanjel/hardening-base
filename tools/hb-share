@@ -15,8 +15,20 @@
 #   hb share check          one-line verdict (exit 0 ok, 1 pending, 2 broken)
 #   hb share password       set or change the user's Samba password
 #
+# Debian and Ubuntu start a package's services when it is installed: there smbd, nmbd and
+# samba-ad-dc are masked (and stopped) before samba is installed, or as soon as hb finds samba
+# there without them; which units hb masked is written down first, so a run cut short knows its
+# own masks from an administrator's (those stay and are reported; a mask for this boot only is
+# refused: mask it for good or lift it). smbd's drop-in also says
+# ConditionPathExists=/etc/hb/share-ready. smbd is unmasked only with that drop-in in place, and
+# runs only while the flag exists: hb writes it after checking the unit systemd loaded (hb's
+# drop-in and no other of the admin's, the address lists as hb's), smb.conf against hb.toml and
+# the firewall, and checks again before every start or restart it makes; a check failing takes
+# the flag away, stops smbd and masks it again. nmbd and samba-ad-dc stay masked. Fedora and
+# Amazon Linux don't start services on install: there the checks are as before.
+#
 # Items:
-#   package   samba installed
+#   package   samba installed (Debian, Ubuntu: its services masked first)
 #   folders   each share's folder exists (missing ones in the user's home are
 #             created, owned by the user, mode 700)
 #   conf      /etc/samba/smb.conf matches hb.toml (checked with testparm first)
@@ -39,8 +51,19 @@ need_config
 SUSER="$(cfg share.user)"
 IFACE="$(cfg wg.interface)"
 WGADDR="$(cfg wg.address)"
-CONF=/etc/samba/smb.conf
-DROPIN=/etc/systemd/system/smb.service.d/hb-share.conf
+CONF="${HB_SMB_CONF:-/etc/samba/smb.conf}"
+UNITDIR="${HB_UNITDIR:-/etc/systemd/system}"
+# the units, by the box's package database: Debian's packages start them on install
+if [ "$(pkg_db)" = dpkg ]; then
+  SMB=smbd NMB=nmbd MASKED=(smbd nmbd samba-ad-dc) DEB=1
+else
+  SMB=smb NMB=nmb MASKED=() DEB=0
+fi
+DROPIN="$UNITDIR/$SMB.service.d/hb-share.conf"
+# where else systemd reads units and drop-ins from (tests point it elsewhere)
+read -ra UNIT_PATHS <<< "${HB_UNIT_PATHS:-/run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system}"
+READY="${HB_SHARE_READY:-/etc/hb/share-ready}"          # smbd starts only while this exists (Debian)
+MASKS="$HB_STATE/share/masked"                           # the units hb masked, one per line
 ITEMS=(package folders conf unit smb password firewall)
 
 managed() { [ -n "$SUSER" ]; }
@@ -112,22 +135,129 @@ EOF
 }
 
 dropin_wanted() {
-  cat <<EOF
-# Managed by hb-share. The kernel drops smb's traffic to and from anywhere but
-# localhost and the tunnel's network, whatever smbd itself listens on.
-[Service]
-IPAddressDeny=any
-IPAddressAllow=localhost $(network)
-EOF
+  echo "# Managed by hb-share. The kernel drops $SMB's traffic to and from anywhere but"
+  echo "# localhost and the tunnel's network, whatever smbd itself listens on."
+  if [ $DEB = 1 ]; then
+    echo "# It starts only once hb share has checked it all ($READY)."
+    printf '[Unit]\nConditionPathExists=%s\n' "$READY"
+  fi
+  printf '[Service]\nIPAddressDeny=any\nIPAddressAllow=localhost %s\n' "$(network)"
+}
+
+# --- masks and the ready flag (Debian, Ubuntu) --------------------------------------
+mask_state() { systemctl is-enabled "$1" 2>/dev/null; }
+masked() { [ "$(mask_state "$1")" = masked ]; }                  # for good (hb only masks so)
+runtime_masked() { [ "$(mask_state "$1")" = masked-runtime ]; }  # for this boot: never hb's
+ours() { [ -f "$MASKS" ] && grep -qxF -- "$1" "$MASKS"; }
+# record NAME... / unrecord NAME — hb's masks, written down before masking and before unmasking
+record() {
+  mkdir -p -m 700 "${MASKS%/*}" || return 1
+  { [ -f "$MASKS" ] && cat "$MASKS"; printf '%s\n' "$@"; } | sort -u > "$MASKS.new" && mv "$MASKS.new" "$MASKS"
+}
+unrecord() { { grep -vxF -- "$1" "$MASKS" || true; } > "$MASKS.new" && mv "$MASKS.new" "$MASKS"; }
+admins_masks() { local u out=(); for u in "${MASKED[@]}"; do masked "$u" && ! ours "$u" && out+=("$u"); done; echo "${out[*]}"; }
+runtime_masks() { local u out=(); for u in "${MASKED[@]}"; do runtime_masked "$u" && out+=("$u"); done; echo "${out[*]}"; }
+# unguarded [installing] — units that should be masked and aren't (smbd may be unmasked while the
+# flag exists, but not for an install: the package would start it)
+unguarded() {
+  local u out=()
+  for u in "${MASKED[@]}"; do
+    [ "$u" = "$SMB" ] && [ -e "$READY" ] && [ -z "${1:-}" ] && continue
+    masked "$u" || out+=("$u")
+  done
+  echo "${out[*]}"
+}
+# mask_all [installing] — the unguarded units masked and stopped, written down as hb's first
+mask_all() {
+  local u st mine=()
+  # one answer per unit decides: claimed only when systemd said it wasn't masked (no answer could
+  # hide an administrator's mask, and a later answer isn't the one this list was made from)
+  for u in "${MASKED[@]}"; do
+    [ "$u" = "$SMB" ] && [ -e "$READY" ] && [ -z "${1:-}" ] && continue
+    st="$(mask_state "$u")"
+    case "$st" in
+      masked) ;;                                     # for good already: whoever's it is, it stays theirs
+      masked-runtime) log "  $u is masked for this boot only, not by hb: nothing masked"; return 1 ;;
+      '') log "  systemd doesn't say whether $u is masked: nothing masked"; return 1 ;;
+      *) mine+=("$u") ;;
+    esac
+  done
+  [ ${#mine[@]} -eq 0 ] && return 0
+  record "${mine[@]}" || { log "  couldn't write down $MASKS: nothing masked"; return 1; }
+  systemctl mask --now -q "${mine[@]}"
+}
+# shut — on Debian, a check failed: no flag, smbd stopped, and masked again (hb's) unless it is
+# masked already (an administrator's mask stays theirs, for as long as they made it). 1: still running.
+shut() {
+  local bad=0 state
+  log "  $SMB stopped until it passes the checks again: $1"
+  rm -f "$READY" || log "  couldn't remove $READY"
+  systemctl stop "$SMB" 2>/dev/null
+  case "$(mask_state "$SMB")" in
+    masked|masked-runtime) ;;                       # masked already: by whom, and for how long, stays
+    '') # no answer: masked, but not claimed (an administrator's mask may be hiding there)
+        log "  systemd doesn't say whether $SMB is masked: masking it without claiming it (unmask it yourself later)"
+        systemctl mask -q "$SMB" || log "  couldn't mask $SMB again" ;;
+    *)  { record "$SMB" && systemctl mask -q "$SMB"; } || log "  couldn't mask $SMB again" ;;
+  esac
+  # stopped only when systemd says so (no answer is no proof)
+  state="$(systemctl is-active "$SMB" 2>/dev/null)"
+  case "$state" in
+    inactive|failed) ;;
+    *) log "  $SMB may still be running (systemd says: ${state:-nothing}): systemctl stop $SMB"; bad=1 ;;
+  esac
+  # something must keep it from starting at the next boot: a mask for good, or hb's condition
+  # on disk (its drop-in, no other) with no flag
+  if ! masked "$SMB"; then
+    if [ -e "$READY" ] || ! cmp -s <(dropin_wanted) "$DROPIN" || [ -n "$(foreign_dropins)" ]; then
+      log "  nothing keeps $SMB from starting at the next boot (no mask for good, nor hb's condition without $READY)"; bad=1
+    fi
+  fi
+  return $bad
+}
+# foreign_dropins — drop-ins systemd would read for the unit that aren't hb's, on disk (the
+# distribution's for every service, under /usr/lib or /lib, excepted): any of them could undo the
+# condition or the address lists
+foreign_dropins() {
+  local d f out=()
+  for d in "$UNITDIR" "${UNIT_PATHS[@]}"; do
+    for f in "$d/$SMB.service.d"/*.conf; do [ -e "$f" ] && [ "$f" != "$DROPIN" ] && out+=("$f"); done
+  done
+  for d in "$UNITDIR" "${UNIT_PATHS[0]}"; do                    # an administrator's, for every service
+    for f in "$d/service.d"/*.conf; do [ -e "$f" ] && out+=("$f"); done
+  done
+  echo "${out[*]}"
 }
 
 # --- package ----------------------------------------------------------------------
 chk_package() {
   managed || { echo "not managed"; return 0; }
-  rpm -q samba >/dev/null && { rpm -q samba; return 0; }
-  echo "will install samba"; return 1
+  local rt todo
+  if [ $DEB = 1 ]; then
+    rt="$(runtime_masks)"
+    [ -n "$rt" ] && { echo "$rt masked for this boot only, not by hb: mask for good or unmask, then apply"; return 2; }
+    todo="$(unguarded)"
+  fi
+  if pkg_installed samba; then
+    [ -n "${todo:-}" ] && { echo "samba $(pkg_version samba) installed; will mask (and stop) $todo until hb share has checked it all"; return 1; }
+    echo "samba $(pkg_version samba)"; return 0
+  fi
+  [ $DEB = 1 ] && todo="$(unguarded installing)"
+  if [ $DEB = 1 ]; then echo "will mask ${todo:-nothing more} (so nothing starts before it's set up)${READY:+, forget an old check ($READY),} then install samba"
+  else echo "will install samba"; fi
+  return 1
 }
-fix_package() { dnf install -y -q samba; }
+fix_package() {
+  if [ $DEB = 1 ]; then
+    if ! pkg_installed samba; then   # an install: what passed the checks before (a purge leaves the flag) counts no more
+      rm -f "$READY" || return 1
+      mask_all installing || { log "  couldn't mask $(unguarded installing): samba not installed"; return 1; }
+    else
+      mask_all || { log "  couldn't mask $(unguarded)"; return 1; }
+    fi
+  fi
+  pkg_installed samba || pkg_install samba
+}
 
 # --- folders ----------------------------------------------------------------------
 chk_folders() {
@@ -160,10 +290,10 @@ fix_folders() {
 chk_conf() {
   managed || { echo "not managed"; return 0; }
   prereq || return 2
-  [ -d /etc/samba ] || { echo "install samba first"; return 1; }
+  [ -d "${CONF%/*}" ] || { echo "install samba first"; return 1; }
   cmp -s <(smb_wanted) "$CONF" && { echo "$CONF: for $(network), shares $(shares | cut -f1 | paste -sd' ')"; return 0; }
   if [ -f "$CONF" ] && ! grep -q '^# Managed by hb-share' "$CONF"; then
-    echo "$CONF will be replaced (Fedora's sample is kept under $HB_STATE/backup/)"
+    echo "$CONF will be replaced (the package's own is kept under $HB_STATE/backup/)"
   else
     echo "$CONF will be rewritten from hb.toml"
   fi
@@ -178,22 +308,63 @@ fix_conf() {
   fi
   keep_copy "$CONF"
   install -m 644 "$tmp" "$CONF" && rm -f "$tmp"
-  systemctl try-restart smb
+  restart_checked
 }
 
 # --- unit -------------------------------------------------------------------------
+words() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort | paste -sd' '; }   # a set of words, in one order
+words() { tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort | paste -sd' '; }   # a set of words, in one order
+# unit_loaded — what systemd loaded for the unit is hb's: its drop-in (on Debian, no other but the
+# distribution's for every service), the address lists as hb's. Says what isn't; 1: systemd hasn't
+# loaded hb's drop-in yet (daemon-reload), 2: something else decides (hb's file can't change that).
+unit_loaded() {
+  local paths p deny allow want
+  paths="$(systemctl show "$SMB" -p DropInPaths --value 2>/dev/null)"
+  [[ " $paths " == *" $DROPIN "* ]] || { echo "systemd hasn't loaded $DROPIN"; return 1; }
+  if [ $DEB = 1 ]; then
+    for p in $paths; do
+      [ "$p" = "$DROPIN" ] && continue
+      [[ $p == /usr/lib/systemd/system/service.d/* || $p == /lib/systemd/system/service.d/* ]] && continue
+      echo "$SMB also has the drop-in $p: hb can't vouch for what it changes (remove it)"; return 2
+    done
+  fi
+  deny="$(systemctl show "$SMB" -p IPAddressDeny --value 2>/dev/null | words)"
+  allow="$(systemctl show "$SMB" -p IPAddressAllow --value 2>/dev/null | words)"
+  want="$(echo 127.0.0.0/8 ::1/128 "$(network)" | words)"
+  [ "$deny" = "$(echo 0.0.0.0/0 ::/0 | words)" ] && [ "$allow" = "$want" ] && return 0
+  # files changed since systemd read them (a run cut short before its reload): a reload, not someone else's
+  [ "$(systemctl show "$SMB" -p NeedDaemonReload --value 2>/dev/null)" = yes ] \
+    && { echo "systemd hasn't read $SMB's drop-ins since they changed"; return 1; }
+  [ "$deny" = "$(echo 0.0.0.0/0 ::/0 | words)" ] && [ "$allow" = "$want" ] \
+    || { echo "$SMB's address lists aren't hb's (allow: ${allow:-none}; deny: ${deny:-none}): another drop-in changes them"; return 2; }
+}
 chk_unit() {
   managed || { echo "not managed"; return 0; }
   prereq || return 2
-  cmp -s <(dropin_wanted) "$DROPIN" || { echo "will write $DROPIN (smb may reach $(network) and localhost only)"; return 1; }
-  [ -n "$(systemctl show smb -p IPAddressDeny --value)" ] \
-    || { echo "$DROPIN is written but systemd doesn't apply it: systemctl daemon-reload"; return 1; }
-  echo "smb may reach $(network) and localhost only"
+  local why rc
+  cmp -s <(dropin_wanted) "$DROPIN" || { echo "will write $DROPIN ($SMB may reach $(network) and localhost only)"; return 1; }
+  if [ $DEB = 1 ]; then
+    why="$(foreign_dropins)"
+    [ -n "$why" ] && { echo "$SMB has drop-ins that aren't hb's ($why): hb can't vouch for what they change; remove them"; return 2; }
+    masked "$SMB" && { echo "$DROPIN written; systemd loads it when $SMB is unmasked (the smb item)"; return 0; }
+  fi
+  why="$(unit_loaded)"; rc=$?
+  [ $rc -eq 1 ] && { echo "$why (systemctl daemon-reload, or hb share apply)"; return 1; }
+  [ $rc -ge 2 ] && { echo "$why"; return 2; }
+  echo "$SMB may reach $(network) and localhost only"
 }
 fix_unit() {
+  local tmp changed=0
   install -d -m 755 "$(dirname "$DROPIN")"
-  dropin_wanted > "$DROPIN" && chmod 644 "$DROPIN"
-  systemctl daemon-reload && systemctl try-restart smb
+  if ! cmp -s <(dropin_wanted) "$DROPIN"; then
+    # beside it and renamed over it: never half a drop-in in place (its condition guards smbd)
+    tmp="$(mktemp "$(dirname "$DROPIN")/.hb-share.XXXXXX")" || return 1
+    { dropin_wanted > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$DROPIN"; } || { rm -f "$tmp"; return 1; }
+    changed=1
+  fi
+  systemctl daemon-reload || return 1
+  [ $changed = 1 ] && { restart_checked; return; }      # nothing changed: nothing restarted
+  return 0
 }
 
 # --- smb --------------------------------------------------------------------------
@@ -202,21 +373,71 @@ listeners() { ss -lntH 'sport = :445' | awk '{print $4}' | sort -u; }
 
 chk_smb() {
   managed || { echo "not managed"; return 0; }
-  rpm -q samba >/dev/null || { echo "install samba first"; return 1; }
-  local todo=""
-  if ! { systemctl is-enabled -q smb && systemctl is-active -q smb; }; then todo="enable and start smb"; fi
-  if systemctl is-enabled -q nmb 2>/dev/null || systemctl is-active -q nmb; then
-    todo="${todo:+$todo; }stop and disable nmb"
+  pkg_installed samba || { echo "install samba first"; return 1; }
+  local todo="" theirs
+  if [ $DEB = 1 ]; then
+    theirs="$(admins_masks)"
+    [[ " $theirs " == *" $SMB "* ]] && { echo "$SMB is masked, not by hb: unmask it yourself if it should run (masked: $theirs)"; return 2; }
+    [ -e "$READY" ] || todo="check it all, then start $SMB"
+    masked "$SMB" && todo="unmask $SMB once its drop-in is in place; ${todo:-start it}"
+  fi
+  if [ -z "$todo" ] && ! { systemctl is-enabled -q "$SMB" && systemctl is-active -q "$SMB"; }; then todo="enable and start $SMB"; fi
+  if systemctl is-active -q "$NMB" || { ! masked "$NMB" && systemctl is-enabled -q "$NMB" 2>/dev/null; }; then
+    todo="${todo:+$todo; }stop and disable $NMB"
   fi
   [ -z "$todo" ] || { echo "will $todo"; return 1; }
-  [ -n "$(listeners)" ] || { echo "smb runs but nothing listens on 445: journalctl -u smb"; return 1; }
+  [ -n "$(listeners)" ] || { echo "$SMB runs but nothing listens on 445: journalctl -u $SMB"; return 1; }
   echo "listening on $(listeners | paste -sd' ')"
 }
+# ready_to_start — on Debian, before every start or restart hb makes: hb's drop-in on disk and
+# loaded as hb's, smb.conf as hb.toml gives it, 445/tcp open in the tunnel's zone only. Says what isn't.
+ready_to_start() {
+  local why
+  cmp -s <(dropin_wanted) "$DROPIN" || { echo "$DROPIN isn't as hb writes it (the unit item)"; return 1; }
+  why="$(foreign_dropins)"; [ -z "$why" ] || { echo "$SMB has drop-ins that aren't hb's ($why)"; return 1; }
+  why="$(unit_loaded)" || { echo "$why"; return 1; }
+  chk_conf >/dev/null || { echo "smb.conf isn't as hb.toml gives it (the conf item)"; return 1; }
+  chk_firewall >/dev/null || { echo "the firewall: $(chk_firewall)"; return 1; }
+}
+# restart_checked — after hb changed what smbd reads: a running one restarts, on Debian only
+# through the checks (failing: shut)
+restart_checked() {
+  local state; state="$(systemctl is-active "$SMB" 2>/dev/null)"
+  case "$state" in
+    inactive|failed) return 0 ;;
+    '') # no answer: it may run with what it read before
+        if [ $DEB = 1 ]; then shut "systemd doesn't say whether it runs"; return 1; fi
+        log "  can't tell whether $SMB runs: systemctl restart $SMB"; return 1 ;;
+  esac
+  if [ $DEB = 1 ]; then
+    local why; why="$(ready_to_start)" || { shut "$why"; return; }
+  fi
+  systemctl try-restart "$SMB"
+}
 fix_smb() {
-  systemctl disable -q --now nmb 2>/dev/null
-  systemctl enable -q smb && systemctl restart smb || return 1
-  sleep 2
-  systemctl is-active -q smb || { log "  smb didn't stay up: journalctl -u smb"; return 1; }
+  local why
+  if [ $DEB = 1 ]; then
+    [[ " $(admins_masks) " == *" $SMB "* ]] && { log "  $SMB is masked, not by hb: left alone"; return 1; }
+    if masked "$SMB"; then
+      # only with hb's drop-in on disk (its condition keeps smbd from starting), no other drop-in
+      # that could undo it, and no flag yet
+      cmp -s <(dropin_wanted) "$DROPIN" || { log "  $SMB stays masked until its drop-in is in place (the unit item)"; return 1; }
+      why="$(foreign_dropins)"; [ -z "$why" ] || { log "  $SMB stays masked: drop-ins that aren't hb's ($why)"; return 1; }
+      [ -e "$READY" ] && { log "  $READY is there already, before the checks: $SMB stays masked (remove it to go on)"; return 1; }
+      # the record first: a stop between leaves a mask hb doesn't claim, which a person then decides on
+      unrecord "$SMB" || { log "  couldn't update $MASKS: $SMB stays masked"; return 1; }
+      systemctl unmask -q "$SMB" && systemctl daemon-reload || return 1
+    fi
+    # every start goes through the checks, the flag there or not
+    why="$(ready_to_start)" || { shut "$why"; return 1; }
+    [ -e "$READY" ] || { touch "$READY" && chmod 600 "$READY"; } || { shut "couldn't write $READY"; return 1; }
+  fi
+  # NetBIOS off: stopped even when masked (a mask doesn't stop a running unit)
+  systemctl is-active -q "$NMB" && systemctl stop "$NMB"
+  masked "$NMB" || systemctl disable -q "$NMB" 2>/dev/null
+  systemctl enable -q "$SMB" && systemctl restart "$SMB" || return 1
+  sleep "${HB_SHARE_SETTLE:-2}"
+  systemctl is-active -q "$SMB" || { log "  $SMB didn't stay up: journalctl -u $SMB"; return 1; }
 }
 
 # --- password ---------------------------------------------------------------------
@@ -241,24 +462,90 @@ fix_password() {
 }
 
 # --- firewall ---------------------------------------------------------------------
-# zones445 — the firewalld zones whose ports or services open 445/tcp.
-zones445() {
+# zone_table — one line per firewalld zone: NAME TARGET OPENS-445 INTERFACES SOURCES RICH-445
+# (lists comma-separated, - when empty). 445 is open by a port or range covering 445/tcp, or the
+# samba or samba-dc service; RICH-445: a rich rule that accepts it (to whom, hb doesn't read).
+zone_table() {
   firewall-cmd --list-all-zones | awk '
-    /^[^ \t]/            { z = $1 }
-    /^[ \t]+ports:/      { for (i = 2; i <= NF; i++) if ($i == "445/tcp") print z }
-    /^[ \t]+services:/   { for (i = 2; i <= NF; i++) if ($i == "samba") print z }' | sort -u
+    function out() { if (z != "") print z, t, open, (ifs == "" ? "-" : ifs), (srcs == "" ? "-" : srcs), rich }
+    # 1: a port or range covering 445; 2: a name (microsoft-ds, or any): might be 445 (an exposure
+    # elsewhere, but not a sure 445 for the tunnel); 0: not 445
+    function covers(spec,   n, r) { if (spec !~ /^[0-9]+(-[0-9]+)?$/) return 2
+                                     n = split(spec, r, "-"); return r[1] + 0 <= 445 && 445 <= (n > 1 ? r[2] : r[1]) + 0 }
+    /^[^ \t]/            { out(); z = $1; t = "default"; open = "no"; ifs = ""; srcs = ""; rich = "no"; inrich = 0; next }
+    /^[ \t]+rich rules:/ { inrich = 1; next }
+    /^[ \t]+[a-z-]+:/    { inrich = 0 }
+    inrich {
+      tcp = ($0 ~ /protocol="(tcp|6)"/)
+      if ($0 ~ /forward-port/) {                          # to 445 from another port, or 445 forwarded on
+        if (tcp && match($0, /to-port="[^"]+"/)) { if (covers(substr($0, RSTART + 9, RLENGTH - 10))) rich = "yes" }
+        else if (tcp && match($0, /port="[^"]+"/) && covers(substr($0, RSTART + 6, RLENGTH - 7))) rich = "yes"
+      } else if ($0 ~ /accept/) {
+        if (tcp && match($0, /port="[^"]+"/) && covers(substr($0, RSTART + 6, RLENGTH - 7))) rich = "yes"
+        if ($0 ~ /service name="samba(-dc)?"/) rich = "yes"
+        if ($0 ~ /protocol value="(tcp|6)"/) rich = "yes"     # all of TCP
+        if ($0 ~ /source-port/ && tcp) rich = "yes"          # from some ports, to any
+        # no port, service, protocol or icmp element: it accepts everything from its source
+        if ($0 !~ /(port port=|service name=|protocol value=|icmp-|source-port)/) rich = "yes"
+      }
+      next }
+    /^[ \t]+target:/     { t = $2 }
+    /^[ \t]+interfaces:/ { for (i = 2; i <= NF; i++) ifs = ifs (ifs == "" ? "" : ",") $i }
+    /^[ \t]+sources:/    { for (i = 2; i <= NF; i++) srcs = srcs (srcs == "" ? "" : ",") $i }
+    /^[ \t]+ports:/      { for (i = 2; i <= NF; i++) { split($i, pp, "/"); if (pp[2] != "tcp") continue
+                              c = covers(pp[1]); if (c == 1) open = "yes"; else if (c == 2 && open == "no") open = "maybe" } }
+    /^[ \t]+services:/   { for (i = 2; i <= NF; i++) if ($i == "samba" || $i == "samba-dc") open = "yes" }
+    END { out() }'
 }
+zones445() { zone_table | awk '$3 == "yes" {print $1}'; }
 
 chk_firewall() {
   managed || { echo "not managed"; return 0; }
-  local zone
+  local zone table dev z
   zone="$(firewall-cmd --get-zone-of-interface="$IFACE" 2>/dev/null)" \
     || { echo "$IFACE has no firewalld zone: hb fw"; return 2; }
+  table="$(zone_table)"
+  local shared; shared="$(awk -v z="$zone" -v i="$IFACE" '$1 == z {n = split($4, a, ","); for (k = 1; k <= n; k++) if (a[k] != i && a[k] != "-") print a[k]}' <<< "$table" | paste -sd' ')"
+  [ -z "$shared" ] || { echo "zone $zone holds $shared too, not only $IFACE: 445/tcp would be open there"; return 2; }
+  # sources bound to the tunnel's zone: within the tunnel's network only
+  local srcs; srcs="$(awk -v z="$zone" '$1 == z && $5 != "-" {print $5}' <<< "$table")"
+  if [ -n "$srcs" ] && ! python3 -IB -c 'import ipaddress, sys
+net = ipaddress.ip_network(sys.argv[1])
+try:
+    sys.exit(0 if all(ipaddress.ip_network(s).version == net.version and ipaddress.ip_network(s).subnet_of(net)
+                      for s in sys.argv[2].split(",")) else 1)
+except ValueError:
+    sys.exit(1)' "$(network)" "$srcs"; then
+    echo "zone $zone is bound to sources outside $(network) ($srcs): 445/tcp would be open to them"; return 2
+  fi
+  # zones that accept everything, bound to sources: those must lie within the tunnel too (an
+  # ACCEPT zone of interfaces, such as pods' in trusted, is left to smbd's own address list)
+  local z2 s2
+  while read -r z2 s2; do
+    python3 -IB -c 'import ipaddress, sys
+net = ipaddress.ip_network(sys.argv[1])
+try:
+    sys.exit(0 if all(ipaddress.ip_network(s).version == net.version and ipaddress.ip_network(s).subnet_of(net)
+                      for s in sys.argv[2].split(",")) else 1)
+except ValueError:
+    sys.exit(1)' "$(network)" "$s2" || { echo "zone $z2 accepts everything from $s2: 445/tcp too"; return 2; }
+  done < <(awk '$2 == "ACCEPT" && $5 != "-" {print $1, $5}' <<< "$table")
+  local rich; rich="$(awk '$6 == "yes" {print $1}' <<< "$table" | paste -sd' ')"
+  [ -z "$rich" ] || { echo "rich rules open 445/tcp (zone $rich): hb can't tell to whom; use fw.zones.$zone.ports"; return 2; }
+  # the interfaces the box is reached by (its default routes, IPv4 and IPv6): their zones must not
+  # let everything in
+  for dev in $({ ip -o route show default; ip -o -6 route show default; } 2>/dev/null \
+               | awk '{for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)}' | sort -u); do
+    z="$(firewall-cmd --get-zone-of-interface="$dev" 2>/dev/null)" || z="$(firewall-cmd --get-default-zone 2>/dev/null)"
+    awk -v z="$z" '$1 == z && $2 == "ACCEPT" {f = 1} END {exit !f}' <<< "$table" \
+      && { echo "zone $z ($dev, the way in) accepts everything, 445/tcp too"; return 2; }
+  done
   local open others
-  open="$(zones445)"
+  # anywhere else, open or maybe (a port by name) is too much; in the tunnel's zone, only a sure 445 counts
+  open="$(awk '$3 != "no" {print $1}' <<< "$table")"
   others="$(grep -vx "$zone" <<<"$open" | paste -sd' ')"
-  [ -z "$others" ] || { echo "445/tcp is open in zone $others, not only $zone: remove it there (hb fw)"; return 2; }
-  grep -qx "$zone" <<<"$open" && { echo "445/tcp open in zone $zone only"; return 0; }
+  [ -z "$others" ] || { echo "445/tcp is (or may be, by a port's name) open in zone $others, not only $zone: remove it there (hb fw)"; return 2; }
+  awk -v z="$zone" '$1 == z && $3 == "yes" {f = 1} END {exit !f}' <<< "$table" && { echo "445/tcp open in zone $zone only"; return 0; }
   echo "445/tcp isn't open in zone $zone: add \"445/tcp\" to fw.zones.$zone.ports, then hb fw apply"; return 2
 }
 
