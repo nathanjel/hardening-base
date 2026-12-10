@@ -250,8 +250,7 @@ def check_units(cfg):
 
 # The web servers' enabled config, as Debian and Ubuntu lay it out and as Fedora and Amazon Linux do
 WEB_TOP = "/"                                # the tests' stand-in for /
-APACHE_FILES, NGINX_FILES = web.APACHE_FILES, web.NGINX_FILES
-APACHE_SECTION = re.compile(r"<\s*(/?)\s*(?:Directory|DirectoryMatch|Location|LocationMatch)\b\s*([^>]*)>", re.I)
+SECTIONS = {"directory", "directorymatch", "location", "locationmatch", "files", "filesmatch", "virtualhost"}
 LISTINGS_SHOWN = 3
 WEB_UNITS, UNIT_STATES = web.WEB_UNITS, web.UNIT_STATES
 
@@ -265,82 +264,74 @@ def running(units):
     return "active" in states or "reloading" in states
 
 
-def web_files(patterns):
-    out = []
-    for pattern in patterns:
-        out += sorted(p for p in glob.glob(os.path.join(WEB_TOP, pattern)) if os.path.isfile(p))
-    return out
-
-
 def web_name(path):
     return "/" + os.path.relpath(path, WEB_TOP)
 
 
-def read_text(path):
-    try:
-        with open(path, errors="replace") as f:
-            return f.read()
-    except OSError:
-        return None
-
-
-def apache_listings(files):
-    """[(file, line, folder or location)] of the Options lines that turn listings on (Indexes,
-    +Indexes, All), when mod_autoindex is loaded (it lists; without it, nothing does)."""
-    found = []
+def apache_listings(items):
+    """[(file, line, folder or location)] where listings end up on (Indexes, +Indexes, All), when
+    mod_autoindex is loaded (it lists; without it, nothing does): items as web.Reader reads
+    them, includes where they stand. Options are resolved in order for each place, a place being
+    its whole chain of sections (a virtual host's /srv/shared isn't another's), as Apache merges
+    them: a later -Indexes, or a list without Indexes, turns it off again (Codex review 10 Dec)."""
+    state = {}                                      # place: where it was turned on, or None
     loaded = os.path.exists(os.path.join(WEB_TOP, "etc/apache2/mods-enabled/autoindex.load"))
-    for path in files:
-        text = read_text(path)
-        if text is None:
-            continue
-        where = []
-        for n, line in enumerate(text.splitlines(), 1):
-            s = line.strip()                         # a comment's # matches none of these
-            if not s:
-                continue
-            if re.match(r"LoadModule\s+autoindex_module\b", s, re.I):
-                loaded = True
-            m = APACHE_SECTION.match(s)
+    chain, hosts = [], 0                            # [(section kind, its argument)]; virtual hosts seen
+    for path, n, w in items:
+        first = w[0]
+        if first.startswith("<"):
+            m = re.fullmatch(r"<\s*(/?)\s*(\w+)\s*(.*?)>?", " ".join(w))
             if m:
-                if m.group(1):
-                    where = where[:-1]
-                else:
-                    where.append(m.group(2).strip().strip("\"'"))
-                continue
-            words = s.split()
-            if words[0].lower() == "options" and any(w.lower() in ("indexes", "+indexes", "all") for w in words[1:]):
-                found.append((web_name(path), n, where[-1] if where else ""))
-    return found if loaded else []
-
-
-def nginx_listings(files):
-    """[(file, line, location)] of nginx's autoindex on."""
-    found = []
-    for path in files:
-        text = read_text(path)
-        if text is None:
+                kind = m.group(2).lower()
+                if kind in SECTIONS:
+                    if m.group(1):
+                        for i in range(len(chain) - 1, -1, -1):   # close the latest of that kind
+                            if chain[i][0] == kind:
+                                del chain[i]
+                                break
+                    else:
+                        arg = m.group(3).strip().strip("\"'")
+                        if kind == "virtualhost":             # each block its own, however many share *:443
+                            hosts += 1                        # (Codex review 10 Dec, round 3)
+                            arg = f"{arg}#{hosts}"
+                        chain.append((kind, arg))
             continue
-        blocks, stmt, n, start = [], "", 1, 1
-        for m in re.finditer(r"#[^\n]*|\n|[{};]|[^#\n{};]+", text):
-            tok = m.group()
-            if tok == "\n":
-                n += 1
-                stmt += " "
-            elif tok.startswith("#"):
-                continue
-            elif tok in ("{", "}", ";"):
-                st, stmt = " ".join(stmt.split()), ""
-                if tok == "{":
-                    blocks.append(st)
-                elif tok == "}":
-                    blocks = blocks[:-1]
-                elif re.fullmatch(r"autoindex\s+on", st):
-                    loc = next((b for b in reversed(blocks) if b.split()[:1] == ["location"]), "")
-                    found.append((web_name(path), start, loc[len("location"):].strip()))
-            else:
-                if tok.strip() and not stmt.strip():
-                    start = n
-                stmt += tok
+        if first.lower() == "loadmodule" and w[1:2] == ["autoindex_module"]:
+            loaded = True
+            continue
+        if first.lower() != "options":
+            continue
+        place = tuple(chain)
+        where = next((arg for kind, arg in reversed(chain) if kind != "virtualhost"), "")
+        opts = [o.lower() for o in w[1:]]
+        if all(not o.startswith(("+", "-")) for o in opts):   # a list: it replaces what was set
+            on = any(o in ("indexes", "all") for o in opts)
+        else:                                                 # + and -: they change it
+            on = state.get(place) is not None
+            for o in opts:
+                if o == "+indexes":
+                    on = True
+                elif o == "-indexes":
+                    on = False
+        if not on:
+            state[place] = None
+        elif state.get(place) is None:
+            state[place] = (web_name(path), n, where)
+    return [v for v in state.values() if v] if loaded else []
+
+
+def nginx_listings(items):
+    """[(file, line, location)] of nginx's autoindex on: items as web.Reader reads them, a
+    snippet's statements in the block that includes it."""
+    found, blocks = [], []
+    for path, n, end, w in items:
+        if end == "{":
+            blocks.append(w)
+        elif end == "}":
+            blocks = blocks[:-1]
+        elif w == ["autoindex", "on"]:
+            loc = next((b for b in reversed(blocks) if b[:1] == ["location"]), [])
+            found.append((web_name(path), n, " ".join(loc[1:])))
     return found
 
 
@@ -349,26 +340,31 @@ def check_listings(cfg):
     on): a folder without an index page shows every file in it, the ones nobody linked to as well.
     Only said, never changed: what a site lists is its owner's call. health.listings_allowed
     (globs) names the folders, locations or files meant to list."""
-    apache, nginx = web_files(APACHE_FILES), web_files(NGINX_FILES)
-    if not apache and not nginx:
+    readers = {"Apache": web.Reader("apache", WEB_TOP), "nginx": web.Reader("nginx", WEB_TOP)}   # includes in place
+    present = [k for k, r in readers.items() if r.found]                 # read or not (Codex 10 Dec)
+    if not present:
         return SKIP, "no Apache or nginx config"
-    present = [s for s, files in (("Apache", apache), ("nginx", nginx)) if files]
-    names = [s for s in present if running(WEB_UNITS[s])]          # a stopped one lists nothing
+    names = [k for k in present if running(WEB_UNITS[k])]          # a stopped one lists nothing
     if not names:
         return SKIP, f"{' and '.join(present)}: installed, not running"
-    apache, nginx = (apache if "Apache" in names else []), (nginx if "nginx" in names else [])
+    apache = readers["Apache"].items if "Apache" in names else []
+    nginx = readers["nginx"].items if "nginx" in names else []
+    partial = [f"{k}: {readers[k].problem}" for k in names if readers[k].problem]
     servers = " and ".join(names) + (" list" if len(names) > 1 else " lists")
     every = apache_listings(apache) + nginx_listings(nginx)
     allowed = lambda f: any(fnmatch.fnmatchcase(f[2], g) or fnmatch.fnmatchcase(f[0], g)   # noqa: E731
                             for g in cfg["listings_allowed"])
     found = [f for f in every if not allowed(f)]
+    cut = (f" (not read whole: {'; '.join(partial)})" if partial else "")   # a cut read isn't fine (Codex 10 Dec)
     if not found:
         n = len(every)
+        if partial:
+            return WARN, f"{servers} no folders in what was read{cut}"
         return OK, f"{servers} no folders" + (f" ({n} allowed by health.listings_allowed)" if n else "")
     shown = ", ".join(f"{p}:{n}" + (f" ({w})" if w else "") for p, n, w in found[:LISTINGS_SHOWN])
     more = f" and {len(found) - LISTINGS_SHOWN} more" if len(found) > LISTINGS_SHOWN else ""
     return WARN, (f"{servers} folders without an index page: {shown}{more} "
-                  "(Options without Indexes, autoindex off; or health.listings_allowed)")
+                  f"(Options without Indexes, autoindex off; or health.listings_allowed){cut}")
 
 
 # --- mandatory access control: SELinux (Fedora, Amazon Linux) or AppArmor (Ubuntu, Debian) -----
@@ -395,8 +391,8 @@ def mac_state():
         try:
             with open(os.path.join(SYS, "kernel/security/apparmor/profiles")) as f:
                 modes = [ln.rsplit("(", 1)[-1].rstrip(")\n") for ln in f if ln.strip()]
-        except OSError:
-            return "AppArmor", "enforcing", "AppArmor on (its profiles are root's to read: run with sudo)"
+        except OSError:                          # unknown, not enforcing (Codex review 10 Dec)
+            return "AppArmor", None, "AppArmor on, its profiles unread (root's to read: run with sudo)"
         n = modes.count("enforce")
         if n:
             return "AppArmor", "enforcing", f"AppArmor on, {n} profile{'' if n == 1 else 's'} enforcing"
@@ -412,6 +408,8 @@ def check_mac(cfg):
     if want not in MAC_LEVELS:
         return FAIL, f"health.mac {want!r}: one of {', '.join(MAC_LEVELS)}"
     _, have, detail = mac_state()
+    if have is None:
+        return SKIP, detail
     if MAC_LEVELS.index(have) >= MAC_LEVELS.index(want):
         return OK, detail + (f" (health.mac accepts {want})" if want != "enforcing" else "")
     return WARN, f"{detail}; health.mac wants {want} (or set it to {have} if that's on purpose)"
@@ -504,7 +502,8 @@ def check_release(cfg):
 
 
 OOM_HOURS = 24
-KILLED = re.compile(r"^(\d+)(?:\.\d+)?\s+\S+\s+kernel:\s+(Memory cgroup out of memory|Out of memory): Killed process \d+ "
+KILLED = re.compile(r"^(\d+)(?:\.\d+)?\s+\S+\s+kernel:\s+(Memory cgroup out of memory|Out of memory"
+                    r"(?: \(oom_kill_allocating_task\))?): Killed process \d+ "
                     r"\((.*?)\).*?anon-rss:(\d+)kB.*?UID:(\d+)")
 
 

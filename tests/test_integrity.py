@@ -4,6 +4,7 @@ import copy
 import hashlib
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -150,6 +151,11 @@ class ScanTest(unittest.TestCase):
         c["integrity"]["allow"] = []
         integ.do_scan(c, quiet=True)
         self.assertTrue(integ.verdict(c)[1].startswith("ok: "), integ.verdict(c))      # merged and removed
+        for i in range(60):                                                 # Codex 10 Dec: 50 allowed ones kept,
+            open(os.path.join(self.top, f"etc/a{i:02d}.conf.rpmnew"), "w").close()   # the 51st mustn't be lost
+        c["integrity"]["allow"] = [f"/etc/a{i:02d}.conf.rpmnew" for i in range(50)]
+        integ.do_scan(c, quiet=True)
+        self.assertIn("10 package config files waiting", integ.verdict(c)[1])
         self.assertEqual(util.read_json(integ.state_path(), {})["good"]["web"]["served"], [])   # looked: no web server
 
     def test_a_scan_kept_and_judged(self):
@@ -614,13 +620,18 @@ class WebTest(unittest.TestCase):
         return (0, "active\n" if self.active else "inactive\n", "") if cmd[:2] == ("systemctl", "is-active") else (1, "", "")
 
     def walk(self):
-        return integ.web_writable(top=self.top, run=self.run_, ids=lambda accounts: self.web_ids)
+        self.asked = []
+
+        def ids(accounts, groups):
+            self.asked.append((set(accounts), set(groups)))
+            return self.web_ids
+        return integ.web_writable(top=self.top, run=self.run_, ids=ids)
 
     def site(self):
         # Ubuntu's layout: envvars names the account, a site serves a folder and an alias
         self.write("etc/apache2/envvars", "export APACHE_RUN_USER=www-data\nexport APACHE_RUN_GROUP=www-data\n")
         self.write("etc/apache2/apache2.conf", "User ${APACHE_RUN_USER}\nGroup ${APACHE_RUN_GROUP}\n"
-                                               "# DocumentRoot /not/this\n")
+                                               "# DocumentRoot /not/this\nIncludeOptional sites-enabled/*.conf\n")
         self.write("etc/apache2/sites-enabled/site.conf", '<VirtualHost *:443>\n\tDocumentRoot /srv/site\n'
                                                           '\tAlias /pma "/srv/pma"\n</VirtualHost>\n')
         for rel in ("srv", "srv/site", "srv/site/lib", "srv/pma"):
@@ -629,7 +640,8 @@ class WebTest(unittest.TestCase):
     def test_nothing_runs_nothing_is_served(self):
         self.site()
         self.active = False
-        self.assertEqual(self.walk(), {"served": [], "accounts": [], "found": [], "more": 0, "partial": False})
+        self.assertEqual(self.walk(), {"served": [], "accounts": [], "found": [], "more": 0, "partial": False,
+                                       "config_cut": ""})
 
     def test_a_tree_the_web_account_owns_is_one_finding(self):
         self.site()
@@ -670,6 +682,93 @@ class WebTest(unittest.TestCase):
         self.assertEqual(r["served"], [["/srv/app", "nginx root"], ["/srv/files/", "nginx alias"]])
         self.assertEqual(r["accounts"], ["apache", "nginx"])                # PHP-FPM runs the PHP nginx serves
         self.assertEqual([(f["path"], f["why"]) for f in r["found"]], [("/srv/app", "anyone can write it")])
+        # Codex 10 Dec: a pool's group needn't be its user's; and what a site includes is read too
+        self.write("etc/php-fpm.d/www.conf", "[www]\nuser = apache\ngroup = sitewriters\n")
+        self.write("etc/nginx/conf.d/app.conf", "server {\n  root /srv/app;\n  include snippets/dl.conf;\n}\n")
+        self.write("etc/nginx/snippets/dl.conf", 'location /dl/ { alias "/srv/down loads/"; }\n')
+        self.folder("srv/down loads", 0o757)
+        r = self.walk()
+        self.assertEqual(self.asked[-1][1], {"sitewriters"})
+        self.assertEqual(r["served"], [["/srv/app", "nginx root"], ["/srv/down loads/", "nginx alias"]])
+        self.assertIn("/srv/down loads", [f["path"] for f in r["found"]])
+
+    def test_quoted_paths_and_apache_s_group(self):
+        self.write("etc/apache2/envvars", "export APACHE_RUN_USER=www-data\nexport APACHE_RUN_GROUP=webgroup\n")
+        self.write("etc/apache2/apache2.conf", 'User ${APACHE_RUN_USER}\nGroup ${APACHE_RUN_GROUP}\n'
+                                               'DocumentRoot "/srv/Team Site"\nInclude extra/*.conf\n')
+        self.write("etc/apache2/extra/pma.conf", 'Alias /pma "/srv/php my admin"\n')
+        self.folder("srv/Team Site", 0o755)
+        self.folder("srv/php my admin", 0o755)
+        r = self.walk()
+        self.assertEqual(r["served"], [["/srv/Team Site", "DocumentRoot"], ["/srv/php my admin", "Alias /pma"]])
+        self.assertEqual(self.asked[-1], ({"www-data"}, {"webgroup"}))
+
+    def test_paths_are_split_as_each_server_splits_them(self):
+        # Codex review 10 Dec, round 2: Apache keeps a backslash outside quotes; nginx's # inside
+        # quotes is no comment; numeric Group; a file included twice is read twice, a loop isn't
+        self.write("etc/apache2/apache2.conf", "User www-data\nGroup #1234\nDocumentRoot /srv/team\\archive\n"
+                                               "Include a.conf\nInclude a.conf\nInclude loop.conf\n")
+        self.write("etc/apache2/a.conf", 'Alias /x "/srv/say \\"hi\\""\n')
+        self.write("etc/apache2/loop.conf", "Include loop.conf\nAlias /l /srv/l\n")
+        r = self.walk()
+        self.assertEqual(r["served"], [["/srv/team\\archive", "DocumentRoot"], ['/srv/say "hi"', "Alias /x"],
+                                       ["/srv/l", "Alias /l"]])
+        self.assertEqual(self.asked[-1][1], {"#1234"})
+        self.assertEqual(integ.web.ids([], ["#1234"]), (set(), {1234}))
+        self.write("etc/apache2/apache2.conf", "DocumentRoot /srv/two\\\\back\n")   # round 3: \\\\ is one backslash
+        self.assertEqual(self.walk()["served"], [["/srv/two\\back", "DocumentRoot"]])
+        os.unlink(f"{self.top}/etc/apache2/apache2.conf")
+        self.write("etc/nginx/nginx.conf", 'http {\n server { root "/srv/Team #2"; } # root /nope;\n'
+                                           ' server { root /srv/a#b; }\n server { root "/srv/team\\archive"; }\n'
+                                           ' server { root "/srv/say \\"hi\\""; }\n}\n')   # round 3: nginx keeps \a
+        self.assertEqual(self.walk()["served"], [["/srv/Team #2", "nginx root"], ["/srv/a#b", "nginx root"],
+                                                 ["/srv/team\\archive", "nginx root"], ['/srv/say "hi"', "nginx root"]])
+
+    def test_a_numeric_user_with_no_name_still_counts(self):
+        # round 3: User #345678 with no passwd entry yet: its uid, not a crash
+        self.write("etc/apache2/apache2.conf", "User #345678\nDocumentRoot /srv/n\n")
+        self.folder("srv/n", 0o755)
+        r = integ.web_writable(top=self.top, run=self.run_)                 # the real lookup this time
+        self.assertEqual(r["accounts"], ["#345678"])
+        self.assertEqual(integ.web.ids(["#345678"]), ({345678}, set()))
+        self.web_ids = ({os.getuid()}, set())
+        self.assertIn("owns it", self.walk()["found"][0]["why"])
+        self.assertEqual(integ.account_name(345678), "uid 345678")
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a file of mode 000")
+    def test_a_main_file_it_couldn_t_read_is_said(self):
+        # Codex review 10 Dec, round 4: an nginx running whose nginx.conf it may not read
+        self.write("etc/nginx/nginx.conf", "http {}\n")
+        main = os.path.join(self.top, "etc/nginx/nginx.conf")
+        os.chmod(main, 0)
+        self.addCleanup(os.chmod, main, 0o644)
+        self.assertEqual(self.walk()["config_cut"], "nginx's config: couldn't read /etc/nginx/nginx.conf (run with sudo)")
+
+    def test_a_config_read_only_in_part_warns(self):
+        self.addCleanup(setattr, integ.web, "FILES_AT_MOST", integ.web.FILES_AT_MOST)
+        integ.web.FILES_AT_MOST = 2
+        self.write("etc/nginx/nginx.conf", "http {\n include /etc/nginx/sites-enabled/*;\n}\n")
+        for i in range(4):
+            self.write(f"etc/nginx/sites-enabled/s{i}", "server {\n root /srv;\n}\n")
+        r = {"ts": time.time(), "db": "dpkg", "packages": 3, "findings": [], "other": 0, "web": self.walk()}
+        self.assertEqual(r["web"]["config_cut"], "nginx's config: more than 2 files")
+        util.write_json(integ.state_path(), {"last": r, "good": r})
+        rc, line = integ.verdict(cfg())
+        self.assertEqual(rc, 1)
+        self.assertIn("not all of the web servers' config was read (nginx's config: more than 2 files)", line)
+
+    def test_an_acl_is_said_not_judged(self):
+        # Codex 10 Dec: a named ACL entry can let the web account write what the mode doesn't show
+        self.site()
+        self.web_ids = ({65534}, {65534})
+        code = self.write("srv/site/index.php", "<?php", 0o644)
+        self.write("srv/site/plain.php", "<?php", 0o644)
+        real = integ.os.listxattr
+        self.addCleanup(setattr, integ.os, "listxattr", real)
+        integ.os.listxattr = lambda path, follow_symlinks=True: (["system.posix_acl_access"] if path == code
+                                                                 else real(path, follow_symlinks=follow_symlinks))
+        self.assertEqual([(f["path"], f["why"]) for f in self.walk()["found"]],
+                         [("/srv/site/index.php", "it has an ACL, so who may write it can't be told from its mode (getfacl)")])
 
     def test_allowed_on_purpose_and_the_verdict(self):
         self.site()
@@ -694,6 +793,10 @@ class WebTest(unittest.TestCase):
         c["integrity"]["web_writable_allowed"] = ["/srv/site"]              # a folder covers what's in it
         self.assertTrue(integ.verdict(c)[1].startswith("ok: "), integ.verdict(c))
         self.assertFalse(any(ln.startswith("warn") for ln in integ.report(r, None, c)))
+        r["web"]["more"] = 7                                                # past those kept: counted, unjudged
+        util.write_json(integ.state_path(), {"last": r, "good": r})
+        self.assertEqual(integ.verdict(c)[0], 1)
+        self.assertIn("7 things past the 1000 kept", integ.verdict(c)[1])
 
 
 

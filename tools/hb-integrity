@@ -110,12 +110,14 @@ SYSTEM_AT_MOST = 100                       # findings kept; the rest are counted
 # didn't replace it); and an old copy an upgrade kept of the one before
 CONFIG_PENDING = (".dpkg-dist", ".dpkg-new", ".ucf-dist", ".ucf-new", ".rpmnew")
 CONFIG_OLD = (".dpkg-old", ".dpkg-bak", ".ucf-old", ".rpmsave", ".rpmorig")
-CONFIG_AT_MOST = 50
+CONFIG_SHOWN = 50                            # shown; all are kept, for the allowlist to judge (Codex 10 Dec)
 # What a web server serves, that the accounts it runs as can change: code they can rewrite. A
 # folder they can write counts whole (anything in it can be replaced); outside such folders, these
 # files: what the server runs or obeys, rather than what it hands out
 WEB_CODE = re.compile(r"\.(php\d?|phtml|phar|inc|cgi|pl|py|rb|sh)$|(^|/)(\.htaccess|\.user\.ini)$")
-WEB_AT_MOST = 50                             # findings kept
+WEB_AT_MOST = 1000                           # findings kept (what the allowlist leaves is judged)
+WEB_SHOWN = 50                               # of them, shown
+ACL_NAMES = ("system.posix_acl_access", "system.posix_acl_default")
 WEB_WALK_AT_MOST = 1_000_000                 # entries looked at, all served folders together
 
 
@@ -124,7 +126,7 @@ def settings_problem(cfg):
     for key in ("enabled", "config_files"):
         if not isinstance(i[key], bool):
             return f"integrity.{key} {i[key]!r} must be true or false"
-    for key in ("allow", "sums", "system_allow"):
+    for key in ("allow", "sums", "system_allow", "web_writable_allowed"):
         if not isinstance(i[key], list) or not all(isinstance(g, str) and g.startswith("/") for g in i[key]):
             return f"integrity.{key} must be a list of full paths" + (" (globs)" if key != "sums" else "")
     return None
@@ -456,7 +458,7 @@ def config_leftovers(top=None):
             for key, suffixes in (("pending", CONFIG_PENDING), ("old", CONFIG_OLD)):
                 if name.endswith(suffixes):
                     out[key].append("/" + os.path.relpath(os.path.join(d, name), top or SYSTEM_TOP))
-    return {k: sorted(v)[:CONFIG_AT_MOST] for k, v in out.items()}
+    return {k: sorted(v) for k, v in out.items()}
 
 
 def web_writable(top=None, run=None, ids=None):
@@ -465,19 +467,25 @@ def web_writable(top=None, run=None, ids=None):
     nginx's, PHP-FPM's) could change. A folder they can write is one finding, and not walked
     further; a code file they can rewrite outside such folders is one. Links aren't followed."""
     top = top or SYSTEM_TOP
-    served, accounts = web.servers(top, run)
+    served, accounts, groups, problem = web.servers(top, run)
     if not served:
-        return {"served": [], "accounts": sorted(accounts), "found": [], "more": 0, "partial": False}
-    uids, gids = (ids or web.ids)(accounts)
-    owner = {u: pwd.getpwuid(u).pw_name for u in uids}
+        return {"served": [], "accounts": sorted(accounts), "found": [], "more": 0, "partial": False,
+                "config_cut": problem}
+    uids, gids = (ids or web.ids)(accounts, groups)
+    owner = {u: account_name(u) for u in uids}          # a numeric User with no name yet: its uid
 
-    def can_write(st):
+    def can_write(path, st):
         if st.st_uid in uids:                  # its owner can make it writable whenever it likes
             return f"{owner[st.st_uid]} owns it"
         if st.st_mode & stat.S_IWGRP and st.st_gid in gids:
             return f"its group {grp_name(st.st_gid)} can write it"
         if st.st_mode & stat.S_IWOTH:
             return "anyone can write it"
+        try:                                   # a named entry can grant what the mode doesn't show
+            if set(os.listxattr(path, follow_symlinks=False)) & set(ACL_NAMES):
+                return "it has an ACL, so who may write it can't be told from its mode (getfacl)"
+        except OSError:
+            pass
         return None
 
     found, more, walked, seen = [], 0, 0, set()
@@ -505,7 +513,7 @@ def web_writable(top=None, run=None, ids=None):
             walked += 1
             if stat.S_ISLNK(st.st_mode):
                 continue
-            why = can_write(st)
+            why = can_write(path, st)
             if stat.S_ISDIR(st.st_mode):
                 if why:
                     note(path, "folder", why, how)
@@ -516,8 +524,15 @@ def web_writable(top=None, run=None, ids=None):
                     pass
             elif why and WEB_CODE.search(path):
                 note(path, "code", why, how)
-    return {"served": [list(s) for s in served], "accounts": sorted(accounts), "found": found, "more": more,
-            "partial": walked >= WEB_WALK_AT_MOST}
+    return {"served": [list(s) for s in served], "accounts": sorted(accounts | groups), "found": found, "more": more,
+            "partial": walked >= WEB_WALK_AT_MOST, "config_cut": problem}
+
+
+def account_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid {uid}"
 
 
 def grp_name(gid):
@@ -668,21 +683,29 @@ def report(r, prev, cfg):
         lines.append(f"      {described(f)}" + ("; tighter, not counted" if level == "note" else "")
                      + (f"; package {f['package']}" if f.get("package") else "")
                      + ("; a config file" if f.get("config") else ""))
-    for p in pending(r, cfg):
+    waiting = pending(r, cfg)
+    if len(waiting) > CONFIG_SHOWN:
+        lines.append(f"warn  {len(waiting) - CONFIG_SHOWN} more package config files waiting than are shown here")
+    for p in waiting[:CONFIG_SHOWN]:
         lines.append(f"warn  {p}")
         lines.append(f"      the package's newer config, beside {config_base(p)} (changed, so not replaced): "
                      "diff them, keep what you want, then remove it")
     w = r.get("web") or {}
-    for f in web_found(r, cfg):
+    shown = web_found(r, cfg)
+    for f in shown[:WEB_SHOWN]:
         lines.append(f"warn  {f['path']}")
         what = "a folder: " + f["why"] + ", and so whatever is in it" if f["kind"] == "folder" else "code: " + f["why"]
         lines.append(f"      {what}; served by {f['via']} (the web server's accounts: {', '.join(w['accounts'])}); "
                      "integrity.web_writable_allowed if it writes there on purpose")
-    if w.get("more"):
-        lines.append(f"warn  and {w['more']} more the web servers' accounts can change (the first {WEB_AT_MOST} are kept)")
+    if len(shown) > WEB_SHOWN or w.get("more"):
+        lines.append(f"warn  and {len(shown) - min(len(shown), WEB_SHOWN) + w.get('more', 0)} more the web servers' "
+                     f"accounts can change")
     if w.get("partial"):
         lines.append(f"note  the served folders hold more than {WEB_WALK_AT_MOST:,} entries: the rest wasn't looked at")
-    for p in pending(r, cfg, "old"):
+    if w.get("config_cut"):
+        lines.append(f"warn  not all of the web servers' config was read ({w['config_cut']}): what the rest serves "
+                     "wasn't looked at")
+    for p in pending(r, cfg, "old")[:CONFIG_SHOWN]:
         lines.append(f"note  {p}")
         lines.append(f"      an old copy an upgrade kept of {config_base(p)}: remove it once it isn't needed; not counted")
     if (system or {}).get("more"):
@@ -737,9 +760,15 @@ def verdict(cfg, now=None):
     if relisted:
         return 1, f"warn: {relisted[0]['path']}: {relisted[0]['what'][0]}, its files match it ({text})"
     writable = web_found(good, cfg)
-    if writable:
-        n = len(writable) + (good.get("web") or {}).get("more", 0)
-        return 1, (f"warn: the web server can change what it serves: {writable[0]['path']} ({writable[0]['why']})"
+    past = (good.get("web") or {}).get("more", 0)          # past those kept: unjudged, so counted (Codex 10 Dec)
+    if (good.get("web") or {}).get("config_cut") and not writable and not past:
+        return 1, (f"warn: not all of the web servers' config was read ({good['web']['config_cut']}), so not all "
+                   f"they serve was looked at ({text}; sudo hb integrity)")
+    if writable or past:
+        n = len(writable) + past
+        first = (f"{writable[0]['path']} ({writable[0]['why']})" if writable
+                 else f"{past} things past the {WEB_AT_MOST} kept")
+        return 1, (f"warn: the web server can change what it serves: {first}"
                    + (f" and {n - 1} more" if n > 1 else "")
                    + f" ({text}; sudo hb integrity; integrity.web_writable_allowed for what it writes on purpose)")
     waiting = pending(good, cfg)

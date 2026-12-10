@@ -355,7 +355,9 @@ UBUNTU_APACHE = """<Directory />
 #</Directory>
 IncludeOptional sites-enabled/*.conf
 """
-AL2023_HTTPD = """<Directory "/var/www/html">
+AL2023_HTTPD = """ServerRoot "/etc/httpd"
+Include conf.modules.d/*.conf
+<Directory "/var/www/html">
     #
     # Possible values for the Options directive are "None", "All",
     # or any combination of:
@@ -364,6 +366,7 @@ AL2023_HTTPD = """<Directory "/var/www/html">
     Options Indexes FollowSymLinks
     AllowOverride None
 </Directory>
+IncludeOptional conf.d/*.conf
 """
 AL2023_AUTOINDEX = """Alias /icons/ "/usr/share/httpd/icons/"
 
@@ -413,6 +416,10 @@ class ListingsCheckTest(unittest.TestCase):
         with open(path, "w") as f:
             f.write(text)
 
+    def write_path(self, rel, text="server {}\n"):
+        self.write(rel, text)
+        return os.path.join(self.top, rel)
+
     def test_folders_a_web_server_lists_warn(self):
         self.assertEqual(health.check_listings(self.cfg), (health.SKIP, "no Apache or nginx config"))
         self.write("etc/apache2/apache2.conf", UBUNTU_APACHE)                     # Ubuntu's, as shipped
@@ -422,6 +429,10 @@ class ListingsCheckTest(unittest.TestCase):
         self.assertEqual(health.check_listings(self.cfg),
                          (health.WARN, "Apache lists folders without an index page: /etc/apache2/apache2.conf:13 (/var/www/) "
                                        "(Options without Indexes, autoindex off; or health.listings_allowed)"))
+        self.write("etc/apache2/sites-enabled/000-off.conf", "<Directory /srv/site>\n  Options +Indexes\n"   # Codex 10 Dec:
+                                                             "  Options -Indexes\n</Directory>\n"                    # turned off
+                                                             "<Directory /srv/again>\n  Options Indexes\n"           # again, in
+                                                             "  Options FollowSymLinks\n</Directory>\n")             # order
         self.write("etc/apache2/sites-enabled/shop.conf", "<VirtualHost *:443>\n  <Directory /opt/web/>\n    Options +Indexes\n"
                                                          "  </Directory>\n  <Location /pub>\n    options all\n  </Location>\n"
                                                          "  Options -Indexes +FollowSymLinks\n</VirtualHost>\n")
@@ -450,6 +461,173 @@ class ListingsCheckTest(unittest.TestCase):
                                                                       "health.listings_allowed)"))
         self.assertIn(("listings", health.check_listings), health.CHECKS)
 
+    def test_a_snippet_a_site_includes_is_read(self):
+        # Codex review 10 Dec: the fixed folders left out /etc/nginx/snippets, which a site includes
+        self.write("etc/nginx/nginx.conf", "http {\n  include /etc/nginx/sites-enabled/*;\n}\n")
+        self.write("etc/nginx/sites-enabled/site", "server {\n  root /var/www/html;\n  include snippets/files.conf;\n}\n")
+        self.write("etc/nginx/snippets/files.conf", "location /files/ {\n  autoindex on;\n}\n")
+        self.assertEqual(health.check_listings(self.cfg), (health.WARN, "nginx lists folders without an index page: "
+                                                                        "/etc/nginx/snippets/files.conf:2 (/files/) "
+                                                                        "(Options without Indexes, autoindex off; or "
+                                                                        "health.listings_allowed)"))
+
+    def test_apache_is_read_as_apache_reads_it(self):
+        # Codex review 10 Dec, round 2: virtual hosts, includes where they stand, ServerRoot
+        self.write("etc/apache2/mods-enabled/autoindex.load", "LoadModule autoindex_module x.so\n")
+        self.write("etc/apache2/apache2.conf", "IncludeOptional sites-enabled/*.conf\n")
+        self.write("etc/apache2/sites-enabled/two.conf",
+                   "<VirtualHost *:443>\n <Directory /srv/shared>\n  Options +Indexes\n </Directory>\n</VirtualHost>\n"
+                   "<VirtualHost *:443>\n <Directory /srv/shared>\n  Options -Indexes\n </Directory>\n</VirtualHost>\n")
+        self.assertIn("two.conf:3 (/srv/shared)", health.check_listings(self.cfg)[1])   # the first host still lists
+        os.unlink(f"{self.top}/etc/apache2/sites-enabled/two.conf")
+        self.write("etc/apache2/apache2.conf", "Include snippets/off.conf\n<Directory /srv/x>\n Options Indexes\n"
+                                               "</Directory>\n")              # the include first, then this: on
+        self.write("etc/apache2/snippets/off.conf", "<Directory /srv/x>\n Options None\n</Directory>\n")
+        self.assertIn("apache2.conf:3 (/srv/x)", health.check_listings(self.cfg)[1])
+        self.write("etc/apache2/apache2.conf", "<Directory /srv/x>\n Options Indexes\n</Directory>\nInclude snippets/off.conf\n")
+        self.assertEqual(health.check_listings(self.cfg)[0], health.OK)       # and the other way round: off
+        self.write("etc/apache2/apache2.conf", "Include /opt/config/common.conf\n")   # relative to ServerRoot,
+        self.write("opt/config/common.conf", "Include extra/site.conf\n")                # not to the file
+        self.write("etc/apache2/extra/site.conf", "<Directory /srv/y>\n Options Indexes\n</Directory>\n")
+        self.assertIn("extra/site.conf:2 (/srv/y)", health.check_listings(self.cfg)[1])
+        self.write("etc/apache2/apache2.conf", "Include on.conf\n<Directory /srv/z>\n Options None\n</Directory>\n"
+                                               "Include on.conf\n")              # read twice: the second time wins
+        self.write("etc/apache2/on.conf", "<Directory /srv/z>\n Options Indexes\n</Directory>\n")
+        self.assertIn("on.conf:2 (/srv/z)", health.check_listings(self.cfg)[1])
+        # round 3: a condition that doesn't hold keeps its block out; ${VAR} from Define and envvars
+        self.write("etc/apache2/apache2.conf", "<Directory /srv/f>\n Options Indexes\n</Directory>\n"
+                                               "<IfDefine STAGING>\n Include off.conf\n</IfDefine>\n")
+        self.write("etc/apache2/off.conf", "<Directory /srv/f>\n Options None\n</Directory>\n")
+        self.assertIn("apache2.conf:2 (/srv/f)", health.check_listings(self.cfg)[1])
+        self.write("etc/apache2/apache2.conf", "Define SITES sites-enabled\nIncludeOptional ${SITES}/*.conf\n"
+                                               "IncludeOptional ${MISSING}/*.conf\n")
+        self.write("etc/apache2/sites-enabled/v.conf", "<Directory /srv/v>\n Options Indexes\n</Directory>\n")
+        rc, line = health.check_listings(self.cfg)
+        self.assertIn("v.conf:2 (/srv/v)", line)
+        self.assertIn("(not read whole: Apache: /etc/apache2/apache2.conf:3 includes ${MISSING}/*.conf, a variable "
+                      "hb doesn't know)", line)
+        self.write("etc/apache2/apache2.conf", "Include conf.d\n")          # a folder: a/first.conf sorts before z.conf
+        self.write("etc/apache2/conf.d/a/first.conf", "<Directory /srv/w>\n Options Indexes\n</Directory>\n")
+        self.write("etc/apache2/conf.d/z.conf", "<Directory /srv/w>\n Options None\n</Directory>\n")
+        self.assertEqual(health.check_listings(self.cfg)[0], health.OK)
+
+    def test_apache_s_conditions_and_defines(self):
+        # Codex review 10 Dec, round 4
+        self.write("etc/apache2/mods-enabled/autoindex.load", "LoadModule autoindex_module x.so\n")
+        self.write("etc/apache2/envvars", "export APACHE_RUN_USER=www-data\nexport BASE=/etc/apache2\n")
+        on = "<Directory /srv/m>\n Options Indexes\n</Directory>\n"
+        off = "<Directory /srv/m>\n Options -Indexes\n</Directory>\n"
+        self.write("etc/apache2/off.conf", off)
+        cases = (                                                  # (apache2.conf, whether /srv/m is listed)
+            (on + "<IfModule mod_nope.c>\n Include off.conf\n</IfModule>\n", True),      # a module not loaded
+            ("LoadModule headers_module /usr/lib/apache2/modules/mod_headers.so\n" + on
+             + "<IfModule mod_headers.c>\n Include off.conf\n</IfModule>\n", False),     # one loaded above
+            (on + "<IfModule headers_module>\n Include off.conf\n</IfModule>\n"
+             + "LoadModule headers_module x/mod_headers.so\n", True),                    # ...but below: not yet
+            (on + "<IfModule unixd_module>\n Include off.conf\n</IfModule>\n", False),   # built in
+            (on + "<IfDefine APACHE_RUN_USER>\n Include off.conf\n</IfDefine>\n", True),  # envvars: no define
+            (on + "Define STAGE\n<IfDefine STAGE>\n Include off.conf\n</IfDefine>\n", False),
+            (on + "Define STAGE\nUndefine STAGE\n<IfDefine STAGE>\n Include off.conf\n</IfDefine>\n", True),
+            (on + "Include ${BASE}/off.conf\n", False),                                   # envvars: for ${}
+            (on + "Define B /etc/apache2\nDefine F ${B}/off.conf\nInclude ${F}\n", False),   # built at its line
+        )
+        for conf, listed in cases:
+            with self.subTest(conf=conf):
+                self.write("etc/apache2/apache2.conf", conf)
+                self.assertEqual("(/srv/m)" in health.check_listings(self.cfg)[1], listed)
+        self.write("etc/apache2/envvars", "export APACHE_ARGUMENTS='-D STAGING -DOTHER'\n")   # -D on its command line
+        self.write("etc/apache2/apache2.conf", on + "<IfDefine STAGING>\n Include off.conf\n</IfDefine>\n")
+        self.assertEqual(health.check_listings(self.cfg)[0], health.OK)
+        self.write("etc/apache2/apache2.conf", on + "Define D ${UNSET}/x\nInclude ${D}/off.conf\n")   # unknown, said
+        self.assertIn("includes ${D}/off.conf, a variable hb doesn't know", health.check_listings(self.cfg)[1])
+
+    def test_fedora_s_apache_its_defines_and_modules(self):
+        # Codex review 10 Dec, round 5: httpd.service's -DFOREGROUND; an MPM's source name; what
+        # Fedora builds in (three modules: unixd is loaded, not built in)
+        self.write("etc/httpd/conf.modules.d/00-base.conf", "LoadModule autoindex_module modules/mod_autoindex.so\n")
+        self.write("etc/httpd/off.conf", "<Directory /srv/m>\n Options -Indexes\n</Directory>\n")
+        head = 'ServerRoot "/etc/httpd"\nInclude conf.modules.d/*.conf\n<Directory /srv/m>\n Options Indexes\n</Directory>\n'
+        for tail, listed in (("<IfDefine FOREGROUND>\n Include off.conf\n</IfDefine>\n", False),
+                             ("LoadModule mpm_event_module modules/mod_mpm_event.so\n"
+                              "<IfModule event.c>\n Include off.conf\n</IfModule>\n", False),
+                             ("<IfModule unixd_module>\n Include off.conf\n</IfModule>\n", True),
+                             ("<IfModule core_module>\n Include off.conf\n</IfModule>\n", False)):
+            with self.subTest(tail=tail):
+                self.write("etc/httpd/conf/httpd.conf", head + tail)
+                self.assertEqual("(/srv/m)" in health.check_listings(self.cfg)[1], listed)
+        self.assertEqual(health.web.source_names("/usr/lib/apache2/modules/libphp8.3.so"), {"mod_php.c"})
+        self.assertEqual(health.web.source_names("libphp7.so"), {"mod_php.c", "mod_php7.c"})
+        self.assertEqual(health.web.source_names("modules/mod_ssl.so"), {"mod_ssl.c"})
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a folder of mode 000")
+    def test_a_folder_or_main_file_it_couldn_t_read_says_so(self):
+        # round 4: a wildcard over a folder it may not list; a main file it may not read, Apache's fine
+        self.write("etc/nginx/nginx.conf", "http {\n include /etc/nginx/sites-enabled/*.conf;\n}\n")
+        site = self.write_path("etc/nginx/sites-enabled/a.conf")
+        folder = os.path.dirname(site)
+        os.chmod(folder, 0)
+        self.addCleanup(os.chmod, folder, 0o755)
+        self.assertEqual(health.check_listings(self.cfg), (health.WARN, "nginx lists no folders in what was read (not "
+                                                                        "read whole: nginx: couldn't read "
+                                                                        "/etc/nginx/sites-enabled (run with sudo))"))
+        os.chmod(folder, 0o755)
+        self.write("etc/nginx/nginx.conf", "http {\n include /etc/nginx/none-here/*.conf;\n}\n")    # matches nothing: fine
+        self.assertEqual(health.check_listings(self.cfg), (health.OK, "nginx lists no folders"))
+        self.write("etc/apache2/apache2.conf", "")
+        main = os.path.join(self.top, "etc/nginx/nginx.conf")
+        os.chmod(main, 0)
+        self.addCleanup(os.chmod, main, 0o644)
+        self.assertEqual(health.check_listings(self.cfg), (health.WARN, "Apache and nginx list no folders in what was "
+                                                                        "read (not read whole: nginx: couldn't read "
+                                                                        "/etc/nginx/nginx.conf (run with sudo))"))
+        os.chmod(main, 0o644)
+        # round 5: a site linked to where it may not look; a config folder it may not enter
+        self.write("etc/nginx/nginx.conf", "http {\n include /etc/nginx/sites-enabled/*.conf;\n}\n")
+        target = self.write_path("srv/shut/live.conf")
+        os.symlink(target, os.path.join(self.top, "etc/nginx/sites-enabled/live.conf"))
+        os.chmod(os.path.dirname(target), 0)
+        self.addCleanup(os.chmod, os.path.dirname(target), 0o755)
+        self.assertIn("(not read whole: nginx: couldn't read /etc/nginx/sites-enabled/live.conf (run with sudo))",
+                      health.check_listings(self.cfg)[1])
+        os.chmod(os.path.dirname(target), 0o755)
+        nginx = os.path.join(self.top, "etc/nginx")
+        os.chmod(nginx, 0)
+        self.addCleanup(os.chmod, nginx, 0o755)
+        self.assertEqual(health.check_listings(self.cfg), (health.WARN, "Apache and nginx list no folders in what was "
+                                                                        "read (not read whole: nginx: couldn't read "
+                                                                        "/etc/nginx/nginx.conf (run with sudo))"))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a file of mode 000")
+    def test_a_file_it_couldn_t_read_says_so(self):
+        # round 3: health run without sudo, a site only root may read
+        self.write("etc/nginx/nginx.conf", "http {\n include /etc/nginx/sites-enabled/*;\n}\n")
+        site = self.write_path("etc/nginx/sites-enabled/secret")
+        os.chmod(site, 0)
+        self.addCleanup(os.chmod, site, 0o644)
+        self.assertEqual(health.check_listings(self.cfg), (health.WARN, "nginx lists no folders in what was read (not "
+                                                                        "read whole: nginx: couldn't read "
+                                                                        "/etc/nginx/sites-enabled/secret (run with sudo))"))
+
+    def test_a_config_read_only_in_part_says_so(self):
+        self.addCleanup(setattr, health.web, "FILES_AT_MOST", health.web.FILES_AT_MOST)
+        health.web.FILES_AT_MOST = 3
+        self.write("etc/nginx/nginx.conf", "http {\n include /etc/nginx/sites-enabled/*;\n}\n")
+        for i in range(5):
+            self.write(f"etc/nginx/sites-enabled/s{i}", "server {\n root /srv;\n}\n")
+        self.assertEqual(health.check_listings(self.cfg), (health.WARN, "nginx lists no folders in what was read (not "
+                                                                        "read whole: nginx: more than 3 files)"))
+        health.web.FILES_AT_MOST = 1000
+        self.assertEqual(health.check_listings(self.cfg), (health.OK, "nginx lists no folders"))
+
+    def test_a_later_file_turns_it_off_again(self):
+        # Ubuntu's apache2.conf lists /var/www/; a site's own block for it, read later, doesn't
+        self.write("etc/apache2/apache2.conf", UBUNTU_APACHE)
+        self.write("etc/apache2/mods-enabled/autoindex.load", "LoadModule autoindex_module x.so\n")
+        self.write("etc/apache2/sites-enabled/site.conf", "<Directory /var/www/>\n\tOptions FollowSymLinks\n</Directory>\n")
+        self.assertEqual(health.check_listings(self.cfg), (health.OK, "Apache lists no folders"))
+        self.write("etc/apache2/sites-enabled/site.conf", "<Directory /var/www/>\n\tOptions +FollowSymLinks\n</Directory>\n")
+        self.assertEqual(health.check_listings(self.cfg)[0], health.WARN)   # + and -: the rest stays as it was
+
     def test_amazon_linux_s_stock_httpd_lists_its_document_root(self):
         self.write("etc/httpd/conf/httpd.conf", AL2023_HTTPD)
         self.write("etc/httpd/conf.modules.d/00-base.conf", "#LoadModule autoindex_module modules/mod_autoindex.so\n")
@@ -458,7 +636,7 @@ class ListingsCheckTest(unittest.TestCase):
         self.assertEqual(health.check_listings(self.cfg), (health.OK, "Apache lists no folders"))   # commented out
         self.write("etc/httpd/conf.modules.d/00-base.conf", "LoadModule autoindex_module modules/mod_autoindex.so\n")
         self.assertEqual(health.check_listings(self.cfg),
-                         (health.WARN, "Apache lists folders without an index page: /etc/httpd/conf/httpd.conf:7 "
+                         (health.WARN, "Apache lists folders without an index page: /etc/httpd/conf/httpd.conf:9 "
                                        "(/var/www/html) (Options without Indexes, autoindex off; or health.listings_allowed)"))
         with open(os.path.join(self.top, "etc/httpd/conf/httpd.conf"), "w") as f:
             f.write(AL2023_HTTPD.replace("Options Indexes FollowSymLinks", "Options FollowSymLinks"))
@@ -497,6 +675,8 @@ class MemoryCheckTest(unittest.TestCase):
         self.assertEqual(health.check_oom({}), (health.WARN, "the box ran out of memory 07 Dec 19:58-20:04: the kernel "
                                                              "killed 3 processes, the biggest python (root, 118.0 GB) "
                                                              "(1 killed within a container's own memory limit) (journalctl -k)"))
+        self.answer = (0, killed((20, 4, 45), "Out of memory (oom_kill_allocating_task)", 7, "java", 2 ** 21, 0))
+        self.assertEqual(health.check_oom({})[0], health.WARN)              # Codex 10 Dec: the kernel's other wording
         self.answer = (0, killed((20, 4, 45), "Out of memory", 9, "python", 2 ** 20, 4242424))
         self.assertEqual(health.check_oom({})[1], "the box ran out of memory 07 Dec 20:04: the kernel killed 1 process, "
                                                   "the biggest python (uid 4242424, 1.0 GB) (journalctl -k)")
@@ -624,8 +804,8 @@ class ReleaseAndMacCheckTest(unittest.TestCase):
         self.assertEqual(health.check_mac(self.cfg)[1], "AppArmor off; health.mac wants enforcing "
                                                         "(or set it to off if that's on purpose)")
         self.write("sys/module/apparmor/parameters/enabled", "Y\n")
-        self.assertEqual(health.check_mac(self.cfg), (health.OK, "AppArmor on (its profiles are root's to read: "
-                                                                 "run with sudo)"))
+        self.assertEqual(health.check_mac(self.cfg), (health.SKIP, "AppArmor on, its profiles unread (root's to read: "
+                                                                   "run with sudo)"))
         self.write("sys/kernel/security/apparmor/profiles", "/usr/sbin/mysqld (complain)\nlsb_release (enforce)\n"
                                                              "/usr/sbin/tcpdump (enforce)\n")
         self.assertEqual(health.check_mac(self.cfg), (health.OK, "AppArmor on, 2 profiles enforcing"))
