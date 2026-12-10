@@ -19,7 +19,14 @@
 #   config  /etc/hb/hb.toml is root's and matches the checkout's hb.toml, if any; and
 #           everything in /etc/hb (secrets, tokens, TOTP keys) is root's, unreadable by
 #           anyone else: apply tightens what isn't. A link there is broken until replaced
-#           by the file itself: where it leads, this can't vouch for
+#           by the file itself: where it leads, this can't vouch for. plan and apply first
+#           copy the checkout's hb.toml once (read as the checkout's owner) into a root-only
+#           file and run hb config check on that copy: a parse error or a wrong type stops
+#           them before anything changes (a broken file installed would stop every tool, hb
+#           install included). The rest of the run reads that copy, and apply installs
+#           exactly its bytes (a file beside /etc/hb/hb.toml, renamed over it), so an edit
+#           to the checkout during the prompts can't slip in. In apply, restic, units and
+#           timers act only once the config is in place: declined or failed, they wait
 #   restic  with backup.restic_version set, restic's own release binary of that version at
 #           /usr/local/bin/restic: downloaded from restic's GitHub releases, and installed
 #           only when its SHA-256 is backup.restic_sha256 (take it from the release's
@@ -46,9 +53,10 @@ ETC=/etc/hb
 UNITDIR=/etc/systemd/system
 RESTIC_BIN=/usr/local/bin/restic
 RESTIC_RELEASES=https://github.com/restic/restic/releases/download
-# The timers come from /etc/hb/hb.toml as it is when they're checked: read after the config
-# item has copied the checkout's, not when this script starts.
+# The timers come from the config this run reads: in plan and apply the checked copy of the
+# checkout's hb.toml (STAGED below), which is what the config item installs.
 load_timers() { mapfile -t TIMERS < <(cfg install.timers); }
+VERB="${1:-status}"
 
 # The checkout to install from: this one, unless we are the installed copy.
 if [ "$HB_ROOT" = "$PREFIX" ]; then
@@ -78,8 +86,10 @@ stage() {
 # checkout that has one), and whether the code comes from a git checkout (then git is needed).
 needs() {
   local env=()
-  if [ -z "${HB_CONFIG:-}" ] && [ "$HB_ROOT" != "$PREFIX" ] && [ -n "$SRC" ] && [ -f "$SRC/hb.toml" ]; then
-    env+=("HB_CONFIG=$SRC/hb.toml")
+  if [ "$DECIDED" = 1 ]; then                    # plan, apply: the copy they decided on, or none
+    [ "$CALLER_CONFIG" = 0 ] && [ -n "$STAGED" ] && env+=("HB_CONFIG=$STAGED")
+  elif [ "$CALLER_CONFIG" = 0 ] && [ "$HB_ROOT" != "$PREFIX" ] && [ -n "$SRC" ] && [ -f "$SRC/hb.toml" ]; then
+    env+=("HB_CONFIG=$SRC/hb.toml")              # needs.py reads a broken file too, and says so
   fi
   [ -n "$SRC" ] && [ -d "$SRC/.git" ] && env+=(HB_NEEDS_GIT=1)
   if ! command -v python3 >/dev/null; then       # no Python to ask hbkit.distro: dpkg's database, as it decides
@@ -123,37 +133,109 @@ chk_link() {
 }
 fix_link() { ln -sfn "$PREFIX/hb" /usr/local/bin/hb; }
 
+# --- the checkout's hb.toml, checked before it is read or installed ---------------
+# plan and apply decide once, at the start, what the config item installs: STAGED, a root-only
+# copy of the checkout's hb.toml read as its owner, or nothing ("" : the checkout had none). The
+# checkout isn't looked at again, so a file that changes, goes or appears meanwhile changes nothing.
+STAGED=""
+STAGE_DIR=""
+DECIDED=0
+CALLER_CONFIG=0; [ -n "${HB_CONFIG:-}" ] && CALLER_CONFIG=1   # the caller's own choice of what to read
+checkout_toml() { [ -n "$SRC" ] && [ -f "$SRC/hb.toml" ] && echo "$SRC/hb.toml"; }
+# as_owner CMD... — CMD as the checkout's owner (directly when that is who runs this)
+as_owner() {
+  local owner; owner="$(stat -c %U "$SRC")"
+  if [ "$owner" = "$(id -un)" ]; then "$@"; else runuser -u "$owner" -- "$@"; fi
+}
+# toml_verdict FILE [owner] — hb config check on FILE, its verdict line printed: 0 ok, 1 a warning
+# (a "warn:" verdict), 2 anything else, the check itself breaking included
+toml_verdict() {
+  local out rc
+  if [ "${2:-}" = owner ]; then out="$(as_owner env HB_CONFIG="$1" "$HB_ROOT/tools/hb-config" check 2>&1)"; rc=$?
+  else out="$(HB_CONFIG="$1" "$HB_ROOT/tools/hb-config" check 2>&1)"; rc=$?; fi
+  out="${out##*$'\n'}"
+  printf '%s\n' "$out"
+  case $rc in 0) return 0 ;; 1) [[ $out == warn:* ]] && return 1 ;; esac
+  return 2
+}
+# stage_copy — STAGED: the checkout's hb.toml, read once as its owner into a root-only folder
+stage_copy() {
+  local src
+  src="$(checkout_toml)" || return 0
+  STAGE_DIR="$(mktemp -d)" || return 1
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+  STAGED="$STAGE_DIR/hb.toml"
+  as_owner cat "$src" > "$STAGED" || { echo "cannot read $src"; return 1; }
+}
+# stage_check — hb config check on STAGED: a failure stops plan and apply before anything changes;
+# then the run reads STAGED (unless the caller named another file)
+stage_check() {
+  local out rc src="$SRC/hb.toml"
+  out="$(toml_verdict "$STAGED")"; rc=$?
+  out="${out//$STAGED/$src}"
+  if [ $rc -ge 2 ]; then echo "$src fails hb config check, so nothing was changed: ${out#fail: }"; return 1; fi
+  [ $rc -eq 1 ] && printf 'note: %s\n\n' "${out#warn: }"
+  [ "$CALLER_CONFIG" = 1 ] || export HB_CONFIG="$STAGED"
+  return 0
+}
+# decide_config — plan, apply: what the config item installs, once (STAGED, or none); with none and
+# no caller's choice, the run reads the installed file (missing: the defaults), never a checkout
+# file that appears meanwhile
+decide_config() {
+  DECIDED=1
+  stage_copy || return 1
+  [ -z "$STAGED" ] && [ "$CALLER_CONFIG" = 0 ] && export HB_CONFIG="$ETC/hb.toml"
+  return 0
+}
+# config_waits — in apply, true (and says so) while the config isn't in place: restic, units and
+# timers would otherwise act on settings the running tools don't read yet
+config_waits() {
+  [ "$VERB" = apply ] || return 1
+  chk_config >/dev/null 2>&1 && return 1
+  echo "waits for the config item (not in place): left as it is"
+}
+
 # --- config ---------------------------------------------------------------------
 # links_in_etc — links in /etc/hb, /etc/hb itself included. Where they lead, this can't vouch
 # for, and chown/chmod/install would follow them, so they come before anything else.
 links_in_etc() { { [ -e "$ETC" ] || [ -L "$ETC" ]; } || return 0; find "$ETC" -type l -printf '%p ' 2>/dev/null | sed 's/ $//'; }
 chk_config() {
-  local etc="$ETC/hb.toml" src="" links loose
-  [ -n "$SRC" ] && [ -f "$SRC/hb.toml" ] && src="$SRC/hb.toml"
+  local etc="$ETC/hb.toml" src="$SRC/hb.toml" from="" links loose out note=""
+  if [ "$DECIDED" = 1 ]; then from="$STAGED"; else from="$(checkout_toml)"; fi
   links="$(links_in_etc)"
   if [ -n "$links" ]; then echo "links in $ETC lead where this can't vouch for: $links (put the file itself there)"; return 2; fi
+  # check, status: would apply take the file waiting in the checkout? (plan and apply checked theirs)
+  if [ "$DECIDED" = 0 ] && [ -n "$from" ] && ! cmp -s "$from" "$etc" 2>/dev/null; then
+    out="$(toml_verdict "$from" owner)" || [ $? -lt 2 ] || note="; $src fails hb config check (${out#fail: }): apply won't install it"
+  fi
+  if [ -e "$etc" ] && [ ! -f "$etc" ]; then echo "$etc isn't a file: put the file itself there"; return 2; fi
   if [ ! -f "$etc" ]; then
-    [ -n "$src" ] && { echo "will copy $src → $etc"; return 1; }
+    [ -n "$from" ] && { echo "will copy $src → $etc$note"; return 1; }
     echo "no $etc, and no hb.toml in the checkout to copy"; return 2
   fi
-  if [ "$(stat -c %u:%a "$etc")" != 0:600 ]; then echo "$etc will be made root's, mode 600"; return 1; fi
+  if [ "$(stat -c %u:%a "$etc")" != 0:600 ]; then echo "$etc will be made root's, mode 600$note"; return 1; fi
   loose="$(loose_in_etc)"
-  if [ -n "$loose" ]; then echo "only root may read what is in $ETC; will tighten: $loose"; return 1; fi
-  if [ -n "$src" ] && ! cmp -s "$src" "$etc"; then
-    echo "$src differs from $etc (diff them; apply copies the checkout's)"; return 1
+  if [ -n "$loose" ]; then echo "only root may read what is in $ETC; will tighten: $loose$note"; return 1; fi
+  if [ -n "$from" ] && ! cmp -s "$from" "$etc"; then
+    echo "$src differs from $etc (diff them; apply copies the checkout's)$note"; return 1
   fi
   echo "$etc"
 }
 # loose_in_etc — what in /etc/hb is someone else's, or open to group or others (links aside)
 loose_in_etc() { find "$ETC" ! -type l \( ! -uid 0 -o -perm /077 \) -printf '%p ' 2>/dev/null | sed 's/ $//'; }
 fix_config() {
-  local etc="$ETC/hb.toml" src=""
-  [ -n "$SRC" ] && [ -f "$SRC/hb.toml" ] && src="$SRC/hb.toml"
+  local etc="$ETC/hb.toml" from="" tmp
+  if [ "$DECIDED" = 1 ]; then from="$STAGED"; else from="$(checkout_toml)"; fi
   [ -z "$(links_in_etc)" ] || { echo "links in $ETC: not touching anything there" >&2; return 1; }
+  if [ -e "$etc" ] && [ ! -f "$etc" ]; then echo "$etc isn't a file: not touching it" >&2; return 1; fi
   install -d -m 700 "$ETC"
-  if [ -n "$src" ] && ! cmp -s "$src" "$etc" 2>/dev/null; then
+  if [ -n "$from" ] && ! cmp -s "$from" "$etc" 2>/dev/null; then
     keep_copy "$etc"
-    install -m 600 "$src" "$etc" || return 1
+    # the checked bytes, beside the file and renamed over it: never half a file in place
+    tmp="$(mktemp "$ETC/.hb.toml.XXXXXX")" || return 1
+    if ! { cat "$from" > "$tmp" && chown root:root "$tmp" && chmod 600 "$tmp" && mv -fT "$tmp" "$etc"; }; then
+      rm -f "$tmp"; return 1
+    fi
   fi
   chown root:root "$etc" && chmod 600 "$etc" || return 1
   chown -R root:root "$ETC" && chmod -R go-rwx "$ETC"   # only root ever writes here, so nothing to follow
@@ -165,6 +247,7 @@ restic_arch() { case "$(uname -m)" in x86_64) echo amd64 ;; aarch64) echo arm64 
 restic_asset() { echo "restic_$(cfg backup.restic_version)_linux_$(restic_arch).bz2"; }
 chk_restic() {
   local v sha have todo
+  config_waits && return 2
   v="$(cfg backup.restic_version)"; sha="$(cfg backup.restic_sha256)"
   [ -n "$v" ] || { echo "not managed (backup.restic_version is empty; hb backup uses the restic on PATH)"; return 0; }
   [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "backup.restic_version must look like 0.19.1"; return 2; }
@@ -232,6 +315,7 @@ window_conf() {   # the drop-in's text; nothing for the unit's own window; exit 
 }
 WINDOW_BAD="upgrade.start and upgrade.window_end: HH:MM each, the start before the end, on the same day"
 chk_units() {
+  config_waits && return 2
   [ -d "$PREFIX/units" ] || { echo "install code first"; return 1; }
   local f differ=() stale want
   for f in $(unit_files); do cmp -s "$f" "$UNITDIR/${f##*/}" || differ+=("${f##*/}"); done
@@ -262,6 +346,7 @@ fix_units() {
 # --- timers ---------------------------------------------------------------------
 chk_timers() {
   local t want on=() off=() missing=()
+  config_waits && return 2
   load_timers
   for t in "${TIMERS[@]}"; do
     [ -f "$UNITDIR/$t.timer" ] || { missing+=("$t"); continue; }
@@ -290,10 +375,18 @@ fix_timers() {
 
 # The needs come before hb's config is read: they have to show on a box where it can't be yet
 # (no Python 3.11, a broken hb.toml), and hb config's error would end the run first.
-case "${1:-status}" in
+case "$VERB" in
   needs) needs list; exit $? ;;
-  plan|apply)   # first: what this box lacks, all of it on a first install
-    if [ -d "$PREFIX" ]; then printf 'needs: %s\n\n' "$(needs check)"; else needs list; echo; fi ;;
+  plan|apply)
+    # what the config item installs, decided once: the checkout's hb.toml as it is now, or none
+    decide_config || exit 2
+    # first: what this box lacks, all of it on a first install (read from that copy, even broken)
+    if [ -d "$PREFIX" ]; then printf 'needs: %s\n\n' "$(needs check)"; else needs list; echo; fi
+    # then the copy is checked: a broken one stops the run before anything changes
+    if [ -n "$STAGED" ]; then stage_check || exit 2; fi ;;
+  check|status)  # with nothing installed yet, the defaults, not the checkout's file (it may not
+      # parse: chk_config says so instead of the run ending here)
+    if [ "$CALLER_CONFIG" = 0 ] && [ ! -e "$ETC/hb.toml" ]; then export HB_CONFIG="$ETC/hb.toml"; fi ;;
 esac
 need_config
 item_main "$@"

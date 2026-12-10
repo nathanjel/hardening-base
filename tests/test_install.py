@@ -224,6 +224,229 @@ cp {src} "$out"
 """
 
 
+FAKE_SYSTEMCTL = """#!/bin/sh
+# records what it's asked; a timer counts as enabled once something enabled it
+echo "$*" >> "$HB_TEST_LOG"
+case "$1" in
+  enable) exit 0 ;;
+  is-enabled|is-active) grep -q "^enable .*$3" "$HB_TEST_LOG" 2>/dev/null ;;
+  list-unit-files) exit 0 ;;
+  *) exit 0 ;;
+esac
+"""
+FAKE_MKTEMP = """#!/bin/sh
+# fails for the temporary file beside hb.toml when $HB_TEST_FAIL_ETC is set; else the real one
+case "$*" in *.hb.toml.*) [ -n "$HB_TEST_FAIL_ETC" ] && exit 1 ;; esac
+exec /usr/bin/mktemp "$@"
+"""
+
+
+@unittest.skipUnless(userns_ok(), "needs unprivileged user namespaces (unshare -r)")
+class ConfigStageTest(unittest.TestCase):
+    """The checkout's hb.toml is checked before it is read or installed (docs review, 10 Dec: a
+    broken file installed stopped every tool, hb install included). Through hb install's own
+    plan and apply, with /etc/hb, the units folder and the hb link pointed elsewhere."""
+    OLD = '[install]\ntimers = []\n'
+    GOOD = '[install]\ntimers = ["hb-status"]\n'
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.etc, self.src, self.units = f"{self.d}/etc-hb", f"{self.d}/checkout", f"{self.d}/units"
+        self.log, self.prefix = f"{self.d}/systemctl.log", f"{self.d}/opt-hb"
+        for p in (self.src, self.units, f"{self.d}/bin", f"{self.d}/empty"):
+            os.makedirs(p)
+        os.makedirs(self.etc, mode=0o700)
+        write(f"{self.etc}/hb.toml", self.OLD)
+        os.chmod(f"{self.etc}/hb.toml", 0o600)
+        write(f"{self.units}/hb-status.timer", MARK + "\n")
+        for name, text in (("systemctl", FAKE_SYSTEMCTL), ("mktemp", FAKE_MKTEMP)):
+            write(f"{self.d}/bin/{name}", text)
+            os.chmod(f"{self.d}/bin/{name}", 0o755)
+        with open(os.path.join(REPO, "tools", "hb-install")) as f:
+            text = f.read()
+        for a, b in (("\nneed_root\n", "\n"),
+                     ('source "$(dirname "$(readlink -f "$0")")/../lib/hb.sh"', f'source "{REPO}/lib/hb.sh"'),
+                     ("ETC=/etc/hb\n", 'ETC="$HB_TEST_ETC"\n'),
+                     ("UNITDIR=/etc/systemd/system\n", 'UNITDIR="$HB_TEST_UNITDIR"\n'),
+                     ('  SRC="$HB_ROOT"\n', '  SRC="$HB_TEST_SRC"\n'),
+                     ("/usr/local/bin/hb", '"$HB_TEST_LINK"')):
+            self.assertEqual(text.count(a), 1 if a != "/usr/local/bin/hb" else text.count(a), a)
+            self.assertIn(a, text)
+            text = text.replace(a, b)
+        self.script = f"{self.d}/hb-install"
+        write(self.script, text)
+        self.functions = f"{self.d}/hb-install-functions"         # the functions alone, without the verbs
+        write(self.functions, "\n".join(l for l in text.splitlines() if l not in ("need_config", 'item_main "$@"')) + "\n")
+
+    def env(self, **more):
+        e = {k: v for k, v in os.environ.items() if not k.startswith("HB_")}
+        e.update(PATH=f"{self.d}/bin" + os.pathsep + e["PATH"], HB_PREFIX=self.prefix, HB_NEEDS_PATH=f"{self.d}/empty",
+                 HB_TEST_ETC=self.etc, HB_TEST_UNITDIR=self.units, HB_TEST_SRC=self.src, HB_TEST_LOG=self.log,
+                 HB_TEST_LINK=f"{self.d}/hb-link", HB_STATE=f"{self.d}/state", **more)
+        return e
+
+    def install(self, *args, **more):
+        p = subprocess.run(["unshare", "-r", "bash", self.script, *args], env=self.env(**more), capture_output=True,
+                           text=True, timeout=300, stdin=subprocess.DEVNULL, start_new_session=True)   # no terminal
+        return p.returncode, p.stdout + p.stderr
+
+    def fn(self, script, verb="apply"):
+        """hb install's functions alone, for what the verbs can't show."""
+        p = subprocess.run(["unshare", "-r", "bash", "-c", f'source "$1"; VERB="$2"; {script}', "_", self.functions, verb],
+                           env=self.env(), capture_output=True, text=True, timeout=120)
+        return p.stdout + p.stderr
+
+    def installed(self):
+        with open(f"{self.etc}/hb.toml") as f:
+            return f.read()
+
+    def enabled(self):
+        try:
+            with open(self.log) as f:
+                return [l for l in f.read().splitlines() if l.startswith("enable")]
+        except FileNotFoundError:
+            return []
+
+    def test_a_checkout_file_that_fails_the_check_changes_nothing(self):
+        for bad, says in (('[ssh]\ncodes = "yes"\n', "ssh.codes"), ("[install\n", "hb.toml"),
+                          (b"[install]\nname = \"\xff\"\n", "")):    # undecodable: the check itself breaks
+            with self.subTest(bad=bad):
+                with open(f"{self.src}/hb.toml", "wb") as f:
+                    f.write(bad if isinstance(bad, bytes) else bad.encode())
+                for verb in ("plan", "apply"):
+                    rc, out = self.install(verb, *(["--yes"] if verb == "apply" else []))
+                    self.assertEqual(rc, 2, out)
+                    self.assertIn("fails hb config check, so nothing was changed", out)
+                    self.assertIn(says, out)
+                self.assertEqual(self.installed(), self.OLD)
+                self.assertEqual(self.enabled(), [])
+
+    def test_an_explicit_hb_config_doesn_t_skip_the_check(self):
+        write(f"{self.d}/other.toml", self.GOOD)
+        write(f"{self.src}/hb.toml", '[ssh]\ncodes = "yes"\n')
+        rc, out = self.install("apply", "--yes", HB_CONFIG=f"{self.d}/other.toml")
+        self.assertEqual(rc, 2, out)
+        self.assertIn("fails hb config check, so nothing was changed", out)
+        self.assertEqual(self.installed(), self.OLD)
+
+    def test_a_good_checkout_file_is_installed_and_then_its_timers(self):
+        write(f"{self.etc}/hb.toml", "[install\n")             # broken: no longer blocks the install
+        write(f"{self.src}/hb.toml", self.GOOD)
+        rc, out = self.install("apply", "--yes")
+        self.assertEqual(self.installed(), self.GOOD, out)
+        self.assertEqual(os.stat(f"{self.etc}/hb.toml").st_mode & 0o777, 0o600)
+        self.assertEqual([n for n in os.listdir(self.etc) if n.startswith(".hb.toml")], [])
+        self.assertEqual(self.enabled(), ["enable --now -q hb-status.timer"], out)
+
+    def test_unknown_keys_are_a_note(self):
+        write(f"{self.src}/hb.toml", self.GOOD + "bogus = 1\n")
+        rc, out = self.install("plan")
+        self.assertIn("note: unknown keys install.bogus", out)
+        self.assertNotIn("nothing was changed", out)
+
+    def test_the_timers_wait_when_the_config_isn_t_in_place(self):
+        write(f"{self.src}/hb.toml", self.GOOD)
+        # declined (no --yes, no terminal), refused (a link in /etc/hb), failed (its temporary file)
+        rc, out = self.install("apply")
+        self.assertEqual((self.installed(), self.enabled()), (self.OLD, []), out)
+        self.assertIn("waits for the config item", out)
+        rc, out = self.install("apply", "--yes", HB_TEST_FAIL_ETC="1")
+        self.assertEqual((self.installed(), self.enabled()), (self.OLD, []), out)
+        os.rename(f"{self.etc}/hb.toml", f"{self.d}/real.toml")
+        os.symlink(f"{self.d}/real.toml", f"{self.etc}/hb.toml")
+        rc, out = self.install("apply", "--yes")
+        self.assertEqual(self.enabled(), [], out)
+
+    def test_config_already_in_place_still_repairs_a_timer(self):
+        write(f"{self.etc}/hb.toml", self.GOOD)
+        write(f"{self.src}/hb.toml", self.GOOD)
+        rc, out = self.install("apply", "--yes")
+        self.assertEqual(self.enabled(), ["enable --now -q hb-status.timer"], out)
+
+    def test_the_run_reads_and_installs_the_copy_it_checked(self):
+        write(f"{self.src}/hb.toml", self.GOOD + '[notify]\nname = "staged-copy-7f3a"\n')
+        out = self.fn('DECIDED=1; stage_copy && stage_check && bash -c \'echo "child=$HB_CONFIG"\' && cfg notify.name '
+                      '&& printf "[install\\n" > "$HB_TEST_SRC/hb.toml" && rm -f "$HB_TEST_SRC/hb.toml" '
+                      '&& fix_config && echo fixed')
+        self.assertRegex(out, r"child=/tmp/[^\n]*/hb\.toml")      # exported: the tools it runs read it too
+        self.assertIn("staged-copy-7f3a", out)
+        self.assertIn("fixed", out)                              # the checkout's file went meanwhile
+        self.assertIn("staged-copy-7f3a", self.installed())
+
+    def test_needs_never_reads_a_checkout_file_that_appeared_after_the_decision(self):
+        write(f"{self.d}/bin/python3", '#!/bin/sh\necho "config=${HB_CONFIG:-}"\n')   # needs.py stands in
+        os.chmod(f"{self.d}/bin/python3", 0o755)
+        out = self.fn(f'DECIDED=1; stage_copy; printf "{self.GOOD}" > "$HB_TEST_SRC/hb.toml"; needs check')
+        self.assertIn("config=\n", out + "\n")
+
+    def test_a_folder_where_hb_toml_belongs_is_refused(self):
+        os.remove(f"{self.etc}/hb.toml")
+        os.mkdir(f"{self.etc}/hb.toml", 0o700)
+        write(f"{self.src}/hb.toml", self.GOOD)
+        rc, out = self.install("apply", "--yes")
+        self.assertIn("isn't a file", out)
+        self.assertEqual(os.listdir(f"{self.etc}/hb.toml"), [])
+        self.assertEqual(self.enabled(), [])
+
+    def tree(self, toml):
+        """A checkout the tools run from (so Python resolves the same paths), its hb.toml given."""
+        tree = f"{self.d}/tree"
+        for part in ("tools", "lib", "units", "hb"):
+            (shutil.copytree if os.path.isdir(os.path.join(REPO, part)) else shutil.copy)(os.path.join(REPO, part), os.path.join(tree, part))
+        if toml is not None:
+            write(f"{tree}/hb.toml", toml)
+        with open(f"{tree}/tools/hb-install") as f:
+            text = f.read()
+        for a, b in (("\nneed_root\n", "\n"), ("ETC=/etc/hb\n", 'ETC="$HB_TEST_ETC"\n'),
+                     ("UNITDIR=/etc/systemd/system\n", 'UNITDIR="$HB_TEST_UNITDIR"\n'), ("/usr/local/bin/hb", '"$HB_TEST_LINK"')):
+            text = text.replace(a, b)
+        write(f"{tree}/tools/hb-install", text)
+        os.chmod(f"{tree}/tools/hb-install", 0o755)
+        text = text.replace('source "$(dirname "$(readlink -f "$0")")/../lib/hb.sh"', f'source "{tree}/lib/hb.sh"')
+        write(f"{tree}/hb-install-functions",
+              "\n".join(l for l in text.splitlines() if l not in ("need_config", 'item_main "$@"')) + "\n")
+        return tree
+
+    def from_tree(self, tree, *args, script=None):
+        cmd = ["bash", f"{tree}/tools/hb-install", *args] if script is None else \
+              ["bash", "-c", f'source "$1"; VERB=plan; {script}', "_", f"{tree}/hb-install-functions"]
+        p = subprocess.run(["unshare", "-r", *cmd], env=self.env(), capture_output=True, text=True, timeout=300,
+                           start_new_session=True)
+        return p.stdout + p.stderr
+
+    def test_a_first_status_from_a_checkout_whose_file_doesn_t_parse_says_so(self):
+        # Codex A1 round 2: Python reads the checkout the tools run from, so run them from one
+        os.remove(f"{self.etc}/hb.toml")
+        out = self.from_tree(self.tree("[install\n"), "status")
+        self.assertNotIn("cannot read config", out)
+        self.assertIn("will copy", out)
+        self.assertIn("apply won't install it", out)
+
+    def test_a_first_status_still_lists_what_a_good_checkout_file_needs(self):
+        # Codex A1 round 3: the needs line reads the checkout's file, as hb install needs does
+        os.remove(f"{self.etc}/hb.toml")
+        out = self.from_tree(self.tree('[notify]\nsms_command = ["/nonexistent/hb-test-sms"]\n'), "status")
+        self.assertIn("notify.sms_command: /nonexistent/hb-test-sms", out)
+
+    def test_with_no_checkout_file_the_run_reads_the_installed_one(self):
+        # Codex A1 round 3: not a checkout file that appears after the decision
+        write(f"{self.etc}/hb.toml", '[notify]\nname = "installed-5c1e"\n')
+        tree = self.tree(None)
+        out = self.from_tree(tree, script='decide_config && printf "[install\\n" > "$SRC/hb.toml" && need_config && cfg notify.name')
+        self.assertIn("installed-5c1e", out)
+
+    def test_status_says_when_the_waiting_file_would_be_refused(self):
+        write(f"{self.src}/hb.toml", '[ssh]\ncodes = "yes"\n')
+        rc, out = self.install("status")
+        self.assertIn("apply won't install it", out)
+        os.remove(f"{self.etc}/hb.toml")                          # a first install says it too,
+        write(f"{self.src}/hb.toml", "[install\n")                # even for a file that doesn't parse
+        rc, out = self.install("status")
+        self.assertIn("will copy", out)
+        self.assertIn("apply won't install it", out)
+
+
 @unittest.skipUnless(userns_ok(), "needs unprivileged user namespaces (unshare -r)")
 class ResticTest(unittest.TestCase):
     """The restic item: the pinned release, installed only with the SHA-256 it should have."""

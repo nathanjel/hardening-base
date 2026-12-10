@@ -244,10 +244,9 @@ People's keys, codes and sudo: [PEOPLE.md](PEOPLE.md). The rest:
   `sudo hb upgrade hold 24h` pauses reboots and snap refreshes only.
 - **hb itself fails:** the check says `the check broke`. Run that tool from the checkout
   (`sudo ./hb TOOL status`) to see the error.
-- **A broken `hb.toml` got installed:** every tool, `hb install` too, stops at the installed copy.
-  Fix the checkout's file, check it, and put it in place by hand:
-  `sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo install -m 600 hb.toml /etc/hb/hb.toml`,
-  then `sudo ./hb install apply`.
+- **A broken `hb.toml` got installed** (by hand, or by an hb from before `hb install` checked it):
+  every tool stops at the installed copy. Fix the checkout's file and run `sudo ./hb install apply`
+  from the checkout: it reads the checkout's file, and installs it once it passes the check.
 
 ## Where things are
 

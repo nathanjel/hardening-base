@@ -65,9 +65,9 @@ sudo hb TOOL apply              # asks before each item; --yes doesn't ask
 sudo hb TOOL check              # one line: ok, warn or fail
 ```
 
-Check the file before installing it: every hb tool reads the installed copy, and one that doesn't
-parse stops them all, `hb install` included (the way back is in the
-[operations manual](OPERATIONS.md#when-something-goes-wrong)). Every `hb` command needs `sudo`,
+Check the file before installing it: every hb tool reads the installed copy. `hb install`
+checks it too and changes nothing when it fails, but checking first shows the error before
+anything else runs. Every `hb` command needs `sudo`,
 except `hb status`, the banner.
 
 `install.timers` names the timers that run. Each step below adds to it; the full list is in
