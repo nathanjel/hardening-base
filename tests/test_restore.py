@@ -2,10 +2,12 @@
 the drill's throwaway Postgres (against a kubectl stand-in)."""
 import io
 import contextlib
+import fcntl
 import json
 import os
 import random
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,7 +15,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(__file__))
-from tools import load_tool, temp_state  # noqa: E402
+from tools import REPO, load_tool, temp_state  # noqa: E402
 
 restore = load_tool("restore")
 HAVE_RESTIC = shutil.which("restic") is not None
@@ -391,6 +393,190 @@ class DrillTest(unittest.TestCase):
         self.assertEqual(restore.do_get([path], "latest", "/", "box"), 1)
         with open(path, "rb") as f:
             self.assertEqual(f.read(), b"newer\n")
+
+
+@unittest.skipUnless(HAVE_RESTIC, "restic not installed")
+class DestinationTest(unittest.TestCase):
+    """hb restore get --to DIR (docs review, 10 Dec): a folder with files asks first, and an unsafe
+    one is refused. Run unprivileged: "root's" is the account running it."""
+    setUp = DrillTest.setUp                            # its repository, not its tests
+
+    def get(self, to, answer=None):
+        """(exit, where the file would land, what was printed)"""
+        path = os.path.join(self.tree, "home", "f07.txt")
+        if answer is not None:
+            self.addCleanup(setattr, restore.util, "ask", restore.util.ask)
+            restore.util.ask = lambda q: answer
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = restore.do_get([path], "latest", to, "box")
+        return rc, to + path, out.getvalue()
+
+    def test_a_new_folder_under_a_sticky_shared_one_is_made_private(self):
+        shared = os.path.join(self.d, "shared")
+        os.mkdir(shared)
+        os.chmod(shared, 0o1777)                       # as /var/tmp
+        rc, got, _ = self.get(os.path.join(shared, "app-old"))
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(got))
+        self.assertEqual(os.stat(os.path.join(shared, "app-old")).st_mode & 0o777, 0o700)
+
+    def test_an_existing_empty_folder_is_used(self):
+        to = os.path.join(self.d, "empty-out")
+        os.mkdir(to, 0o700)
+        self.assertEqual(self.get(to)[0], 0)
+
+    def test_a_folder_with_files_asks_first(self):
+        to = os.path.join(self.d, "busy")
+        os.mkdir(to, 0o700)
+        mine = os.path.join(to, "keep.txt")
+        write(mine, b"mine\n")
+        rc, got, out = self.get(to, answer=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("already holds 1 entry", out)
+        self.assertFalse(os.path.exists(got))
+        rc, got, _ = self.get(to, answer=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(got))
+        with open(mine, "rb") as f:
+            self.assertEqual(f.read(), b"mine\n")
+
+    def test_unsafe_destinations_are_refused(self):
+        real = os.path.join(self.d, "real")
+        os.mkdir(real, 0o700)
+        link = os.path.join(self.d, "link")
+        os.symlink(real, link)
+        open_dir = os.path.join(self.d, "open")
+        os.mkdir(open_dir)
+        os.chmod(open_dir, 0o777)                       # the folder itself, writable by others
+        loose_parent = os.path.join(self.d, "loose")
+        os.mkdir(loose_parent)
+        os.chmod(loose_parent, 0o777)                   # above it, writable by others, not sticky
+        for to, why in ((link, "is a link"), (open_dir, "is writable by others (mode 777)"),
+                        (os.path.join(loose_parent, "new"), "is writable by others (without the sticky bit)")):
+            with self.subTest(to=to):
+                rc, got, out = self.get(to)
+                self.assertEqual(rc, 2)
+                self.assertIn(why, out)
+                self.assertFalse(os.path.exists(got))
+        self.assertEqual(os.listdir(real), [])          # nothing went through the link
+
+    def test_paths_that_aren_t_what_they_say_are_refused(self):
+        real = os.path.join(self.d, "real")
+        os.mkdir(real, 0o700)
+        os.symlink(real, os.path.join(self.d, "via"))
+        a_file = os.path.join(self.d, "a-file")
+        write(a_file, b"x\n")
+        for to, why in ((os.path.join(self.d, "via", "new"), "goes through a link"),
+                        (os.path.join(real, "..", "real", "new"), 'without ".", ".." or "//"'),
+                        (os.path.join(real, ".", "new"), 'without ".", ".." or "//"'),
+                        (self.d + "//new", 'without ".", ".." or "//"'),
+                        (a_file, "isn't a folder")):
+            with self.subTest(to=to):
+                rc, got, out = self.get(to)
+                self.assertEqual(rc, 2, out)
+                self.assertIn(why, out)
+        self.assertEqual(os.listdir(real), [])
+
+    def test_a_relative_path_is_taken_from_here(self):
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(self.d)
+        rc, got, _ = self.get("rel-out")
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(os.path.join(self.d, "rel-out") + os.path.join(self.tree, "home", "f07.txt")))
+
+    def test_the_root_folder_by_another_name_is_a_restore_over_the_live_files_or_refused(self):
+        rc, got, out = self.get("//", answer=False)          # slashes alone: the live files, with their question
+        self.assertEqual(rc, 1)
+        self.assertIn("over the live files", out)
+        to_root = os.path.join(self.d, "to-root")
+        os.symlink("/", to_root)
+        for to, why in ((to_root, "is a link"), ("/bin/..", 'without ".", ".." or "//"')):
+            with self.subTest(to=to):
+                rc, got, out = self.get(to, answer=True)
+                self.assertEqual(rc, 2, out)
+                self.assertIn(why, out)
+        bind = os.path.join(self.d, "bind-of-root")            # a bind mount of / is a folder like any other
+        os.mkdir(bind, 0o700)
+        self.addCleanup(setattr, restore, "is_root", restore.is_root)
+        restore.is_root = lambda p: p == bind
+        rc, got, out = self.get(bind, answer=True)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the root folder under another name", out)
+
+    def test_one_restore_into_a_folder_at_a_time(self):
+        to = os.path.join(self.d, "locked")
+        os.mkdir(to, 0o700)
+        write(os.path.join(to, "keep.txt"), b"mine\n")
+        seen = []
+
+        def held():
+            fd = os.open(restore.get_lock(to).path, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+        run = restore.restic.run
+        self.addCleanup(setattr, restore.restic, "run", run)
+        restore.restic.run = lambda *a, **k: (seen.append(("restic", held())), run(*a, **k))[1]
+        self.addCleanup(setattr, restore.util, "ask", restore.util.ask)
+        restore.util.ask = lambda q: (seen.append(("ask", held())), True)[1]
+        path = os.path.join(self.tree, "home", "f07.txt")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(restore.do_get([path], "latest", to, "box"), 0)
+        self.assertEqual(seen, [("ask", True), ("restic", True)])
+        self.assertFalse(held())                       # and let go after
+        other = os.path.join(self.d, "other-name")     # the folder by another name: the same lock
+        os.symlink(to, other)
+        self.assertEqual(restore.get_lock(other).path, restore.get_lock(to).path)
+
+    def test_without_a_terminal_the_question_is_a_no(self):
+        code = (f"import sys; sys.path.insert(0, {os.path.join(REPO, 'lib')!r}); "
+                "from hbkit import util; print(util.ask('restore into it anyway?'))")
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                           stdin=subprocess.DEVNULL, start_new_session=True)
+        self.assertTrue(p.stdout.strip().endswith("False"), p.stdout + p.stderr)
+
+    def test_a_folder_above_someone_else_owns_is_refused(self):
+        parent = os.path.join(self.d, "theirs-above")
+        os.mkdir(parent, 0o755)
+        real = os.lstat
+
+        def lstat(p, *a, **k):
+            st = real(p, *a, **k)
+            if p != parent:
+                return st
+            fields = list(st)
+            fields[stat.ST_UID] = os.geteuid() + 1
+            return os.stat_result(fields)
+        self.addCleanup(setattr, restore.os, "lstat", real)
+        restore.os.lstat = lstat
+        rc, got, out = self.get(os.path.join(parent, "new"))
+        self.assertEqual(rc, 2)
+        self.assertIn(f"{parent} belongs to uid {os.geteuid() + 1}", out)
+        self.assertFalse(os.path.exists(os.path.join(parent, "new")))
+
+    def test_a_folder_someone_else_owns_is_refused(self):
+        to = os.path.join(self.d, "theirs")
+        os.mkdir(to, 0o700)
+        real = os.lstat
+
+        def lstat(p, *a, **k):                         # as if another account had made it
+            st = real(p, *a, **k)
+            if p != to:
+                return st
+            fields = list(st)
+            fields[stat.ST_UID] = os.geteuid() + 1
+            return os.stat_result(fields)
+        self.addCleanup(setattr, restore.os, "lstat", real)
+        restore.os.lstat = lstat
+        rc, got, out = self.get(to)
+        self.assertEqual(rc, 2)
+        self.assertIn(f"belongs to uid {os.geteuid() + 1}", out)
 
 
 class HelpersTest(unittest.TestCase):

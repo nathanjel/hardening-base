@@ -184,10 +184,12 @@ sudo hb restore get /etc/nginx/nginx.conf   # into a new folder under /var/tmp, 
 sudo hb restore get /srv/app --from 4f2a9c1e --to /var/tmp/app-old
 ```
 
-Without `--to`, `get` makes a new folder each time. `--to DIR` restores into DIR as it is, over
-any files already there with the same names, and asks first only for `--to /` (over the live
-files): give it a folder that doesn't exist yet. Compare and copy what you need by hand, if you
-can, rather than restoring over the live files.
+Without `--to`, `get` makes a new folder each time. `--to DIR` makes DIR, or uses it when it is
+root's alone and empty; one that already holds files asks first (files with the same names are
+replaced), and one someone else owns or can write to, or a link, is refused, as is a path through
+a link or with `..` in it: name the folder as it really is. `--to /` restores
+over the live files, after its own question. Compare and copy what you need by hand, if you can,
+rather than restoring over the live files.
 
 **A database:** its dump is a file like any other, under `/var/lib/hb/dumps` (`sudo hb dump status`
 names them). Get it back, then load it with the database's own tools:
