@@ -154,6 +154,23 @@ class DayTest(unittest.TestCase):
         self.assertNotIn("Annex A", plain)
         self.assertIn("| Area | This month |", plain)
 
+    def test_an_apt_night_that_couldnt_be_read_is_unknown_not_ok(self):
+        # hb upgrade on Debian, Ubuntu: when apt's daily upgrade last ran couldn't be read from systemd
+        now = time.time()
+        os.makedirs(os.path.join(util.STATE, "upgrade"), exist_ok=True)
+        util.write_json(os.path.join(util.STATE, "upgrade", "state.json"),
+                        {"apt": {"at": now, "rc": 0, "ran": 0, "changed": [], "error": "", "unread": True}})
+        (fact,) = audit.upgrade_facts(now - 60, now + 60)
+        self.assertTrue(fact["unread"])
+        self.month()
+        first = audit.day_path(audit.month_days("2026-11")[0])
+        rec = util.read_json(first, {})
+        rec["upgrade"] = [{**rec["upgrade"][0], "changed": 0, "unread": True}]
+        util.write_json(first, rec)
+        text = "\n".join(audit.compose(cfg(), "2026-11", ()))
+        self.assertIn("| unknown: when apt's daily upgrade ran couldn't be read | 0 |", text)
+        self.assertEqual(text.count("| ok | 3 |"), 2)                 # the other two nights
+
     def test_sealed_once_and_chained(self):
         self.month("2026-10")
         self.month("2026-11")

@@ -71,7 +71,8 @@ def upgrade_line(now):
     if now - d["at"] > 30 * 3600:
         return f"no upgrade since {datetime.datetime.fromtimestamp(d['at']):%d %b}", ["the nightly upgrade didn't run"]
     n = len(d.get("changed", []))
-    parts = [f"upgrade: {n} package{'s' if n != 1 else ''}" + (" (FAILED)" if d.get("rc") else "")]
+    parts = [f"upgrade: {n} package{'s' if n != 1 else ''}"
+             + (" (FAILED)" if d.get("rc") else " (result unknown)" if d.get("unread") else "")]
     kernels = [c for c in d.get("changed", []) if util.KERNEL_RPM.fullmatch(c.rsplit(".", 1)[0])   # name.arch
                or c.startswith("linux-image-")]                                                   # name:arch
     if kernels:

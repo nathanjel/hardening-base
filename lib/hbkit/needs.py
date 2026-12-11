@@ -238,7 +238,8 @@ TABLE = [
     Need(["pgrep"], {"debian": "procps", "": "procps-ng"}, hb("processes")),
     Need(["systemctl", "journalctl", "systemd-run", "systemd-analyze", "systemd-tmpfiles", "loginctl", "busctl", "timedatectl"],
          "systemd",
-         hb("units and timers, revert timers (systemd-run), the journal")),
+         hb("units and timers (busctl: their settings and times, the same on every systemd), revert timers "
+            "(systemd-run), the journal")),
     Need(["ip", "ss"], {"debian": "iproute2", "": "iproute"}, hb("addresses, routes, listening ports")),
     Need(["getent"], {"debian": "libc-bin", "": "glibc-common"}, hb("accounts and groups")),
     Need(["sudo", "visudo"], "sudo", hb("hb runs as root by sudo; hb harden reads and writes sudo's rules")),

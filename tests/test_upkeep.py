@@ -381,6 +381,8 @@ class DebFake:
         self.uu_installed, self.aptconf, self.timers = True, APT_CONFIG, "enabled\nenabled\n"
         self.ran, self.state, self.audit, self.pgrep = 0, "inactive", "", None
         self.calendar, self.delay = "*-*-* 06:00:00", "1h"                # apt's own, until a reload reads hb's
+        self.next = int(time.time()) + 3600
+        self.bus = None                    # how D-Bus answers: None, fails, garbage, wrong-type, no-number, infinity
         self.cleared = False                                                # a file after hb's: #clear the list
 
     def reload(self):
@@ -421,10 +423,10 @@ class DebFake:
             return 0, f"{{ OnCalendar={self.calendar} ; next_elapse=Tue 2026-12-08 03:45:00 CET }}\n", ""
         if cmd == ("systemctl", "show", up.UU_TIMER, "-P", "RandomizedDelayUSec"):
             return 0, self.delay + "\n", ""
-        if cmd[:3] == ("systemctl", "show", up.UU_TIMER):
-            if "LastTriggerUSec" in cmd:
-                return 0, f"@{self.ran}\n" if self.ran else "\n", ""
-            return 0, f"@{int(time.time()) + 3600}\n", ""
+        if cmd[:3] == ("systemctl", "show", up.UU_TIMER):    # a timer's time as systemd before 258 shows it,
+            return 0, "Thu 2026-12-10 06:12:34 CET\n", ""      # whatever --timestamp= says
+        if cmd[:4] == ("busctl", "--json=short", "get-property", "org.freedesktop.systemd1"):
+            return self.busctl(*cmd[4:])
         if cmd[:3] == ("systemctl", "show", up.UU_SERVICE):
             return 0, self.state + "\n", ""
         if cmd == ("dpkg", "--audit"):
@@ -435,6 +437,22 @@ class DebFake:
 
     def did(self, *prefix):
         return any(c[:len(prefix)] == prefix for c in self.calls)
+
+    def busctl(self, path, interface, prop):
+        """busctl --json=short get-property: apt's timer, in microseconds; other units have no Timer."""
+        if (path, interface) != ("/org/freedesktop/systemd1/unit/apt_2ddaily_2dupgrade_2etimer",
+                                 "org.freedesktop.systemd1.Timer"):
+            return 1, "", f"Failed to get property {prop} on interface {interface}: Unknown interface\n"
+        usec = {"LastTriggerUSec": self.ran * 1_000_000 + 518_610 if self.ran else 0,
+                "NextElapseUSecRealtime": self.next * 1_000_000 + 518_610 if self.next else 0}.get(prop)
+        if usec is None or self.bus == "fails":
+            return 1, "", f"Failed to get property {prop}: Unknown property\n"
+        if self.bus == "garbage":
+            return 0, "t 1796952844292330\n", ""
+        if self.bus == "infinity":
+            usec = 2**64 - 1
+        return 0, json.dumps({"type": "u" if self.bus == "wrong-type" else "t",
+                              "data": str(usec) if self.bus == "no-number" else usec}) + "\n", ""
 
 
 class DebianUpgradeTest(unittest.TestCase):
@@ -778,6 +796,75 @@ class DebianUpgradeTest(unittest.TestCase):
         self.assertIn("installs: unattended-upgrades, from apt-daily-upgrade.timer (next ", text)
         self.assertIn("hb looks each night from 04:30 and reboots when needed and idle, until 07:00", text)
         self.assertNotIn("dnf", text)
+        self.assertIn(f"(next {datetime.datetime.fromtimestamp(self.fake.next):%d %b %H:%M})", text)
+
+    def test_the_timer_times_are_read_the_same_on_every_systemd(self):
+        # 11 Dec, a report from a box with systemd 255: systemctl show printed the last start as a date,
+        # --timestamp=unix or not (so do 252 and 257), hb read none, and a failed night went untold
+        self.assertEqual(up.unit_path("apt-daily-upgrade.timer"),
+                         "/org/freedesktop/systemd1/unit/apt_2ddaily_2dupgrade_2etimer")
+        self.assertEqual(up.unit_path("1x@a_b.timer"), "/org/freedesktop/systemd1/unit/_31x_40a_5fb_2etimer")
+        self.assertEqual(up.unit_path("zż9"), "/org/freedesktop/systemd1/unit/z_c5_bc9")
+        c = cfg()
+        self.uu(ok=False)
+        self.log((40, "ERROR", "Installing the upgrades failed!"))
+        up.do_run(c, now=NIGHT)
+        st = up.load_state()
+        self.assertEqual((st["apt"]["ran"], st["apt"]["rc"]), (self.noon, 1))      # whole seconds, as before
+        self.assertEqual([n[:2] for n in self.notes], [("warn", "upgrade.apt")])
+        self.assertFalse(any(call[:2] == ("systemctl", "show") and "LastTriggerUSec" in call for call in self.fake.calls))
+        self.assertEqual(up.timer_next(up.UU_TIMER), datetime.datetime.fromtimestamp(self.fake.next))
+
+    def test_a_time_that_cant_be_read_is_said_not_taken_for_never(self):
+        c = cfg()
+        for bus in ("fails", "garbage", "wrong-type", "no-number"):
+            with self.subTest(bus):
+                self.notes.clear()
+                up.save_state({})
+                self.fake.bus = bus
+                self.uu(ok=False)                                # a failed run hb can't see the start of
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    up.do_run(c, now=NIGHT)
+                self.assertIn("unattended-upgrades: last run unknown (apt-daily-upgrade.timer's LastTriggerUSec "
+                              "can't be read with busctl); ", out.getvalue())
+                st = up.load_state()
+                self.assertEqual((st["apt"]["ran"], st["apt"]["rc"], st["apt"].get("unread"), self.notes),
+                                 (0, 0, True, []))
+                self.assertEqual(up.verdict_apt_run(c, st), (1, (
+                    "warn: can't tell when apt's daily upgrade last ran (apt-daily-upgrade.timer's LastTriggerUSec "
+                    "can't be read with busctl), so a failed night would go untold")))
+                self.assertIsNone(up.timer_next(up.UU_TIMER))
+        self.fake.bus = None                                     # read again: told, and the warning goes
+        up.do_run(c, now=NIGHT)
+        st = up.load_state()
+        self.assertEqual((st["apt"]["ran"], st["apt"]["rc"], "unread" in st["apt"]), (self.noon, 1, False))
+        self.assertEqual([n[:2] for n in self.notes], [("warn", "upgrade.apt")])
+        # Codex 11 Dec: a read that fails between two of the same night's runs doesn't tell that failure again
+        self.fake.bus = "fails"
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(up.load_state()["apt"]["told"], self.noon)
+        self.fake.bus = None
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(len(self.notes), 1)
+        st = up.load_state()                                     # nor does state from before "told" (rc, ran)
+        del st["apt"]["told"]
+        up.save_state(st)
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(len(self.notes), 1)
+        self.fake.ran = self.noon + 86400                        # another start that failed: told, once
+        up.do_run(c, now=NIGHT)
+        up.do_run(c, now=NIGHT)
+        self.assertEqual(len(self.notes), 2)
+        self.fake.ran = self.noon
+        self.fake.bus, self.fake.ran = "infinity", 0             # systemd's infinity: none, not unreadable
+        up.do_run(c, now=NIGHT)
+        st = up.load_state()
+        self.assertEqual((st["apt"]["ran"], "unread" in st["apt"]), (0, False))
+        self.assertIsNone(up.timer_next(up.UU_TIMER))
+        self.fake.bus, self.fake.next = None, 0                  # a timer with nothing coming: no next
+        self.assertEqual(up.timer_time(up.UU_TIMER, "NextElapseUSecRealtime"), 0)
+        self.assertIsNone(up.timer_next(up.UU_TIMER))
+        self.assertIsNone(up.timer_time("hb-upgrade.timer", "LastTriggerUSec"))   # this fake serves apt's timer only
 
 
 def can_fake_root():
@@ -1386,6 +1473,10 @@ class DigestTest(unittest.TestCase):
         self.assertEqual(notes, ["unattended-upgrades failed: Installing the upgrades failed!",
                                  "A package is half-installed: dpkg left php8.5-fpm half-installed or half-configured "
                                  "(dpkg --audit; sudo dpkg --configure -a)"])
+        with open(path, "w") as f:                    # when it last ran couldn't be read: not a plain night
+            json.dump({"apt": {"at": time.time() - 600, "rc": 0, "ran": 0, "error": "", "changed": ["bash:amd64"],
+                               "unread": True}}, f)
+        self.assertEqual(digest.upgrade_line(time.time()), ("upgrade: 1 package (result unknown)", []))
 
     def test_a_reboot_belongs_to_the_night_after_its_upgrade(self):
         # a sandbox's digest: last night's new kernel beside the day before's reboot, which kept its

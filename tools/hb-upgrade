@@ -93,6 +93,7 @@ listed, only the hold is managed: no nightly run, and the snaps refresh when you
 refresh them (sudo snap refresh microk8s), at a moment you choose.
 """
 import datetime
+import json
 import os
 import re
 import sys
@@ -639,17 +640,44 @@ def packages_path():
     return os.path.join(util.state_dir("upgrade"), "packages.json")
 
 
+UNIT_PATH_KEEPS = frozenset(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+
+def unit_path(unit):
+    """The unit's object on systemd's D-Bus: every byte but a letter or digit (a leading digit too) as _xx."""
+    return "/org/freedesktop/systemd1/unit/" + "".join(
+        chr(b) if b in UNIT_PATH_KEEPS and not (i == 0 and chr(b).isdigit()) else f"_{b:02x}"
+        for i, b in enumerate(unit.encode()))
+
+
+def timer_time(unit, prop):
+    """A timer's wall-clock time (LastTriggerUSec, NextElapseUSecRealtime) in epoch seconds, 0 for never
+    or none, None when it can't be read. From systemd's D-Bus property, in microseconds on every
+    version (systemctl show ignores --timestamp=unix for a timer's times before systemd 258, and
+    writes a date in the box's time zone)."""
+    rc, out, _ = util.run("busctl", "--json=short", "get-property", "org.freedesktop.systemd1", unit_path(unit),
+                          "org.freedesktop.systemd1.Timer", prop)
+    try:
+        reply = json.loads(out) if rc == 0 else None
+    except ValueError:
+        return None
+    usec = reply.get("data") if isinstance(reply, dict) and reply.get("type") == "t" else None
+    if type(usec) is not int:
+        return None
+    return 0 if usec >= 2**64 - 1 else usec // 1_000_000             # 2^64-1: systemd's infinity, none
+
+
 def unattended_run():
     """(when apt's daily upgrade last started, when unattended-upgrade last succeeded in it, whether
-    it runs now); 0 for never or unknown. The timer keeps its last start across reboots."""
-    rc, out, _ = util.run("systemctl", "show", UU_TIMER, "-P", "LastTriggerUSec", "--timestamp=unix")
-    m = re.fullmatch(r"@(\d+)", out.strip()) if rc == 0 else None
+    it runs now); 0 for never, the start None when systemd's answer can't be read. The timer keeps
+    its last start across reboots."""
+    ran = timer_time(UU_TIMER, "LastTriggerUSec")
     try:
         ok = int(os.stat(UU_STAMP).st_mtime)
     except OSError:
         ok = 0
     rc, out, _ = util.run("systemctl", "show", UU_SERVICE, "-P", "ActiveState")
-    return (int(m.group(1)) if m else 0), ok, out.strip() in ("activating", "active", "deactivating")
+    return ran, ok, out.strip() in ("activating", "active", "deactivating")
 
 
 UU_ENTRY = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),\d+ (ERROR|WARNING) (.*)$", re.M)
@@ -689,6 +717,7 @@ def look_unattended(st):
             log(f"first look: {len(pk)} packages noted, to tell what changes from now on")
         util.write_json(packages_path(), {k: sorted(v) for k, v in pk.items()})
     ran, ok, running = unattended_run()
+    unread, ran = ran is None, ran or 0
     # it succeeded when apt's job touched the stamp that day (a second start the same day skips it)
     failed = bool(ran) and not running and datetime.date.fromtimestamp(ok) < datetime.date.fromtimestamp(ran)
     error = ""
@@ -696,12 +725,18 @@ def look_unattended(st):
         error = unattended_errors(ran)[:240] or (f"nothing in its log ({UU_LOG}): apt's daily job may have "
                                                   "stopped before running it (sudo apt-get check)")
     st["apt"] = {"at": int(time.time()), "rc": 1 if failed else 0, "changed": sorted(changed), "error": error,
-                 "ran": ran, "ok": ok, **({"running": True} if running else {})}
-    when = f"{datetime.datetime.fromtimestamp(ran):%d %b %H:%M}" if ran else "never"
+                 "ran": ran, "ok": ok, **({"running": True} if running else {}), **({"unread": True} if unread else {})}
+    when = (f"{datetime.datetime.fromtimestamp(ran):%d %b %H:%M}" if ran
+            else f"unknown ({UU_TIMER}'s LastTriggerUSec can't be read with busctl)" if unread else "never")
     log(f"unattended-upgrades: last run {when}" + (", running now" if running else ": FAILED" if failed else "")
         + f"; {len(changed)} packages changed since the night before" + (f": {error}" if error else ""))
-    if failed and not (prev.get("rc") and prev.get("ran") == ran):
+    # the start whose failure was told this night (kept past a night it couldn't be read; older state: rc, ran)
+    told = prev.get("told", prev.get("ran") if prev.get("rc") else 0)
+    if failed and told != ran:
         util.notify("warn", "upgrade.apt", f"unattended-upgrades failed ({when}): {error}")
+        told = ran
+    if told:
+        st["apt"]["told"] = told
 
 
 def dpkg_audit():
@@ -1031,6 +1066,9 @@ def verdict_apt_run(cfg, st):
     if a.get("rc"):
         return 2, (f"fail: unattended-upgrades failed {datetime.datetime.fromtimestamp(a['ran']):%d %b %H:%M}: "
                    f"{a.get('error', '')}")
+    if a.get("unread"):
+        return 1, (f"warn: can't tell when apt's daily upgrade last ran ({UU_TIMER}'s LastTriggerUSec can't be read "
+                   "with busctl), so a failed night would go untold")
     if a.get("ran") and time.time() - a["ran"] > 2 * 86400:
         return 1, (f"warn: apt's daily upgrade last ran {datetime.datetime.fromtimestamp(a['ran']):%d %b %H:%M}: "
                    f"is {UU_TIMER} running?")
@@ -1102,9 +1140,8 @@ def verdict_dnf(cfg, st):
 
 def timer_next(unit):
     """When the timer next starts its service, or None."""
-    rc, out, _ = util.run("systemctl", "show", unit, "-P", "NextElapseUSecRealtime", "--timestamp=unix")
-    m = re.fullmatch(r"@(\d+)", out.strip()) if rc == 0 else None
-    return datetime.datetime.fromtimestamp(int(m.group(1))) if m else None
+    at = timer_time(unit, "NextElapseUSecRealtime")
+    return datetime.datetime.fromtimestamp(at) if at else None
 
 
 def do_status(cfg):

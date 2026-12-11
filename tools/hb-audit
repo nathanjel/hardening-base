@@ -255,7 +255,7 @@ def upgrade_facts(start, end):
     if isinstance(dnf, dict) and start <= dnf.get("at", 0) < end:
         ch = dnf.get("changed") or []
         out.append({"ts": dnf["at"], "what": "upgrade", "rc": dnf.get("rc"), "changed": len(ch) if isinstance(ch, list) else ch,
-                    "error": dnf.get("error") or ""})
+                    "error": dnf.get("error") or "", **({"unread": True} if dnf.get("unread") else {})})
     rb = st.get("reboot") if isinstance(st, dict) else None
     if isinstance(rb, dict) and start <= rb.get("rebooted_at", 0) < end:
         out.append({"ts": rb["rebooted_at"], "what": "reboot", "from_kernel": rb.get("from_kernel", ""),
@@ -612,7 +612,9 @@ def compose(cfg, month, sealed_prev=None):
 
     # patching
     out += [heading(cfg, "patching"), ""]
-    nights = [[dt(u["ts"], "%d %b %H:%M"), "ok" if u.get("rc") in (0, None) and not u.get("error") else f"FAILED: {u.get('error', '')}"[:120],
+    nights = [[dt(u["ts"], "%d %b %H:%M"),
+               f"FAILED: {u.get('error', '')}"[:120] if u.get("rc") not in (0, None) or u.get("error")
+               else "unknown: when apt's daily upgrade ran couldn't be read" if u.get("unread") else "ok",
                u.get("changed", "?")] for u in ups]
     out += table(["Night", "Result", "Packages changed"], nights) or ["No upgrade recorded."]
     if reboots or boots:
