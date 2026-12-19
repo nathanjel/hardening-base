@@ -88,14 +88,19 @@ def upgrade_line(now):
         tonight = r.get("rebooted_at", 0) >= d["at"]
     happened = (r.get("rebooted_at") and not r.get("failed")
                 and not util.in_this_boot(r["rebooted_at"], r.get("from_boot")))
-    if tonight and happened and now - r["rebooted_at"] < 30 * 3600:
-        parts.append(f"rebooted {datetime.datetime.fromtimestamp(r['rebooted_at']):%H:%M} "
+    # one that came after the last digest, hours after the upgrade (hb waited for coding agents), is
+    # told by the next, with its day
+    late = r.get("rebooted_at", 0) > util.read_json(os.path.join(ddir(), "latest.json"), {}).get("ts", now)
+    if (tonight or late) and happened and now - r["rebooted_at"] < 30 * 3600:
+        parts.append(f"rebooted {datetime.datetime.fromtimestamp(r['rebooted_at']):{'%H:%M' if tonight else '%d %b %H:%M'}} "
                      f"{kernel_change(r.get('from_kernel'), os.uname().release)}")
     if r.get("needed_since") and util.in_this_boot(r["needed_since"], r.get("needed_boot")):   # no boot since
         # (beside a reboot made tonight too: a kernel installed after it waits for another)
         days = (now - r["needed_since"]) / 86400
         parts.append(f"reboot waiting{f' {days:.0f} days' if days >= 1 else ''}" +
                      (f" (busy: {r['busy']})" if r.get("busy") else ""))
+        if r.get("agents"):
+            notes.append("The reboot waits for a coding agent hb can't tell: " + "; ".join(r["agents"][:3]) + " (hb upgrade agents)")
         if days >= 7:
             notes.append(f"A REBOOT HAS WAITED {days:.0f} DAYS: {r.get('why', '')}. "
                          "Free the box (or run sudo hb upgrade now) so it can happen.")

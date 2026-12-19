@@ -7,10 +7,14 @@ process of its own, with the user's uid, gid and groups, and hands it this file'
 may not be able to read hb's folder). Hence only the standard library here, and no imports from
 hbkit. Everything read has a limit in bytes, everything asked a limit in time.
 
-child(job) gets the processes hbkit.agents found in /proc and prints the sessions as JSON. Nothing
-here writes to a session: it only looks.
+child(job) gets the processes hbkit.agents found in /proc and prints the sessions as JSON. Looking
+changes nothing and wakes nobody. With a text in the job it also sends that to the sessions it
+names, each by the route the look found (tell()); whether it was read shows in the session's own
+record at a later look (heard()). Keys are pressed only where the look says what they will do: Esc
+at a question, a text into an input line that is empty.
 """
 import base64
+import datetime
 import glob
 import json
 import os
@@ -31,6 +35,7 @@ ASK_SECONDS = 8             # a program, a socket
 MULTIPLEXERS = ("tmux", "screen", "herdr", "zellij", "dtach", "abduco")
 # the variable each agent puts in the environment of the commands it runs: which session's they are
 JOB_ID = {"claude": "CLAUDE_CODE_SESSION_ID", "codex": "CODEX_THREAD_ID", "agy": "ANTIGRAVITY_CONVERSATION_ID"}
+NOTICE = "[hb notice "       # how every text of hb's to a session begins; its ID follows
 TURN_BEGAN, TURN_ENDED = ("task_started", "turn_started"), ("task_complete", "turn_complete", "turn_aborted")
 
 
@@ -236,10 +241,9 @@ def claude_inbound(p, home, s):
         next((a.split("=", 1)[1] for a in argv if a.startswith("--permission-mode=")), None)
     skips = asked == "bypassPermissions" or any(a in ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions") for a in argv)
     mode = None
-    sid = s.get("sid")
-    if isinstance(sid, str) and re.fullmatch(r"[0-9A-Za-z-]+", sid):
-        for path in glob.glob(os.path.join(glob.escape(home), "projects", "*", sid + ".jsonl")):
-            mode = next((r["permissionMode"] for r in rows_backwards(path) if r.get("permissionMode")), None)
+    log = claude_log(home, s.get("sid"))
+    if log:
+        mode = next((r["permissionMode"] for r in rows_backwards(log) if r.get("permissionMode")), None)
     if mode is None:                                       # nothing said yet: how it was started
         mode = "bypassPermissions" if "--dangerously-skip-permissions" in argv or \
             asked == "bypassPermissions" else "default"
@@ -250,6 +254,24 @@ def claude_inbound(p, home, s):
 
 
 # --- Codex ------------------------------------------------------------------------------------
+
+class Refused(OSError):
+    """Codex's service understood and said no."""
+
+
+class Untold(Exception):
+    """A session that wasn't sent the text, and why."""
+
+
+def until(fine, seconds, step=0.25):
+    """Wait until fine() says so, at most that long; whether it did."""
+    deadline = time.monotonic() + seconds
+    while not fine():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(step)
+    return True
+
 
 class CodexService:
     """A connection to the app-server a user's plain `codex` runs its sessions in: JSON over a
@@ -339,7 +361,7 @@ class CodexService:
                 raise OSError("it doesn't speak the protocol hb knows") from None
             if isinstance(d, dict) and d.get("id") == self.n and "method" not in d:
                 if not isinstance(d.get("result"), dict):
-                    raise OSError(f"{method}: refused")
+                    raise Refused(f"{method}: refused")
                 return d["result"]
 
     def sessions(self):
@@ -358,11 +380,42 @@ class CodexService:
                 if state == "working" and any(str(f).startswith("waitingOn") for f in flags):
                     state = "waiting"
                 if state:
-                    out.append({"state": state, "sid": tid, "cwd": t.get("cwd"), "name": t.get("name")})
+                    out.append({"state": state, "sid": tid, "cwd": t.get("cwd"), "name": t.get("name"), "record": t.get("path")})
             cursor = r.get("nextCursor")
             if not cursor:
                 break
         return out
+
+
+    def state(self, tid):
+        """(status type, whether it waits at a question) of one thread now."""
+        t = self.call("thread/read", {"threadId": tid}).get("thread")
+        st = t.get("status") if isinstance(t, dict) and isinstance(t.get("status"), dict) else {}
+        return st.get("type"), any(str(f).startswith("waitingOn") for f in st.get("activeFlags") or [])
+
+    def tell(self, tid, record, text, cancel):
+        """A text for a thread: into the turn it is in, else as a new one. At a question its turn is
+        ended first (cancel), or it isn't told."""
+        given = [{"type": "text", "text": text}]
+        for _ in range(3):
+            kind, asks = self.state(tid)
+            if kind != "active":
+                self.call("turn/start", {"threadId": tid, "input": given})
+                return
+            turn = open_turn(record)
+            if not turn:
+                raise Untold("its turn can't be found in its record")
+            if asks and not cancel:
+                raise Untold("it waits at a question")
+            try:
+                if not asks:
+                    self.call("turn/steer", {"threadId": tid, "expectedTurnId": turn, "input": given})
+                    return
+                self.call("turn/interrupt", {"threadId": tid, "turnId": turn})
+            except Refused:
+                pass                                       # that turn ended meanwhile: look again
+            until(lambda: self.state(tid)[0] != "active", 10 if asks else 1)
+        raise Untold("it didn't take the message")
 
 
 def codex_socket(env):
@@ -402,6 +455,18 @@ def rollout_state(path):
     return ("working" if os.path.getsize(path) > TAIL_MAX else "idle"), meta
 
 
+def open_turn(path):
+    """The ID of the turn a rollout file is in, or None."""
+    for row in rows_backwards(path) if isinstance(path, str) else ():
+        payload = row.get("payload")
+        if row.get("type") == "event_msg" and isinstance(payload, dict):
+            if payload.get("type") in TURN_ENDED:
+                return None
+            if payload.get("type") in TURN_BEGAN:
+                return payload.get("turn_id")
+    return None
+
+
 def codex_own(p):
     """The session a Codex process runs itself, or None: nothing started in it yet. With helpers of its
     own (threads another one started), it works when any of them does."""
@@ -411,30 +476,36 @@ def codex_own(p):
         if st != "idle" and state != "working":
             state = st
         if main is None or (main[1].get("parent") and not isinstance(meta.get("source"), dict)):
-            main = (tid, {"parent": isinstance(meta.get("source"), dict), **meta})
+            main = (tid, {"parent": isinstance(meta.get("source"), dict), **meta, "record": rollout})
     if not main:
         return None
-    return {"state": state, "sid": main[0], "cwd": main[1].get("cwd"), "batch": main[1].get("source") == "exec"}
+    return {"state": state, "sid": main[0], "cwd": main[1].get("cwd"), "batch": main[1].get("source") == "exec",
+            "record": main[1]["record"]}
 
 
 # --- where a session is: herdr, tmux ---------------------------------------------------------
 
-def herdr_panes(server):
-    """{shell pid or foreground pid: {"pane", "foreground", "agent"}} of one herdr server, or None
-    when it doesn't answer."""
+def herdr(server, *words, raw=False):
+    """What a herdr server answers to a command: the result it gives, or None (raw: its words, bytes)."""
     path = next((s for s in listening(server["pid"]) if os.path.basename(s) == "herdr.sock"), None)
     exe = program(server, "herdr", "~/.local/bin/herdr")
     if not path or not exe:
         return None
-    env = {**os.environ, "HERDR_SOCKET_PATH": path}
+    rc, out = run_limited([exe, *words], ASK_SECONDS, env={**os.environ, "HERDR_SOCKET_PATH": path})
+    if raw:
+        return out if rc == 0 else None
+    try:
+        d = json.loads(out).get("result") if rc == 0 else None
+    except (ValueError, AttributeError):
+        return None
+    return d if isinstance(d, dict) else None
 
+
+def herdr_panes(server):
+    """{shell pid or foreground pid: {"pane", "foreground", "agent"}} of one herdr server, or None
+    when it doesn't answer."""
     def ask(*words):
-        rc, out = run_limited([exe, *words], ASK_SECONDS, env=env)
-        try:
-            d = json.loads(out).get("result") if rc == 0 else None
-        except (ValueError, AttributeError):
-            return None
-        return d if isinstance(d, dict) else None
+        return herdr(server, *words)
 
     panes, agents = ask("pane", "list"), ask("agent", "list")
     if panes is None or agents is None:
@@ -455,17 +526,21 @@ def herdr_panes(server):
     return found
 
 
-def tmux_panes(server):
-    """{terminal: "session:window.pane"} of one tmux server, or None when it doesn't answer."""
+def tmux(server, *words):
+    """What a tmux server answers to a command, as text, or None."""
     path = next(iter(listening(server["pid"])), None)
     exe = program(server, "tmux", "/usr/bin/tmux")
-    if not path or not exe:
+    rc, out = run_limited([exe, "-S", path, *words], ASK_SECONDS) if path and exe else (None, b"")
+    return out.decode(errors="replace") if rc == 0 else None
+
+
+def tmux_panes(server):
+    """{terminal: ("session:window.pane", tmux's own ID for it)} of one tmux server, or None when it
+    doesn't answer."""
+    out = tmux(server, "list-panes", "-a", "-F", "#{pane_tty} #{pane_id} #{session_name}:#{window_index}.#{pane_index}")
+    if out is None:
         return None
-    rc, out = run_limited([exe, "-S", path, "list-panes", "-a", "-F",
-                           "#{pane_tty} #{session_name}:#{window_index}.#{pane_index}"], ASK_SECONDS)
-    if rc != 0:
-        return None
-    return dict(line.split(" ", 1) for line in out.decode(errors="replace").splitlines() if " " in line)
+    return {f[0]: (f[2], f[1]) for f in (line.split(" ", 2) for line in out.splitlines()) if len(f) == 3}
 
 
 def program(p, name, usual):
@@ -566,10 +641,10 @@ def route(s, p):
     return "Esc at its question, then typed in herdr" if state == "waiting" else "typed in herdr", None
 
 
-def look(job):
-    """The sessions of this user: dicts with kind, pid, state (working, waiting, idle, unknown), and
-    what is known of sid, name, cwd, place, pane, jobs; route (how hb could tell it) or noway (why
-    not)."""
+def find(job):
+    """[(process, session)] of this user. A session is a dict: kind, pid, state (working, waiting, idle,
+    unknown), what is known of sid, name, cwd, place, pane, jobs, and route (how hb could tell it) or
+    noway (why not); for tell(), also where its record is and which server has its pane."""
     table = {p["pid"]: p for p in job["table"]}
     envs = {pid: environ(pid) for pid, p in table.items() if "argv" in p}       # this user's own
     sessions, windows, services = [], [], set()
@@ -601,6 +676,7 @@ def look(job):
                 continue
             if s["state"] != "unknown":
                 s["closed"] = claude_inbound(p, home, s)
+                s["home"], s["record"] = home, claude_log(home, s["sid"])
             sessions.append((p, {"kind": kind, **s}))
         elif kind == "codex":
             own = codex_own(p)
@@ -609,13 +685,15 @@ def look(job):
             else:
                 windows.append((p, codex_socket(envs[pid])))
         else:
-            conv = next((m.group(1) for m in (re.search(r"/presence/([0-9a-f-]+)\.lock$", f) for f in open_files(pid)) if m), None)
+            lock = next((m for m in (re.fullmatch(r"(/.*)/presence/([0-9a-f-]+)\.lock", f) for f in open_files(pid)) if m), None)
+            conv = lock and lock.group(2)
             batch = any(a in ("-p", "--print", "--prompt") or a.startswith(("--print=", "--prompt=")) for a in p["argv"][1:])
-            sessions.append((p, {"kind": kind, "state": "working" if batch else "unknown", "sid": conv, "batch": batch}))
+            sessions.append((p, {"kind": kind, "state": "working" if batch else "unknown", "sid": conv, "batch": batch,
+                                 "record": lock and f"{lock.group(1)}/brain/{conv}/.system_generated/logs/transcript.jsonl"}))
     for p, path in windows:                                # a plain codex: only a window on the service's
         if path not in services:                           # sessions, or one before its first
             sessions.append((p, {"kind": "codex", "state": "idle"}))
-    asked, out = {}, []
+    asked = {}
     for p, s in sessions:
         s["pid"] = p["pid"]
         s["cwd"] = s.get("cwd") or p.get("cwd")
@@ -630,11 +708,11 @@ def look(job):
         elif holder and s.get("place") in ("herdr", "tmux"):
             if holder["pid"] not in asked:
                 asked[holder["pid"]] = herdr_panes(holder) if s["place"] == "herdr" else tmux_panes(holder)
-            panes = asked[holder["pid"]]
+            panes, s["server"] = asked[holder["pid"]], holder
             if panes is None:
                 s["foreground"] = False                    # it doesn't answer: no keys through it
             elif s["place"] == "tmux":
-                s["pane"] = panes.get(p.get("tty"))
+                s["pane"], s["target"] = panes.get(p.get("tty")) or (None, None)
                 s["foreground"] = s["foreground"] and bool(s["pane"])
             else:
                 here = panes.get(p["pid"]) or next((panes[q["pid"]] for q in chain if q["pid"] in panes), None) or {}
@@ -649,11 +727,242 @@ def look(job):
         s["route"], s["noway"] = (None, s["why"]) if s.get("lost") else route(s, p)
         if s.get("editor") and s.get("sid"):
             s["route"], s["noway"] = None, "it runs in an editor, where hb can't reach it"
+    return sessions
+
+
+def look(job):
+    """This user's sessions as hbkit.agents gets them; with a notice in the job (its ID, and since when
+    it can have been read), told says whether the session's own record shows it, and prompted when a
+    person last wrote to it."""
+    out = []
+    for _, s in find(job):
+        if job.get("notice"):
+            s["told"], s["prompted"] = heard(s, job["notice"], job["since"])
         out.append({k: s.get(k) for k in ("kind", "pid", "state", "sid", "name", "cwd", "place", "pane", "tty", "service",
-                                          "jobs", "route", "noway")})
+                                          "jobs", "route", "noway", "told", "prompted")})
+    return out
+
+
+# --- what was read, by the session's own record ----------------------------------------------
+
+def claude_log(home, sid):
+    if not isinstance(sid, str) or not re.fullmatch(r"[0-9A-Za-z-]+", sid):
+        return None
+    return next(iter(glob.glob(os.path.join(glob.escape(home), "projects", "*", sid + ".jsonl"))), None)
+
+
+def words(content):
+    """The text of a message: a string, or the text blocks of a list (a tool's output is none)."""
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+    return content if isinstance(content, str) else ""
+
+
+def row_message(kind, row):
+    """(text, whether it came as a person's: the caller knows hb's own by its words) of a record's row
+    that brought a session a message it has read, else None. One that only waits in a queue is none yet."""
+    if kind == "claude":
+        a = row.get("attachment") if row.get("type") == "attachment" else None
+        if isinstance(a, dict) and a.get("type") == "queued_command":
+            text, origin = words(a.get("prompt")), a.get("origin")
+        elif row.get("type") == "user" and isinstance(row.get("message"), dict):
+            text, origin = words(row["message"].get("content")), row.get("origin")
+        else:
+            return None
+        return (text, isinstance(origin, dict) and origin.get("kind") == "human") if text else None
+    if kind == "codex":
+        p = row.get("payload")
+        item = p.get("item") if row.get("type") == "event_msg" and isinstance(p, dict) and p.get("type") == "item_completed" else None
+        if not isinstance(item, dict) or item.get("type") != "UserMessage":
+            return None
+        text = words(item.get("content"))
+    elif row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
+        text = words(row.get("content"))
+    else:
+        return None
+    return text, True
+
+
+def row_time(row):
+    try:
+        return datetime.datetime.fromisoformat(row.get("timestamp") or row.get("created_at")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def heard(s, notice, since):
+    """(whether the session has read the notice with that ID, when a person last wrote to it, or 0), from
+    its own record, back to the time since."""
+    told, prompted, record = False, 0, s.get("record")
+    for row in rows_backwards(record) if isinstance(record, str) else ():
+        at = row_time(row)
+        if at is not None and at < since - 60:             # a row can carry the time its message was sent
+            break
+        got = row_message(s["kind"], row)
+        if got:
+            told = told or notice in got[0]
+            if got[1] and NOTICE not in got[0]:
+                prompted = max(prompted, at or 0)
+    return told, int(prompted)
+
+
+# --- telling ----------------------------------------------------------------------------------
+
+def input_line(screen):
+    """Whether the input line at the bottom of a Codex or agy screen (with its colours) is empty: True,
+    False (someone's draft is in it), or None when there is no such line. The hint in an empty one is
+    dim or coloured, what a person types is neither."""
+    lines = [line.rstrip() for line in screen.replace("\r", "").split("\n")]
+    plain = [re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line) for line in lines]
+    for i in range(len(lines) - 1, 0, -1):
+        if not re.match(r"[›>](\s|$)", plain[i]) or not re.fullmatch(r"\s*─{8,}\s*", plain[i - 1]):
+            continue
+        after = re.split(r"[›>]", lines[i], maxsplit=1)[1]
+        styled = False
+        for code, char in re.findall(r"\x1b\[([0-9;]*)m|(\S)", after):
+            if char:
+                return styled
+            styled = code not in ("", "0")
+        below = next((t for t in plain[i + 1:] if t.strip()), "")       # nothing on it: a draft's first line may
+        return bool(re.fullmatch(r"\s*─{8,}\s*", below)) or None        # be empty, so its frame must follow
+    return None
+
+
+class Keys:
+    """Pressing keys in a session's pane, and the time of the last input of its terminal before the first
+    and after the last one: hb's own keys must not pass for a person's. Where a person typed within the
+    last quiet seconds, no key is pressed: own has, by terminal, the last input of a person and of hb."""
+
+    def __init__(self, s, quiet, own):
+        self.s, self.pressed, self.quiet, self.last = s, False, quiet, 0
+        self.before, self.own = self.at(), own.get(s.get("tty")) or {"person": 0, "own": 0}
+
+    def alone(self):
+        """Untold when somebody may be typing there now."""
+        at = self.at()
+        if self.pressed:                                   # between two of hb's keys: anything later than the first
+            recent = self.quiet and at > self.last
+        else:
+            recent = (self.own["person"] if at <= self.own["own"] else at) >= time.time() - self.quiet
+        if recent:
+            raise Untold("someone typed in its terminal a short while ago")
+
+    def read(self):
+        """Once the program has read hb's keys: their time is the terminal's last input now."""
+        time.sleep(0.5)
+        self.last = self.at()
+
+    def at(self):
+        try:
+            return int(os.stat(self.s.get("tty")).st_atime)            # none: Codex's service
+        except (OSError, TypeError):
+            return 0
+
+    def times(self):
+        """What hb's keys did to the terminal's input time, {} without any. Not its time now: when a person's
+        key stopped hb, that one is theirs."""
+        return {"before": self.before, "after": self.last} if self.pressed else {}
+
+    def press(self, key):
+        self.alone()
+        s, self.pressed = self.s, True
+        if s["place"] == "herdr":
+            fine = herdr(s["server"], "pane", "send-keys", s["pane"], {"Escape": "esc", "M-m": "alt+m"}[key], raw=True) is not None
+        else:
+            fine = tmux(s["server"], "send-keys", "-t", s["target"], key) is not None
+        if not fine:
+            raise Untold(f"{s['place']} didn't take a key for it")
+        self.read()
+
+    def state(self):
+        """herdr's word for the agent in the pane now."""
+        agents = (herdr(self.s["server"], "agent", "list") or {}).get("agents") or []
+        return next((a.get("agent_status") for a in agents if isinstance(a, dict) and a.get("pane_id") == self.s["pane"]), None)
+
+    def type(self, text):
+        """Type a text and send it, only into an empty input line."""
+        s = self.s
+        screen = herdr(s["server"], "pane", "read", s["pane"], "--source", "visible", "--format", "ansi", raw=True)
+        empty = input_line((screen or b"").decode(errors="replace"))
+        if not empty:
+            raise Untold("its input line has a draft in it" if empty is False else "hb can't see its input line")
+        works = self.state() == "working"
+        self.alone()                                       # last thing: the questions to herdr took a moment
+        self.pressed = True
+        if herdr(s["server"], "agent", "prompt", s["pane"], text) is None:
+            raise Untold("herdr didn't take the message for it")
+        self.read()
+        if s["kind"] == "agy" and works:                   # else it waits for the turn's end
+            self.press("M-m")
+
+
+def claude_send(path, text):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as k:
+        k.settimeout(ASK_SECONDS)
+        k.connect(path)
+        k.sendall(json.dumps({"type": "user", "message": {"role": "user", "content": text}}).encode() + b"\n")
+
+
+def send(p, s, text, cancel, env, keys):
+    """Send one session the text, by its route; Untold when that can't be done. cancel: its open question
+    may be cancelled for it."""
+    asks = s["state"] == "waiting"
+    if s["kind"] == "claude":
+        if s["noway"] and (cancel or not asks or s.get("closed")):
+            raise Untold(s["noway"])
+        if asks and cancel:
+            keys.press("Escape")
+            if not until(lambda: claude_state(p, s["home"])[0]["state"] != "waiting", 5):
+                raise Untold("its question stayed open")
+        claude_send(s["inbox"], text)                      # at a question it is read after the answer
+    elif s["noway"]:
+        raise Untold(s["noway"])
+    elif s.get("service"):
+        service = CodexService(codex_socket(env), 30)
+        try:
+            service.tell(s["sid"], s["record"], text, cancel)
+        finally:
+            service.close()
+    elif s["kind"] == "codex" and s["state"] == "idle":
+        exe = program(p, "codex", "~/.local/bin/codex")
+        own = {**os.environ, **{k: env[k] for k in ("CODEX_HOME",) if k in env}}
+        if not exe or run_limited([exe, "queue", "--thread", s["sid"], "--message", text], 20, env=own)[0] != 0:
+            raise Untold("codex queue didn't take it")
+    else:
+        if asks and not cancel:
+            raise Untold("it waits at a question")
+        if asks:
+            keys.press("Escape")
+            if not until(lambda: keys.state() != "blocked", 5):
+                raise Untold("its question stayed open")
+        keys.type(text)
+
+
+def key(s):
+    """What names a session from one look to the next: its process, or its thread in Codex's service."""
+    return f"codex:{s['sid']}" if s.get("service") else f"{s['kind']}:{s['pid']}"
+
+
+def tell(job):
+    """Send job["text"] to the sessions job["to"] names (key()), each as it stands now. {key: {"sent",
+    "why", and the terminal's input times when keys were pressed}}."""
+    out = {}
+    for p, s in find(job):
+        if key(s) not in job["to"]:
+            continue
+        keys, got = Keys(s, job["quiet"], job["own"]), {"sent": False}
+        try:
+            if not s["route"] or s.get("sid") or s["kind"] != "codex":          # else: nothing in it to tell
+                send(p, s, job["text"], job["cancel"], environ(p["pid"]), keys)
+            got["sent"] = True
+        except Untold as e:
+            got["why"] = str(e)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            got["why"] = f"it couldn't be reached: {str(e)[:120] or type(e).__name__}"
+        out[key(s)] = {**got, **keys.times()}
     return out
 
 
 def child(job):
-    """What hbkit.agents runs as the user: the sessions, as JSON on stdout."""
-    json.dump({"sessions": look(job)}, sys.stdout)
+    """What hbkit.agents runs as the user: what it found or did, as JSON on stdout."""
+    json.dump({"told": tell(job)} if "text" in job else {"sessions": look(job)}, sys.stdout)

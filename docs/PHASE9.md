@@ -23,7 +23,7 @@ only root can write, or it acts as that user.**
 | Writing files | every tool (`util.write_atomic`) | temporary files are new and randomly named; permissions are set on the open file |
 | Public window | `hb webshell` | the window's end moves from the daemon's folder to `/run/hb-webshell-public`, root's. The daemon only reads it, and a reboot clears it |
 | Cleanup | `hb clean` | projects and caches are handled as the owner the plan saw, deletions included. A folder swapped after the plan is left alone and reported |
-| Busy check | `busy.d/tmux` | each tmux server is asked by a client running as the owner of its socket, with a bare environment |
+| Busy checks | `busy.d/terminals`, `busy.d/agents` | terminals are read from `/proc` alone; a coding agent's files, sockets and programs are looked at by a process running as its user, with a bare environment |
 | Break-glass kit | `hb breakglass kit` | the folder stays root's until the kit is complete, then it is handed over, without following links |
 | Getting files back | `hb restore get` | the default folder is new and randomly named: `/var/tmp/hb-restore-<now>-<random>` |
 

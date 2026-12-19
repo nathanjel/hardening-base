@@ -127,13 +127,6 @@ class TwoUsersTest(unittest.TestCase):
     def test_clean_caches(self):
         self.inner("clean_caches")
 
-    @unittest.skipUnless(shutil.which("tmux"), "no tmux")
-    def test_busy_tmux_still_sees_a_users_panes(self):
-        self.inner("tmux_real")
-
-    def test_busy_tmux_asks_as_the_socket_owner(self):
-        self.inner("tmux_owner")
-
     def test_agent_sessions_are_looked_at_as_their_user(self):
         self.inner("agents")
 
@@ -312,47 +305,6 @@ def case_clean_caches():
     assert clean.apply(actions, yes=True)[0] == []
     assert not os.path.exists(f"{home}/.cache/old")
     assert_untouched(f"{home}/.cache/mixed/roots/f")
-
-
-def run_busy_tmux(**env):
-    return subprocess.run([os.path.join(REPO, "busy.d", "tmux")], capture_output=True, text=True, timeout=30,
-                          env={**os.environ, "HB_TMUX_DIR": f"{TMP}/tm", **env})
-
-
-def case_tmux_real():
-    d = f"{TMP}/tm/tmux-u"
-    os.makedirs(f"{TMP}/tm")
-    user_dir(d)
-    user_dir(f"{TMP}/nh")
-    sock = f"{d}/default"
-    as_user(f"tmux -S {sock} -f /dev/null new-session -d -s web sleep 60")
-    try:
-        p = run_busy_tmux()
-        assert (p.returncode, p.stdout.strip()) == (1, "tmux session web runs sleep"), (p.returncode, p.stdout, p.stderr)
-    finally:
-        as_user(f"tmux -S {sock} kill-server || true")
-
-
-def case_tmux_owner():
-    """Who runs the client, with a stand-in for tmux that records it."""
-    shim, log = f"{TMP}/shim", f"{TMP}/shim.log"
-    os.mkdir(shim)
-    root_file(f"{shim}/tmux", f'#!/bin/sh\necho "$(id -u) $(id -G) $2 ${{LEAK:-clean}}" >> {log}\n', 0o755)
-    root_file(log, "", 0o666)
-    os.makedirs(f"{TMP}/tm/tmux-r")
-    user_dir(f"{TMP}/tm/tmux-u")
-    for path, owner in ((f"{TMP}/tm/tmux-r/default", 0), (f"{TMP}/tm/tmux-u/default", ME)):
-        s = socket.socket(socket.AF_UNIX)
-        s.bind(path)
-        s.close()
-        os.lchown(path, owner, 0 if owner == 0 else GID)
-    os.chmod(f"{TMP}/tm/tmux-r", 0o755)
-    as_user(f"ln -s {TMP}/tm/tmux-r/default {TMP}/tm/tmux-u/link")   # a link isn't a socket of the user's
-    p = run_busy_tmux(PATH=f"{shim}:{os.environ['PATH']}", LEAK="leaked")
-    assert p.returncode == 0, p.stderr
-    with open(log) as f:
-        lines = f.read().splitlines()
-    assert lines == [f"0 0 {TMP}/tm/tmux-r/default clean", f"{ME} {GID} {TMP}/tm/tmux-u/default clean"], lines
 
 
 def case_agents():

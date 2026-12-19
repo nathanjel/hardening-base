@@ -191,7 +191,9 @@ What a night does depends on the distribution:
   and idle. `bug_fixes = true` takes the release's bug fixes too, not only security updates.
 
 "Busy" means any `busy.d` check says so: typing in a terminal within `busy.idle_minutes`, high
-load, a build, a tmux pane running more than a shell, a call, a backup, `hb upgrade hold`.
+load, a build, a tmux, screen or herdr pane running more than a shell, a call, a backup, `hb upgrade hold`.
+Coding agents (Claude Code, Codex, agy) are told before a reboot and get time to finish
+(`upgrade.agent_grace`; [PHASE6](PHASE6.md) has the details).
 
 ```sh
 sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply

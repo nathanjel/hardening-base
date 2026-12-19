@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
-# Busy while Asterisk has calls up. Not busy when there is no Asterisk container.
+# Busy while Asterisk has calls up, and when that can't be told: a question that fails is no answer.
+# Not busy when the container isn't there or doesn't run; nor, when docker doesn't answer (stopped on
+# purpose, say), if no Asterisk runs on the box at all.
 # Container name: health.asterisk_container in hb.toml.
 c="$("${HB_ROOT:?}/tools/hb-config" get health.asterisk_container 2>/dev/null)"
-[ -n "$c" ] && docker inspect "$c" >/dev/null 2>&1 || exit 0
-n="$(docker exec "$c" asterisk -rx 'core show channels count' 2>/dev/null | awk '/active call/ {print $1}')"
-[ "${n:-0}" -eq 0 ] && exit 0
+[ -n "$c" ] && command -v docker >/dev/null || exit 0
+running="$(LC_ALL=C timeout 20 docker inspect -f '{{.State.Running}}' "$c" 2>&1)" || {
+  shopt -s nocasematch
+  [[ $running == *"no such object"* ]] && exit 0
+  pgrep -x asterisk >/dev/null; [ $? -eq 1 ] && exit 0
+  echo "can't tell whether $c has calls: docker doesn't answer"
+  exit 1
+}
+[ "$running" = true ] || exit 0
+n="$(timeout 20 docker exec "$c" asterisk -rx 'core show channels count' 2>/dev/null | awk '/active call/ {print $1; exit}')"
+[[ $n =~ ^[0-9]+$ ]] || { echo "can't tell whether $c has calls: Asterisk doesn't answer"; exit 1; }
+[ "$n" -eq 0 ] && exit 0
 echo "$n active call(s) in $c"
 exit 1

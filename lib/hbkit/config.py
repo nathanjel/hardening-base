@@ -232,6 +232,7 @@ DEFAULTS = {
         "after": [],
         "extra": [],            # [{repo, packages}]: these packages take every update from that repo too
         "reboot": "idle",
+        "agent_grace": 15,      # minutes a coding agent gets between the notice and the reboot
     },
     "busy": {
         "idle_minutes": 60,

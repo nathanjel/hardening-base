@@ -1,0 +1,16 @@
+#!/usr/bin/python3 -IB
+"""Busy while a coding agent works (Claude Code, Codex, agy, of any user), has commands running, or
+can't be asked what it is doing. One that waits for its user is not: hb upgrade tells those before a
+reboot. The sessions, and how hb finds them: hb upgrade agents, hbkit.agents."""
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
+import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
+from hbkit import agents, busy  # noqa: E402
+
+try:
+    found = agents.sessions()
+except agents.TooMuch as e:
+    busy.answer([{"why": f"can't tell which coding agents work: {e}"}])
+busy.answer([{"why": agents.doing(s), "pid": s["pid"], "sid": s["sid"]} for s in found if agents.unfinished(s)])

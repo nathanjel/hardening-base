@@ -401,6 +401,8 @@ reboot = "idle"               # "never": hb never reboots; the check and the dig
 snapshot_days = 3             # how long the pre-upgrade snapshots stay; 0: none (on a busy disk,
                               # where they'd hold days of deleted files: the backup is the way back)
 force_after_days = 0          # 0: never reboot while busy; N: reboot anyway once it has waited N days
+agent_grace = 15              # coding agents (Claude Code, Codex, agy) are told before a reboot; each gets at least
+                              # these minutes, and may finish: the reboot waits for them until window_end
 
 [busy]
 # What busy.d counts as "someone is working": hb upgrade waits, and so do disruptive hb k8s steps.

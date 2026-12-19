@@ -185,18 +185,29 @@ def notify(level, key, text):
     run(HB, "notify", "send", level, key, text, timeout=120)
 
 
-def busy():
-    """Why the box is busy now: the first line of each busy.d check that says so (empty: idle)."""
+def busy_by(skip=()):
+    """Every reason why the box is busy now, as dicts: check (the busy.d check that says so), why, and
+    what else the check knows of it (hbkit.busy). skip: checks not to ask."""
+    from . import busy as answers
     d = os.path.join(HB_ROOT, "busy.d")
     reasons = []
     for name in sorted(os.listdir(d)) if os.path.isdir(d) else []:
         path = os.path.join(d, name)
-        if name.startswith(".") or not os.access(path, os.X_OK):
+        if name.startswith(".") or name in skip or not os.access(path, os.X_OK):
             continue
-        rc, out, err = run(path, timeout=60, env=dict(os.environ, HB_ROOT=HB_ROOT))
+        rc, out, err = run(path, timeout=90, env=dict(os.environ, HB_ROOT=HB_ROOT, HB_BUSY="json"))
         if rc != 0:
-            reasons.append(((out.strip() or err.strip() or name).splitlines() or [name])[0])
+            reasons += [{**r, "check": name} for r in answers.parse(out) or answers.parse(err) or [{"why": name}]]
     return reasons
+
+
+def busy(skip=()):
+    """Why the box is busy now, in words: the first reason of each busy.d check that has one (empty:
+    idle)."""
+    first = {}
+    for r in busy_by(skip):
+        first.setdefault(r["check"], r["why"])
+    return list(first.values())
 
 
 def sudo_user():

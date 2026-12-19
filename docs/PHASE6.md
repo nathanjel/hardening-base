@@ -26,17 +26,40 @@ once a night.
 
 | Check | Busy when |
 |---|---|
-| `sessions` | someone typed in a terminal (SSH, console, a tmux pane) or the web shell within `busy.idle_minutes` |
-| `tmux` | any tmux pane runs something other than a shell: an agent, an editor, a job |
+| `sessions` | someone typed in a terminal (SSH, console, a tmux, screen or herdr pane) or the web shell within `busy.idle_minutes` |
+| `terminals` | a pane of tmux, screen or herdr runs something other than a shell at its prompt: an editor, a job, a script |
+| `agents` | a coding agent (Claude Code, Codex, agy) works, has commands running, or can't be asked |
 | `builds` | a process in `busy.processes` runs (make, cargo, pytest, dnf, ...), or an image build |
 | `load` | the 5-minute load average is at or above `busy.max_load` |
 | `jobs` | hb's backup, its maintenance or the cleanup is running |
 | `hold` | `hb upgrade hold 8h` is in effect |
-| `asterisk-calls` | a call is up |
+| `asterisk-calls` | a call is up, or Asterisk can't be asked |
 
-So leaving an editor or an agent open in tmux means no reboot that night. A
+So leaving an editor open in tmux means no reboot that night. A
 reboot that has waited 7 days shows in `hb check` and in capitals in the
 digest. With `upgrade.force_after_days` set, it then happens even when busy.
+
+**Coding agents** are told before a reboot. When one is due and nothing but
+agents keeps the box busy, hb tells every session of Claude Code, Codex and
+agy, idle ones too: a reboot comes, `/tmp` goes with it, finish or stop at a safe
+point. An open question is cancelled for that, never answered. Then hb waits:
+
+- The box reboots once every session has read the notice, had
+  `upgrade.agent_grace` (15 minutes) and finished, and nothing else is busy.
+- At the end of the window (06:57 for `window_end = "07:00"`) it reboots even
+  if an agent that was told still works. Who does is reminded 15 minutes before.
+- A person typing, a call, a backup or a job in a terminal still stops it then.
+  The agents hear that it is called off, and the next night tries again.
+- A session hb has no way to tell (agy outside herdr, Claude Code that skips
+  permission prompts without `"crossSessionInbound": "accept"` in its settings)
+  means no notice and no reboot. `hb check` names it from the first night.
+
+`hb upgrade agents` lists the sessions and how hb would tell each;
+`hb upgrade agents test PID` sends one a harmless message and says whether it
+was read. `hb upgrade hold 1h` calls off a reboot that is being waited for.
+`hb upgrade now` tells the agents too, and reboots when their time is over. hb
+saves nothing for them, and a session that was told stays stopped after the
+reboot until you resume it.
 
 **The digest** at 06:45 reads what's already collected (every check, last
 night's upgrade, the event log) and writes a page to `/var/lib/hb/digest/` and

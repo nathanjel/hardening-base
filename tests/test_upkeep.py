@@ -32,7 +32,8 @@ snapd     2.77.1    28254  latest/stable  canonical**  snapd
 def cfg(**over):
     u = copy.deepcopy(up.config.DEFAULTS["upgrade"])
     u.update({"enabled": True, "snaps": ["microk8s", "snapd"], "snapshot_days": 3}, **over)
-    return {"upgrade": u, "snapshot": {"dir": tempfile.mkdtemp(), "keep_days": 14}, "digest": {"reminders": []}}
+    return {"upgrade": u, "snapshot": {"dir": tempfile.mkdtemp(), "keep_days": 14}, "digest": {"reminders": []},
+            "busy": copy.deepcopy(up.config.DEFAULTS["busy"])}
 
 
 class Fake:
@@ -99,11 +100,13 @@ class UpgradeTest(unittest.TestCase):
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.fake, self.busy, self.notes, self.booted = Fake(), [], [], 0     # booted long before any wait
         self.boot = "boot-1"
-        for name, val in (("run", self.fake), ("busy", lambda: list(self.busy)), ("ask", lambda q: False),
+        for name, val in (("run", self.fake), ("busy", lambda skip=(): list(self.busy)), ("busy_by", lambda skip=(): [{"check": "x", "why": w} for w in self.busy]), ("ask", lambda q: False),
                           ("notify", lambda *a: self.notes.append(a)), ("boot_time", lambda: self.booted),
                           ("boot_id", lambda: self.boot)):
             self.addCleanup(setattr, up.util, name, getattr(up.util, name))
             setattr(up.util, name, val)
+        self.addCleanup(setattr, up.agents, "sessions", up.agents.sessions)      # a box without coding agents
+        up.agents.sessions = lambda uids=None, notice=None: []
         self.links = tempfile.mkdtemp()                       # where systemctl enable puts the timer's link
         self.addCleanup(shutil.rmtree, self.links, True)
         self.addCleanup(setattr, up, "TIMER_LINK", up.TIMER_LINK)
@@ -462,11 +465,13 @@ class DebianUpgradeTest(unittest.TestCase):
         temp_state(self)
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.fake, self.busy, self.notes = DebFake(), [], []
-        for name, val in (("run", self.fake), ("busy", lambda: list(self.busy)), ("ask", lambda q: False),
+        for name, val in (("run", self.fake), ("busy", lambda skip=(): list(self.busy)), ("busy_by", lambda skip=(): [{"check": "x", "why": w} for w in self.busy]), ("ask", lambda q: False),
                           ("notify", lambda *a: self.notes.append(a)), ("boot_time", lambda: 0),
                           ("boot_id", lambda: "boot-1")):
             self.addCleanup(setattr, up.util, name, getattr(up.util, name))
             setattr(up.util, name, val)
+        self.addCleanup(setattr, up.agents, "sessions", up.agents.sessions)      # a box without coding agents
+        up.agents.sessions = lambda uids=None, notice=None: []
         self.root = tempfile.mkdtemp()                        # stands in for /: /boot, /run
         self.addCleanup(shutil.rmtree, self.root, True)
         for name, val in (("family", lambda: up.distro.DEBIAN), ("ROOT", self.root)):
@@ -1325,26 +1330,6 @@ class BusyChecksTest(unittest.TestCase):
                 fh.write(f"{avg} 1/100 1234\n")
             self.assertEqual(self.run_check("load", HB_LOADAVG=f)[0], want, avg)
 
-    def test_builds(self):
-        proc = tempfile.mkdtemp()
-
-        def task(pid, comm, argv):
-            os.mkdir(os.path.join(proc, pid))
-            with open(os.path.join(proc, pid, "comm"), "w") as f:
-                f.write(comm + "\n")
-            with open(os.path.join(proc, pid, "cmdline"), "wb") as f:
-                f.write(b"\0".join(a.encode() for a in argv) + b"\0")
-
-        task("10", "bash", ["-bash"])
-        task("11", "python3", ["/usr/bin/python3", "-m", "http.server"])
-        self.assertEqual(self.run_check("builds", HB_PROC=proc)[0], 0)
-        task("12", "docker", ["/usr/bin/docker", "build", "-t", "x", "."])
-        rc, out = self.run_check("builds", HB_PROC=proc)
-        self.assertEqual((rc, "image build" in out), (1, True))
-        shutil.rmtree(os.path.join(proc, "12"))
-        task("13", "cargo", ["cargo", "test"])
-        self.assertEqual(self.run_check("builds", HB_PROC=proc), (1, "cargo is running (pid 13)"))
-
     def test_connections(self):
         d = tempfile.mkdtemp()
         net, conf = os.path.join(d, "net"), os.path.join(d, "hb.toml")
@@ -1396,20 +1381,6 @@ class BusyChecksTest(unittest.TestCase):
         with open(os.path.join(state, "activity"), "w") as f:
             f.write(f"{int(time.time()) - 7200}\n")
         self.assertEqual(self.run_check("sessions", HB_PTS=pts, HB_WEBSHELL_STATE=state)[0], 0)
-
-    @unittest.skipUnless(shutil.which("tmux"), "no tmux")
-    def test_tmux(self):
-        d = tempfile.mkdtemp()
-        os.mkdir(os.path.join(d, "tmux-test"), 0o700)
-        sock = os.path.join(d, "tmux-test", "default")
-        tmux = ["tmux", "-S", sock, "-f", "/dev/null"]
-        self.addCleanup(subprocess.run, tmux + ["kill-server"], capture_output=True)
-        subprocess.run(tmux + ["new-session", "-d", "-s", "idle", "bash", "--norc"], check=True)
-        time.sleep(0.3)
-        self.assertEqual(self.run_check("tmux", HB_TMUX_DIR=d)[0], 0)
-        subprocess.run(tmux + ["new-session", "-d", "-s", "agent", "sleep", "60"], check=True)
-        time.sleep(0.3)
-        self.assertEqual(self.run_check("tmux", HB_TMUX_DIR=d), (1, "tmux session agent runs sleep"))
 
 
 class BootTimeTest(unittest.TestCase):
@@ -1521,6 +1492,30 @@ class DigestTest(unittest.TestCase):
         self.assertIn("upgrade: 2 packages, new kernel", short)
         self.assertNotIn("reboot waiting", short)
         self.assertNotIn("A REBOOT HAS WAITED", text)
+
+    def test_a_reboot_after_the_digest_is_told_by_the_next(self):
+        """One at 06:57, after a wait for coding agents, comes when the night's digest (06:45) is written."""
+        now = time.time()
+        rebooted = now - 86400 + 720                       # yesterday, 12 minutes after yesterday's digest
+        os.makedirs(os.path.join(self.state, "digest"), exist_ok=True)
+
+        def line(digest_at):
+            with open(os.path.join(self.state, "digest", "latest.json"), "w") as f:
+                json.dump({"ts": digest_at}, f)
+            with open(os.path.join(self.state, "upgrade", "state.json"), "w") as f:
+                json.dump({"night": "2026-12-21", "dnf": {"at": now - 7200, "rc": 0, "changed": []},
+                           "reboot": {"rebooted_at": rebooted, "night": "2026-12-20", "from_boot": "boot-0", "from_kernel": os.uname().release}}, f)
+            return digest.upgrade_line(now)[0]
+        self.assertEqual(line(now - 86400), "upgrade: 0 packages, rebooted "
+                         f"{datetime.datetime.fromtimestamp(rebooted):%d %b %H:%M} (kernel unchanged)")
+        self.assertEqual(line(rebooted + 60), "upgrade: 0 packages")       # told already
+
+    def test_an_agent_that_cant_be_told_is_a_note(self):
+        now = time.time()
+        with open(os.path.join(self.state, "upgrade", "state.json"), "w") as f:
+            json.dump({"night": "x", "dnf": {"at": now - 7200, "rc": 0}, "reboot": {
+                "needed_since": now - 7200, "needed_boot": "boot-1", "busy": "x", "agents": ["agy 12 (alice): agy takes messages only in herdr"]}}, f)
+        self.assertIn("agy 12 (alice)", digest.upgrade_line(now)[1][0])
 
     def test_a_clock_step_is_no_reboot(self):
         digest.util.boot_time = lambda: time.time() - 60     # the clock stepped: the boot time moved, the id didn't

@@ -32,11 +32,23 @@ class CodexServer(threading.Thread):
 
     def __init__(self, path, threads, mode="ok"):
         super().__init__(daemon=True)
-        self.threads, self.mode, self.asked = threads, mode, []
+        self.threads, self.mode, self.asked, self.turns = threads, mode, [], []
         self.sock = socket.socket(socket.AF_UNIX)
         self.sock.bind(path)
         self.sock.listen(4)
         self.start()
+
+    def turn(self, method, params):
+        """A turn's end, or a text for one: steered only into the turn that runs, as Codex does."""
+        t = self.threads[params["threadId"]]
+        if method == "turn/interrupt":
+            t["status"] = {"type": "idle"}
+        elif method == "turn/steer" and (t["status"]["type"] != "active" or params["expectedTurnId"] != t.get("turn")):
+            t["status"] = {"type": "idle"}                               # it ended just then
+            return None
+        self.turns.append((method, params["threadId"], params.get("turnId") or params.get("expectedTurnId"),
+                           params["input"][0]["text"] if "input" in params else None))
+        return {}
 
     def run(self):
         while True:
@@ -81,12 +93,14 @@ class CodexServer(threading.Thread):
                 r = {"data": list(self.threads)[at:at + 1], "nextCursor": str(at + 1) if at + 1 < len(self.threads) else None}
             elif d["method"] == "thread/read":
                 r = {"thread": {"id": d["params"]["threadId"], **self.threads[d["params"]["threadId"]]}}
+            elif d["method"].startswith("turn/"):
+                r = self.turn(d["method"], d["params"])
             else:
                 r = {}
             c.sendall(b"\x89\x02hi")                                     # a ping, which wants its pong
             text = json.dumps({"method": "some/event", "params": {}}).encode()
             c.sendall(bytes([0x81, len(text)]) + text)                   # an event in between
-            text = json.dumps({"id": d["id"], "result": r}).encode()
+            text = json.dumps({"id": d["id"], **({"result": r} if r is not None else {"error": {"code": -1}})}).encode()
             part = len(text) // 2                                        # the answer in two frames
             for op, piece in ((0x01, text[:part]), (0x80, text[part:])):
                 c.sendall(bytes([op, 126]) + struct.pack(">H", len(piece)) + piece)
@@ -181,7 +195,7 @@ class Box:
         self.listens(pid, f"{self.d}/herdr.sock")
 
     def tmux(self, pid, text):
-        exe = self.script("tmux", f"#!/bin/sh\n[ \"$1 $2\" = '-S {self.d}/tmux.sock' ] && printf '{text}'\n")
+        exe = self.script("tmux", f"#!/bin/sh\n[ \"$1 $2\" = '-S {self.d}/tmux.sock' ] && printf '%s\\n' '{text}'\n")
         self.add(pid, 1, "tmux: server", ["tmux", "new"], exe=exe)
         self.listens(pid, f"{self.d}/tmux.sock")
 
@@ -272,7 +286,7 @@ class ClaudeTest(unittest.TestCase):
         self.box.claude(51, "waiting", ppid=40)
         self.assertEqual((self.one(51)["place"], self.one(51)["noway"]),
                          ("screen", "it waits at a question, and hb can't press Esc in screen"))
-        self.box.tmux(41, "/dev/pts/7 main:0.1\\n")
+        self.box.tmux(41, "/dev/pts/7 %3 main:0.1")
         self.box.add(42, 41, "bash", ["-bash"], tty=pts(7), front=False)
         self.box.claude(52, "waiting", ppid=42, tty=pts(7))
         s = self.one(52)
@@ -459,7 +473,7 @@ class CodexTest(unittest.TestCase):
 
     def test_a_service_below_tmux(self):
         """Started from a pane: it stays the service, and the other sessions are still told of."""
-        self.box.tmux(20, "/dev/pts/1 main:0.0\\n")
+        self.box.tmux(20, "/dev/pts/1 %1 main:0.0")
         self.box.claude(50)
         server = self.service({t: {"status": {"type": "idle"}, "cwd": "/w"} for t in ("t-1", "t-2")}, ppid=20)
         self.assertEqual({k: s["state"] for k, s in self.box.look().items()}, {50: "idle", "t-1": "idle", "t-2": "idle"})
@@ -559,6 +573,359 @@ class AgyAndHerdrTest(unittest.TestCase):
         self.box.add(60, 50, "node", ["node", "mcp.js"], env=mine)
         self.box.add(61, 50, "sleep", ["sleep", "20"], env={**mine, "ANTIGRAVITY_SOURCE_METADATA": "{}"}, tty=pts(9))
         self.assertEqual(self.box.look()[50]["jobs"], 1)
+
+
+class TellTest(unittest.TestCase):
+    """Sending, each route against a program that behaves as measured, and what counts as read."""
+
+    def setUp(self):
+        self.box = Box(self)
+        self.addCleanup(setattr, agentlook.time, "sleep", agentlook.time.sleep)
+        self.log = f"{self.box.d}/log"
+
+    def tell(self, text="[hb notice T1] hello", cancel=True, to=None, quiet=0, own=None):
+        table = agents.processes()
+        found, services = agents.candidates(table)
+        mine, services = found.get(ME, {}), services.get(ME, [])
+        job = {"table": agents.of_user(ME, mine, services, table), "agents": sorted(mine), "services": services, "text": text, "cancel": cancel,
+               "quiet": quiet, "own": own or {}}
+        job["to"] = to or [agentlook.key(s) for _, s in agentlook.find(job)]
+        return agentlook.tell(job)
+
+    def logged(self):
+        try:
+            with open(self.log) as f:
+                return f.read().splitlines()
+        except OSError:
+            return []
+
+    def inbox(self, pid):
+        """Claude's inbox, for real: what arrives in it."""
+        got, path = [], f"{self.box.d}/{pid}.sock"
+        os.unlink(path)
+        srv = socket.socket(socket.AF_UNIX)
+        srv.bind(path)
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        def run():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                    got.append(c.makefile("rb").read())
+                    c.close()
+                except OSError:
+                    return
+        threading.Thread(target=run, daemon=True).start()
+        return got
+
+    def arrived(self, got, n=1):
+        agentlook.until(lambda: len(got) >= n, 5)
+        return [json.loads(x)["message"]["content"] for x in got]
+
+    def test_claudes_inbox(self):
+        for pid, word in ((50, "idle"), (51, "busy")):
+            self.box.claude(pid, word)
+            got = self.inbox(pid)
+            self.assertEqual(self.tell(to=[f"claude:{pid}"]), {f"claude:{pid}": {"sent": True}})
+            self.assertEqual(self.arrived(got), ["[hb notice T1] hello"])
+            self.assertTrue(got[0].endswith(b"\n"))
+
+    def test_claude_at_a_question(self):
+        """Esc in its pane, and the text only when the question is gone."""
+        self.box.add(42, 41, "bash", ["-bash"], tty=pts(7), front=False)
+        self.box.claude(50, "waiting", ppid=42, tty=pts(7))
+        record = f"{self.box.home}/.claude/sessions/50.json"
+        exe = self.box.script("tmux", f"""#!/bin/sh
+case $3 in list-panes) echo '/dev/pts/7 %3 main:0.1';;
+send-keys) echo "$@" >> {self.log}; [ -e {self.box.d}/deaf ] || sed -i 's/"waiting"/"idle"/' {record};; esac
+""")
+        self.box.add(41, 1, "tmux: server", ["tmux", "new"], exe=exe)
+        self.box.listens(41, f"{self.box.d}/tmux.sock")
+        got = self.inbox(50)
+        self.assertEqual(self.tell(cancel=False)["claude:50"], {"sent": True})     # a call-off waits for the answer
+        self.assertEqual((self.logged(), self.arrived(got)), ([], ["[hb notice T1] hello"]))
+        r = self.tell(text="[hb notice T2] x")["claude:50"]
+        self.assertEqual((r["sent"], sorted(r)), (True, ["after", "before", "sent"]))
+        self.assertEqual(self.logged(), [f"-S {self.box.d}/tmux.sock send-keys -t %3 Escape"])
+        self.assertEqual(self.arrived(got, 2)[1], "[hb notice T2] x")
+        with open(record) as f:
+            d = json.load(f)
+        with open(record, "w") as f:
+            json.dump({**d, "status": "waiting"}, f)
+        open(f"{self.box.d}/deaf", "w").close()
+        until = agentlook.until
+        self.addCleanup(setattr, agentlook, "until", until)
+        agentlook.until = lambda fine, seconds, step=0.25: until(fine, 0.3, 0.1)
+        self.assertEqual((self.tell()["claude:50"]["sent"], self.tell()["claude:50"]["why"]), (False, "its question stayed open"))
+        self.assertEqual(len(got), 2)
+
+    def test_claude_that_cant_be_told(self):
+        self.box.claude(50, "waiting")                                    # a plain terminal: no Esc there
+        got = self.inbox(50)
+        self.assertIn("can't press Esc", self.tell()["claude:50"]["why"])
+        self.assertEqual(got, [])
+        self.assertEqual(self.tell(cancel=False)["claude:50"], {"sent": True})     # but a call-off can wait in its inbox
+        self.assertEqual(self.arrived(got), ["[hb notice T1] hello"])
+        self.box.claude(53, "waiting", args=["--dangerously-skip-permissions"])
+        self.inbox(53)
+        self.assertIn("holds messages", self.tell(cancel=False)["claude:53"]["why"])
+        self.box.claude(54, "waiting", inbox=False, record={"messagingSocketPath": None})
+        self.assertIn("couldn't be reached", self.tell(cancel=False)["claude:54"]["why"])
+        self.box.claude(51, args=["--dangerously-skip-permissions"])
+        self.inbox(51)
+        for cancel in (True, False):
+            self.assertIn("holds messages", self.tell(cancel=cancel)["claude:51"]["why"])
+        self.box.claude(52, "waiting", inbox=False)
+        self.assertFalse(self.tell(cancel=False)["claude:52"]["sent"])
+
+    def service(self, **threads):
+        os.makedirs(f"{self.box.home}/.codex/app-server-control", exist_ok=True)
+        path = f"{self.box.home}/.codex/app-server-control/app-server-control.sock"
+        server = CodexServer(path, {k: {"cwd": "/w", "ephemeral": False, **v} for k, v in threads.items()})
+        self.addCleanup(server.sock.close)
+        self.box.add(30, 1, "codex", ["codex", "app-server"])
+        self.box.listens(30, path)
+        return server
+
+    def test_codex_service(self):
+        turn = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "turn-1"}}
+        busy_, asks = self.box.rollout(TID, more=[turn]), self.box.rollout(TID[:-1] + "0", more=[turn])
+        server = self.service(idle={"status": {"type": "idle"}},
+                              busy={"status": {"type": "active"}, "turn": "turn-1", "path": busy_},
+                              asks={"status": {"type": "active", "activeFlags": ["waitingOnApproval"]}, "turn": "turn-1", "path": asks},
+                              late={"status": {"type": "active"}, "turn": "turn-2", "path": busy_})
+        out = self.tell()
+        self.assertEqual({k: r["sent"] for k, r in out.items()}, dict.fromkeys(("codex:idle", "codex:busy", "codex:asks", "codex:late"), True))
+        text = "[hb notice T1] hello"
+        self.assertEqual(sorted(server.turns, key=str), sorted([
+            ("turn/start", "idle", None, text), ("turn/steer", "busy", "turn-1", text),
+            ("turn/interrupt", "asks", "turn-1", None), ("turn/start", "asks", None, text),
+            ("turn/start", "late", None, text)], key=str))                # that turn ended meanwhile: a new one
+        ended = self.box.rollout(TID[:-1] + "1", "task_complete", more=[turn])
+        self.assertEqual((agentlook.open_turn(busy_), agentlook.open_turn(ended), agentlook.open_turn(None)), ("turn-1", None, None))
+        server = self.service_again(server, asks={"status": {"type": "active", "activeFlags": ["waitingOnApproval"]}, "turn": "turn-1", "path": asks})
+        self.assertEqual(self.tell(cancel=False), {"codex:asks": {"sent": False, "why": "it waits at a question"}})
+        self.assertEqual(server.turns, [])
+
+    def service_again(self, server, **threads):
+        server.threads, server.turns = {k: {"cwd": "/w", "ephemeral": False, **v} for k, v in threads.items()}, []
+        return server
+
+    def test_codex_queue(self):
+        exe = self.box.script("codex", f'#!/bin/sh\nprintf "%s|" "$CODEX_HOME" "$@" >> {self.log}; [ ! -e {self.box.d}/deaf ]\n')
+        self.box.add(50, 1, "codex", ["codex", "-c", "x=y"], tty=pts(1), exe=exe, env={"CODEX_HOME": f"{self.box.home}/.codex"},
+                     files=[f"{self.box.home}/.codex/thread-writer-locks/{TID}.lock"])
+        self.assertEqual(self.tell(), {"codex:50": {"sent": True}})
+        self.assertEqual(self.logged(), [f"{self.box.home}/.codex|queue|--thread|{TID}|--message|[hb notice T1] hello|"])
+        open(f"{self.box.d}/deaf", "w").close()
+        self.assertEqual(self.tell()["codex:50"]["why"], "codex queue didn't take it")
+
+    AGY = "\\033[0m\\033[38;2;60;64;67m──────────────\\033[0m\\r\\n\\033[0m\\033[38;2;138;180;248m>\\033[0m {}\\r\\n\\033[0m──────────────\\r\\n? for shortcuts\\n"
+
+    def typed_in(self, word, line="", kind="agy"):
+        """A session in a herdr pane whose agent has that state, and whose input line shows that."""
+        shutil.rmtree(self.box.proc)
+        os.makedirs(f"{self.box.proc}/net")
+        self.box.unix = self.box.unix[:1]
+        for f in ("log", "state"):
+            with open(f"{self.box.d}/{f}", "w") as h:
+                h.write(word if f == "state" else "")
+        self.box.add(1, 0, "systemd", ["/sbin/init"])
+        self.box.add(40, 20, "bash", ["-bash"], tty=pts(3))
+        lock = f"{self.box.home}/g/presence/{SID}.lock" if kind == "agy" else f"{self.box.home}/.codex/thread-writer-locks/{TID}.lock"
+        files = [lock] + ([self.box.rollout(TID, "task_started")] if kind == "codex" else [])
+        self.box.add(50, 40, kind, [kind, "-c", "x=y"], tty=pts(3), files=files)
+        exe = self.box.script("herdr", f"""#!/bin/bash
+state=$(cat {self.box.d}/state)
+case "$1 $2" in
+"pane list") echo '{{"result": {{"panes": [{{"pane_id": "w1:p1"}}]}}}}';;
+"agent list") echo '{{"result": {{"agents": [{{"pane_id": "w1:p1", "agent_status": "'$state'"}}]}}}}';;
+"pane process-info") echo '{{"result": {{"process_info": {{"shell_pid": 40, "foreground_processes": [{{"pid": 50}}]}}}}}}';;
+"pane read") printf '{line if line == "none" else self.AGY.format(line)}';;
+*) printf '%s|' "$@" >> {self.log}; echo >> {self.log}
+   [ "$2 $4" = "send-keys esc" ] && [ ! -e {self.box.d}/deaf ] && echo -n {"working" if kind == "agy" else "idle"} > {self.box.d}/state
+   [ "$1 $2 $state" = "agent prompt blocked" ] && exit 1
+   echo '{{"result": {{}}}}';;
+esac
+""")
+        self.box.add(20, 1, "herdr", ["herdr", "server"], exe=exe)
+        self.box.listens(20, f"{self.box.d}/herdr.sock")
+
+    def test_typed_in_herdr(self):
+        prompt = "agent|prompt|w1:p1|[hb notice T1] hello|"
+        hint = "\\033[0m\\033[38;2;154;160;166mAccept-edits mode\\033[0m"
+        for word, keys in (("idle", [prompt]), ("done", [prompt]), ("working", [prompt, "pane|send-keys|w1:p1|alt+m|"]),
+                           ("blocked", ["pane|send-keys|w1:p1|esc|", prompt, "pane|send-keys|w1:p1|alt+m|"])):   # Esc skips, it goes on
+            for line in ("", hint):
+                self.typed_in(word, line)
+                r = self.tell()["agy:50"]
+                self.assertEqual((r["sent"], self.logged(), "after" in r), (True, keys, True), (word, line))
+
+    def test_nothing_is_typed_blind(self):
+        for line, why in (("my draft", "its input line has a draft in it"), ("none", "hb can't see its input line")):
+            self.typed_in("idle", line)
+            self.assertEqual(self.tell()["agy:50"], {"sent": False, "why": why})
+            self.assertEqual(self.logged(), [])
+        self.typed_in("blocked")
+        self.assertEqual(self.tell(cancel=False)["agy:50"]["why"], "it waits at a question")
+        self.assertEqual(self.logged(), [])
+        open(f"{self.box.d}/deaf", "w").close()
+        until = agentlook.until
+        self.addCleanup(setattr, agentlook, "until", until)
+        agentlook.until = lambda fine, seconds, step=0.25: until(fine, 0.3, 0.1)
+        self.assertEqual(self.tell()["agy:50"]["why"], "its question stayed open")
+        self.assertEqual(self.logged(), ["pane|send-keys|w1:p1|esc|"])
+
+    def test_no_key_where_somebody_types(self):
+        """Neither a text nor Esc, by anyone's input but hb's own; a message that needs no key goes."""
+        times, tty = {"at": 0}, "/dev/pts/3"
+        self.addCleanup(setattr, agentlook.Keys, "at", agentlook.Keys.at)
+        agentlook.Keys.at = lambda self: times["at"]
+        now = int(time.time())
+        for at, own, fine in ((now - 60, {}, False), (now - 7200, {}, True),
+                              (now - 60, {tty: {"person": now - 7200, "own": now - 60}}, True),          # hb's own reminder
+                              (now - 60, {tty: {"person": now - 1800, "own": now - 60}}, False),         # a person before it
+                              (now - 50, {tty: {"person": now - 7200, "own": now - 60}}, False)):        # and after it
+            times["at"] = at
+            for word in ("idle", "blocked"):
+                self.typed_in(word)
+                r = self.tell(quiet=3600, own=own)["agy:50"]
+                self.assertEqual((r["sent"], bool(self.logged())), (fine, fine), (at - now, own, word))
+        self.assertEqual(r["why"], "someone typed in its terminal a short while ago")
+        times["at"] = now
+        shutil.rmtree(f"{self.box.proc}/50")
+        self.box.claude(50, ppid=40, tty=pts(3))
+        got = self.inbox(50)
+        self.assertEqual(self.tell(quiet=3600)["claude:50"], {"sent": True})
+        self.assertEqual(len(self.arrived(got)), 1)
+
+    def test_somebody_types_between_two_of_hbs_keys(self):
+        """Esc, and then the text only when nobody has typed since: an empty input line proves nothing."""
+        now, seen = int(time.time()), []
+        self.addCleanup(setattr, agentlook.Keys, "at", agentlook.Keys.at)
+        # its input time at: the start, before Esc, after it; before the text, after it; before Alt+M, after it
+        for times, keys, after in (([now - 7200, now - 7200, now, now, now, now, now], 3, now), ([now - 7200, now - 7200, now, now + 8], 1, now),
+                                   ([now - 7200, now - 7200, now, now, now, now + 8], 2, now)):
+            seen[:] = times
+            agentlook.Keys.at = lambda self: seen.pop(0) if len(seen) > 1 else seen[0]
+            self.typed_in("blocked")
+            r = self.tell(quiet=3600)["agy:50"]
+            self.assertEqual((r["sent"], r["after"]), (keys == 3, after), times)             # the key that stopped hb isn't hb's
+            self.assertEqual(len(self.logged()), keys, times)
+
+    @unittest.skipIf(ME == 0, "root's own sessions aren't looked at")
+    def test_whose_terminal_it_is(self):
+        """A user's answer counts for a terminal of theirs, as root's own look at the process names it."""
+        self.box.claude(50)
+        s, d = agents.sessions()[0], tempfile.mkdtemp()
+        mine, at = f"{d}/tty", 5000
+        open(mine, "w").close()
+        os.utime(mine, (at, at))
+        times = [10]                                                      # root's own look before: then the file's time
+        self.addCleanup(setattr, agents, "input_at", agents.input_at)
+        look = agents.input_at
+        agents.input_at = lambda tty, uid: (times.pop() if look(tty, uid) is not None else None) if times else look(tty, uid)
+        self.addCleanup(setattr, agents, "BOOT", agents.BOOT)
+        self.addCleanup(setattr, agents, "processes", agents.processes)
+        real = agents.processes
+        for tty, answer, want in ((mine, {"before": 20, "after": 4000}, {"tty": mine, "before": 20, "after": 4000}),
+                                  (mine, {"before": 1, "after": 4000}, {"tty": mine, "before": 10, "after": 4000}),   # root saw one later
+                                  (mine, {"before": 20, "after": 9000}, {"tty": mine, "before": 20, "after": at}),    # not the future
+                                  (mine, {"before": 20, "after": 4000, "tty": "/dev/pts/99"}, {"tty": mine, "before": 20, "after": 4000}),
+                                  ("/etc/passwd", {"before": 1, "after": 4000}, {}),                                  # root's
+                                  ("", {"before": 1, "after": 4000}, {}), (mine, {"before": "1", "after": 4000}, {}), (mine, {}, {})):
+            times[:] = [10]
+            agents.processes = lambda t=tty: {k: {**p, "tty": t} if k == 50 else p for k, p in real().items()}
+            agents.BOOT = f"print({json.dumps({'told': {'claude:50': {'sent': True, **answer}}})!r})"
+            self.assertEqual(agents.tell([s], "x", True, 0)[s["key"]], {"sent": True, "why": "", **want}, (tty, answer))
+        agents.processes = lambda: {k: {**p, "tty": mine} if k == 50 else p for k, p in real().items()}
+        agents.BOOT = ("import json, sys; j = json.load(sys.stdin); print(json.dumps({'told': {'claude:50': "
+                       "{'why': json.dumps([j['own'], j['quiet'], j['cancel'], j['text']])}}}))")
+        told = agents.tell([s], "x", False, 60, {mine: {"person": 1, "own": 2}, "/dev/pts/99": {"person": 3, "own": 4}})
+        self.assertEqual(json.loads(told[s["key"]]["why"]), [{mine: {"person": 1, "own": 2}}, 60, False, "x"])       # no other user's
+        agents.BOOT = "raise SystemExit(1)"
+        self.assertIsNone(agents.tell([s], "x", True, 0)[s["key"]]["sent"])                                           # it may have gone out
+
+    def test_codex_typed_while_it_works(self):
+        self.typed_in("working", kind="codex")
+        self.assertTrue(self.tell()["codex:50"]["sent"])
+        self.assertEqual(self.logged(), ["agent|prompt|w1:p1|[hb notice T1] hello|"])                     # no Alt+M for it
+
+    def test_input_line(self):
+        rule, dim = "\x1b[0m\x1b[38;2;128;128;128m" + "─" * 40 + "\x1b[0m\r", "\x1b[2m"
+        def screen(line, *more):
+            return "\n".join(["", "› an earlier prompt", "", rule, line, *more, rule, "  GPT · /tmp", "  ← for agents"])
+        for line, want in (("\x1b[0m\x1b[1m› \x1b[0m" + dim + "Ask Codex to do anything\x1b[0m\r", True), ("\x1b[0m\x1b[1m› \x1b[0m", True),
+                           ("\x1b[0m\x1b[1m› \x1b[0mmy draft\r", False), ("\x1b[0m\x1b[1m› \x1b[0mmy " + dim + "draft", False),
+                           ("\x1b[1m›\x1b[0m " + dim + "\x1b[0mx", False), ("nothing like one", None)):
+            self.assertIs(agentlook.input_line(screen(line)), want, line)
+        self.assertIsNone(agentlook.input_line(screen("\x1b[1m› \x1b[0m", "  a second line of a draft")))
+        self.assertIsNone(agentlook.input_line(""))
+
+    def test_only_who_is_named(self):
+        self.box.claude(50)
+        self.box.claude(51)
+        a, b = self.inbox(50), self.inbox(51)
+        self.assertEqual(list(self.tell(to=["claude:51"])), ["claude:51"])
+        self.assertEqual((self.arrived(b), a), (["[hb notice T1] hello"], []))
+
+    def heard(self, kind, rows, notice="[hb notice T1]", since=1000):
+        return agentlook.heard({"kind": kind, "record": self.box.write("record.jsonl", rows)}, notice, since)
+
+    def test_what_claude_has_read(self):
+        def row(at, **kw):
+            return {"timestamp": f"1970-01-01T{at // 3600:02}:{at % 3600 // 60:02}:{at % 60:02}Z", **kw}
+        text, human, peer = "[hb notice T1] hello", {"kind": "human"}, {"kind": "peer"}
+        waits = row(1200, type="queue-operation", operation="enqueue", content=text)
+        for rows, want in (([waits], (False, 0)),                                                          # still in its queue
+                           ([waits, row(1200, type="attachment", attachment={"type": "queued_command", "prompt": text, "origin": peer})], (True, 0)),
+                           ([row(1200, type="user", origin=peer, message={"content": "Another session sent:\n" + text})], (True, 0)),
+                           ([row(1200, type="user", origin=peer, message={"content": [{"type": "text", "text": text}]})], (True, 0)),
+                           ([row(1200, type="user", message={"content": [{"type": "tool_result", "content": text}]})], (False, 0)),
+                           ([row(1200, type="assistant", message={"content": text})], (False, 0)),
+                           ([row(1200, type="attachment", attachment={"type": "file", "prompt": text, "origin": peer})], (False, 0)),
+                           ([row(1200, type="user", origin=human, message={"content": "x"}),
+                             row(1300, type="user", origin=human, message={"content": "y"})], (False, 1300)),
+                           ([row(1300, type="user", origin=human, message={"content": "y"}),
+                             row(1200, type="user", origin=human, message={"content": "sent before, read after"})], (False, 1300)),
+                           ([row(1200, type="user", origin=human, message={"content": "go on"})], (False, 1200)),
+                           ([row(1300, type="attachment", attachment={"type": "queued_command", "prompt": "go on", "origin": human}),
+                             row(1200, type="user", origin=human, message={"content": "x"})], (False, 1300)),
+                           ([row(1200, type="user", origin={"kind": "task-notification"}, message={"content": "x"})], (False, 0)),
+                           ([row(100, type="user", origin=peer, message={"content": text})], (False, 0)),                # long before
+                           ([row(1200, type="user", origin=human, message={"content": "x"}), row(1201, type="user", origin=peer, message={"content": "[hb notice T0]"})], (False, 1200))):
+            self.assertEqual(self.heard("claude", rows), want, rows)
+
+    def test_what_codex_and_agy_have_read(self):
+        def item(text, kind="UserMessage"):
+            return {"timestamp": "1970-01-01T00:20:00Z", "type": "event_msg", "payload": {"type": "item_completed", "item": {
+                "type": kind, "content": [{"type": "text", "text": text}]}}}
+        self.assertEqual(self.heard("codex", [item("[hb notice T1] x")]), (True, 0))
+        self.assertEqual(self.heard("codex", [item("[hb notice T1] x", "AgentMessage")]), (False, 0))
+        self.assertEqual(self.heard("codex", [item("go on")]), (False, 1200))
+        agy = {"created_at": "1970-01-01T00:20:00Z", "type": "USER_INPUT", "source": "USER_EXPLICIT"}
+        self.assertEqual(self.heard("agy", [{**agy, "content": "<USER_REQUEST>\n[hb notice T1] x"}]), (True, 0))
+        self.assertEqual(self.heard("agy", [{**agy, "content": "<USER_REQUEST>\ngo on"}]), (False, 1200))
+        self.assertEqual(self.heard("agy", [{**agy, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[hb notice T1]"}]), (False, 0))
+        self.assertEqual(agentlook.heard({"kind": "agy", "record": None}, "x", 0), (False, 0))
+
+    @unittest.skipIf(ME == 0, "root's own sessions aren't looked at")
+    def test_the_whole_way(self):
+        """From root's side: told by a process of its own, read by the record, and the key that stays."""
+        self.box.claude(50)
+        got = self.inbox(50)
+        s = agents.sessions()[0]
+        self.assertEqual((s["key"], s["told"], s["prompted"]), (f"{ME}:claude:50:500", False, 0))
+        self.assertEqual(agents.tell([s], "[hb notice T1] hello", True, 0), {s["key"]: {"sent": True, "why": ""}})
+        self.assertEqual(self.arrived(got), ["[hb notice T1] hello"])
+        self.box.write(f".claude/projects/-w/{SID}.jsonl", [{"type": "user", "timestamp": "1970-01-01T00:20:00Z", "message": {"content": "[hb notice T1] hello"}}])
+        s = agents.sessions(notice=("[hb notice T1]", 1000))[0]
+        self.assertTrue(s["told"])
+        self.assertFalse(agents.sessions(notice=("[hb notice T2]", 1000))[0]["told"])
+        gone = {**s, "start": 7}                                          # the pid is another process's now
+        self.assertFalse(agents.tell([gone], "x", True, 0)[s["key"]]["sent"])
+        self.assertEqual(len(got), 1)
 
 
 class FindTest(unittest.TestCase):

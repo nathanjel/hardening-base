@@ -17,10 +17,12 @@ import os
 import pwd
 import re
 import sys
+from concurrent import futures
 
 from . import agentlook
 
 LOOK_SECONDS = 60           # one user's sessions
+TELL_SECONDS = 110          # and telling them something
 LOOK_MAX = 4 << 20
 ARGV_MAX = 16 << 10         # of an agent's command line; of any other process's only its first words
 MEMORY_MAX = 64 << 20       # about what hb keeps of /proc, a kilobyte for each process and its words
@@ -33,6 +35,8 @@ HELPERS = {"claude": {"daemon", "mcp", "bg-pty-host", "remote-control"},
 # Codex may have settings before its subcommand, each with its value in the next word
 CODEX_SETTINGS = {"-c", "--config", "--enable", "--disable", "-p", "--profile"}
 # run as the user: this file's neighbour, its text handed over (the user may not read hb's folder)
+with open(agentlook.__file__) as _f:            # once: an update may replace it while hb waits
+    SOURCE = _f.read()
 BOOT = ("import json, sys; job = json.load(sys.stdin); ns = {'__name__': 'agentlook'}; "
         "exec(compile(job['source'], 'agentlook.py', 'exec'), ns); ns['child'](job)")
 
@@ -172,21 +176,19 @@ def of_user(uid, agents, services, table):
     return [*own.values(), *({"pid": q, "ppid": table[q]["ppid"], "mux": table[q]["mux"]} for q in sorted(links))]
 
 
-def ask_as(uid, agents, services, table):
-    """What agentlook.child, run as that user, answers: rows, or None when it fails."""
+def ask_as(uid, agents, services, table, want, seconds=None, **more):
+    """What agentlook.child, run as that user, answers under the name want, or None when it fails."""
     try:
-        with open(agentlook.__file__) as f:
-            source = f.read()
-        job = {"source": source, "agents": sorted(agents), "services": sorted(services),
-               "table": of_user(uid, agents, services, table)}
-        rc, out = agentlook.run_limited([sys.executable, "-I", "-B", "-c", BOOT], LOOK_SECONDS, LOOK_MAX,
+        job = {"source": SOURCE, "agents": sorted(agents), "services": sorted(services),
+               "table": of_user(uid, agents, services, table), **more}
+        rc, out = agentlook.run_limited([sys.executable, "-I", "-B", "-c", BOOT], seconds or LOOK_SECONDS, LOOK_MAX,
                                         json.dumps(job).encode(), **as_user(uid))
-        return json.loads(out)["sessions"] if rc == 0 else None
+        return json.loads(out)[want] if rc == 0 else None
     except (KeyError, OSError, ValueError, TypeError, RecursionError):
         return None
 
 
-def look_at(uid, agents, services, table):
+def look_at(uid, agents, services, table, notice=None):
     """One user's sessions, from a process that runs as that user. When that fails, each agent's
     process is a session hb knows nothing about. Root's own aren't looked at: their terminal and
     the programs to ask may be a user's, and root must not run those."""
@@ -197,7 +199,7 @@ def look_at(uid, agents, services, table):
         rows, why = None, f"hb doesn't look at more than {AGENTS_MAX} agents of one user"
         known = dict(sorted(known.items())[:1])
     else:
-        rows = ask_as(uid, agents, services, table)
+        rows = ask_as(uid, agents, services, table, "sessions", **({"notice": notice[0], "since": notice[1]} if notice else {}))
     if not isinstance(rows, list):
         rows = [{"pid": pid, "state": "unknown", "noway": why} for pid in sorted(known)]
     found = []
@@ -207,24 +209,150 @@ def look_at(uid, agents, services, table):
         s = {"uid": uid, "pid": r["pid"], "kind": known[r["pid"]], "start": table[r["pid"]]["start"],
              "state": r.get("state") if r.get("state") in STATES else "unknown", "service": r.get("service") is True,
              "jobs": r["jobs"] if type(r.get("jobs")) is int and r["jobs"] > 0 else 0,
+             "told": r.get("told") is True, "prompted": r["prompted"] if type(r.get("prompted")) is int else 0,
              **{k: clean(r.get(k), 200) for k in ("sid", "name", "cwd", "place", "pane", "tty", "route", "noway")}}
         if not s["route"] and not s["noway"]:
             s["noway"] = "hb couldn't find out how"
+        s["key"] = f"{uid}:{agentlook.key(s)}" + ("" if s["service"] else f":{s['start']}")
         found.append(s)
     return found
 
 
-def sessions(uids=None):
+def sessions(uids=None, notice=None):
     """Every agent session on this box (uids: only these users'), as dicts: uid, pid, start, kind, sid,
     name, cwd, state, jobs, place, pane, tty, service; route says how hb could tell it something,
-    noway why it can't (one of the two is empty). TooMuch when they can't all be looked at."""
+    noway why it can't (one of the two is empty); key names the session for as long as it lives. With a
+    notice (its ID, when it was first sent): told, whether the session's own record shows it was read,
+    and prompted, when a person last wrote to it (epoch, 0: not since). TooMuch when they can't all be
+    looked at."""
     table = processes()
     agents, services = candidates(table)
     found = []
     for uid in sorted({*agents, *services}):
         if uids is None or uid in uids:
-            found += look_at(uid, agents.get(uid, {}), services.get(uid, []), table)
+            found += look_at(uid, agents.get(uid, {}), services.get(uid, []), table, notice)
     return sorted(found, key=lambda s: (s["uid"], s["kind"], s["pid"], s["sid"]))
+
+
+def input_at(tty, uid):
+    """When a terminal of that user had its last input, or None (not theirs, or none)."""
+    try:
+        st = os.stat(tty)
+    except (OSError, ValueError):
+        return None
+    return int(st.st_atime) if st.st_uid == uid else None
+
+
+def own_keys(tty, uid, r, before):
+    """The input times of the terminal hb pressed keys in, as that user's process says, or {}. Only for a
+    terminal of theirs, by root's own look at the process (before: its time then): nobody explains
+    another's input away, nor what came before hb's keys."""
+    now = input_at(tty, uid)
+    if now is None or before is None or type(r.get("before")) is not int or type(r.get("after")) is not int:
+        return {}
+    return {"tty": tty, "before": max(r["before"], before), "after": min(r["after"], now)}
+
+
+def tell(to, text, cancel, quiet, own=None):
+    """Send these sessions a text, all users' at once. {key: {"sent": True, False or None (it can't be told
+    whether it went out), "why": why not, "tty", "before", "after": the input times of the terminal hb
+    pressed keys in}}. cancel: an open question may be cancelled for it. No key is pressed in a terminal
+    where a person typed in the last quiet seconds (own: {tty: {"person", "own"}}, when hb did). Sent
+    isn't read: sessions(notice=) tells that."""
+    table = processes()
+    agents, services = candidates(table)
+    out = {s["key"]: {"sent": False, "why": s["noway"] or "hb couldn't reach it"} for s in to}
+
+    def one(uid):
+        mine = {agentlook.key(s): s["key"] for s in to if s["uid"] == uid
+                and (s["service"] or table.get(s["pid"], {}).get("start") == s["start"])}
+        if not uid or not mine:
+            return
+        theirs = {p["tty"] for p in table.values() if p["uid"] == uid}
+        by_key = {s["key"]: s for s in to}
+        before = {k: input_at(table[by_key[k]["pid"]]["tty"], uid) for k in mine.values() if not by_key[k]["service"]}
+        got = ask_as(uid, agents.get(uid, {}), services.get(uid, []), table, "told", TELL_SECONDS, to=list(mine), text=text,
+                     cancel=cancel, quiet=quiet, own={t: k for t, k in (own or {}).items() if t in theirs})
+        if not isinstance(got, dict):                      # it ended in the middle: some may have got it
+            out.update({k: {"sent": None, "why": "hb can't tell whether it got the message"} for k in mine.values()})
+            return
+        for k, r in got.items():
+            if k in mine and isinstance(r, dict):
+                s = by_key[mine[k]]
+                out[mine[k]] = {"sent": r.get("sent") is True, "why": clean(r.get("why"), 200),
+                                **(own_keys(table[s["pid"]]["tty"], uid, r, before[s["key"]]) if not s["service"] else {})}
+
+    with futures.ThreadPoolExecutor(8) as pool:
+        list(pool.map(one, {s["uid"] for s in to}))
+    return out
+
+
+def unfinished(s):
+    """Whether a session is at work, as far as hb can tell: in a turn, with commands of its own still
+    running, or in a state hb doesn't know."""
+    return s["state"] in ("working", "unknown") or s["jobs"] > 0
+
+
+def title(s):
+    """claude 4711 (alice), in ~/project"""
+    path = folder(s)
+    return f"{s['kind']} {s['pid']} ({user_name(s['uid'])})" + (f", in {path}" if path else "")
+
+
+def doing(s):
+    """One line on what keeps a session busy."""
+    n = s["jobs"]
+    what = "is working" if s["state"] == "working" else "may be working (hb can't tell)" if s["state"] == "unknown" else \
+        f"has {n} command{'s' if n != 1 else ''} running"
+    return f"{title(s)}, {what}"
+
+
+def belongs(p, table):
+    """Which agent session started a process: {"ids": [...], "pids": [...]}, both empty when none did.
+    ids are the sessions its environment names, pids the agents it runs below. Not through a terminal
+    multiplexer: what runs in its panes is whoever's types there, though the server may have been
+    started by an agent and hand its environment on."""
+    pids, found = [], {"ids": [], "pids": []}
+    for q in agentlook.above(p["pid"], table):
+        if table[q]["mux"]:
+            if not pids:
+                return found
+            break
+        if table[q]["agent"] and not helper(table[q], table[q]["agent"]):
+            pids.append(q)
+    env = agentlook.environ(p["pid"])
+    return {"ids": [clean(env[v]) for v in agentlook.JOB_ID.values() if env.get(v)], "pids": pids}
+
+
+# a shell that only waits for its user: no script, no command
+SHELLS = {"bash", "zsh", "sh", "dash", "fish", "ksh", "tcsh", "csh"}
+CLIENTS = {"tmux", "screen", "herdr", "zellij", "dtach", "abduco"}      # a person looking at other panes
+
+
+def at_prompt(p):
+    return agentlook.base(p) in SHELLS and all(a.startswith("-") and not (a[1:2] != "-" and "c" in a) for a in p["argv"][1:])
+
+
+def panes_at_work(table):
+    """The panes of terminal multiplexers whose foreground job is more than a shell at its prompt and no
+    coding agent: busy reasons, each with its terminal."""
+    panes, found = {}, []
+    for pid, p in table.items():
+        if p["tty"] and p["pgrp"] == p["tpgid"]:
+            for q in agentlook.above(pid, table):
+                if table[q]["agent"]:
+                    break                                  # a terminal an agent gave to a command of its own
+                if table[q]["mux"]:
+                    if table[q]["tty"] != p["tty"]:
+                        panes.setdefault((table[q]["mux"], p["tty"]), []).append(p)
+                    break
+    for (mux, tty), jobs in sorted(panes.items()):
+        job = min(jobs, key=lambda p: (p["pid"] != p["tpgid"], p["pid"]))     # the job's first process
+        if any(p["agent"] for p in jobs) or at_prompt(job) or (agentlook.base(job) in CLIENTS and not job["mux"]):
+            continue
+        found.append({"why": f"{mux} pane {tty.removeprefix('/dev/')} ({user_name(job['uid'])}) runs {clean(agentlook.base(job), 40)}",
+                      "tty": tty, "pid": job["pid"]})
+    return found
 
 
 def user_name(uid):
