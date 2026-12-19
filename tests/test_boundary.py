@@ -134,6 +134,9 @@ class TwoUsersTest(unittest.TestCase):
     def test_busy_tmux_asks_as_the_socket_owner(self):
         self.inner("tmux_owner")
 
+    def test_agent_sessions_are_looked_at_as_their_user(self):
+        self.inner("agents")
+
     def test_kit_folder_is_roots_until_handed_over(self):
         self.inner("kit")
 
@@ -350,6 +353,54 @@ def case_tmux_owner():
     with open(log) as f:
         lines = f.read().splitlines()
     assert lines == [f"0 0 {TMP}/tm/tmux-r/default clean", f"{ME} {GID} {TMP}/tm/tmux-u/default clean"], lines
+
+
+def case_agents():
+    """hbkit.agents, run by root: what it reads of a user's, and which programs it starts, it does as
+    that user, and hb's own folder may be closed to them."""
+    from hbkit import agentlook, agents
+    from test_agents import SID, Box
+    tempfile.tempdir = TMP
+    os.getgrouplist = lambda name, gid: [GID]               # the namespace knows no other group of theirs
+    os.environ["LEAK"] = "root's"
+    box = Box(unittest.TestCase())
+    box.claude(50, uid=ME)
+    box.claude(51, uid=0, sid="root-s")
+    box.add(40, 20, "bash", ["-bash"], uid=ME)
+    box.add(52, 40, "agy", ["agy"], uid=ME)
+    box.herdr(20, {"w1:p1": (40, [52], "idle")}, uid=ME)
+    box.add(21, 1, "herdr", ["herdr", "server", "--token", "x"], uid=0)  # another user's, above an agent of this one's
+    box.claude(53, "waiting", ppid=21, uid=ME)
+    box.add(54, 40, "agy", ["agy"], uid=0)                               # and root's, in a pane of this user's
+    log = f"{box.d}/ran"
+    with open(f"{box.d}/herdr") as f:
+        text = f.read()
+    box.script("herdr", text.replace("import json, os, sys\n", "import json, os, sys\n"
+               f"open({log!r}, 'a').write(f'{{os.getuid()}} {{os.getgid()}} {{os.getgroups()}} {{os.environ.get(\"LEAK\")}}\\n')\n"))
+    secret = f"{TMP}/secret.json"
+    root_file(secret, '{"crossSessionInbound": "refuse"}')
+    os.symlink(secret, f"{box.home}/.claude/settings.json")             # only root could read what it points at
+    subprocess.run(["chown", "-Rh", f"{ME}:{GID}", box.d], check=True)
+    closed = f"{TMP}/closed"
+    os.mkdir(closed, 0o700)
+    shutil.copy(agentlook.__file__, f"{closed}/agentlook.py")
+    agentlook.__file__ = f"{closed}/agentlook.py"
+    found = {s["pid"]: s for s in agents.sessions()}
+    assert (found[50]["uid"], found[50]["state"], found[50]["route"]) == (ME, "idle", "its inbox"), found[50]
+    assert (found[52]["state"], found[52]["route"]) == ("idle", "typed in herdr"), found[52]
+    assert (found[53]["place"], found[53]["route"]) == ("herdr", ""), found[53]
+    assert (found[51]["uid"], found[51]["route"], found[51]["noway"]) == \
+        (0, "", "hb doesn't look at root's sessions, or write to them"), found[51]
+    assert (found[54]["uid"], found[54]["state"], found[54]["route"], found[54]["place"]) == (0, "unknown", "", ""), found[54]
+    with open(log) as f:
+        assert set(f.read().splitlines()) == {f"{ME} {GID} [{GID}] None"}
+    agents.BOOT = ("import json, os; print(json.dumps({'sessions': [{'pid': 50, 'state': 'idle', 'route': ' '.join(map(str, "
+                   "[os.getresuid(), os.getresgid(), os.getgroups(), os.getcwd(), 'LEAK' in os.environ, os.environ['HOME'], "
+                   "sorted(int(n) for n in os.listdir('/proc/self/fd'))[:4]]))}]}))")
+    child = next(s for s in agents.sessions({ME}) if s["pid"] == 50)["route"]
+    # 3 is the folder being listed: nothing of root's came along
+    want = f"({ME}, {ME}, {ME}) ({GID}, {GID}, {GID}) [{GID}] / False {pwd.getpwuid(ME).pw_dir} [0, 1, 2, 3]"
+    assert child == want, (child, want)
 
 
 def kit_tool(sleep=0.0):

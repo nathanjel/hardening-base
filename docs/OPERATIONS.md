@@ -155,6 +155,8 @@ sudo hb upgrade status          # last night, what changed, a reboot waiting, th
 sudo hb upgrade now             # one run now, outside the window; asks before a reboot
 sudo hb upgrade hold 8h         # no reboot or snap refresh for 8 hours (the box counts as busy)
 sudo hb upgrade hold off
+sudo hb upgrade agents          # the Claude Code, Codex and agy sessions here, and how hb could tell each
+                                # that a reboot comes (a report only: no reboot waits for them yet)
 ```
 
 - **A reboot waits** for an idle box: no typing in a terminal for `busy.idle_minutes`, no build,

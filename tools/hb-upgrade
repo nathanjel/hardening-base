@@ -9,6 +9,10 @@
                               then every 30 minutes until upgrade.window_end, 07:00)
   hb upgrade now              the same at once, outside the window; asks before a reboot
   hb upgrade hold [8h|off]    no reboots or snap refreshes for a while (busy.d/hold)
+  hb upgrade agents           the coding-agent sessions on this box (Claude Code, Codex, agy): what
+                              each is doing, and how hb could tell it that a reboot is coming.
+                              Only a report so far: no reboot waits for it and nobody is told
+                              (without sudo: your own sessions)
   hb upgrade forget UNIT      an upgrade.after step that failed and you took care of yourself
                               (forget dnf: a transaction that stopped halfway, which you checked)
 
@@ -101,7 +105,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import config, distro, dnfrelease, util  # noqa: E402
+from hbkit import agents, config, distro, dnfrelease, util  # noqa: E402
 
 WAIT_WARN_DAYS = 7
 RUN_WARN = 3 * 3600                 # a dnf transaction this long (or never finished) shows in the check
@@ -1221,11 +1225,35 @@ def do_hold(arg):
     return 0
 
 
+def do_agents():
+    """hb upgrade agents: who could be told about a reboot, and how. Changes nothing, tells nobody."""
+    root = os.geteuid() == 0
+    try:
+        found = agents.sessions(None if root else {os.geteuid()})
+    except agents.TooMuch as e:
+        print(f"can't tell who is here: {e}", file=sys.stderr)
+        return 2
+    if not found:
+        print("no coding-agent sessions" + ("" if root else " of yours (sudo shows everyone's)"))
+        return 0
+    for line in agents.report(found, root):
+        print(line)
+    n, noway = len(found), sum(1 for s in found if s["noway"])
+    states = ", ".join(f"{sum(1 for s in found if s['state'] == w)} {w}" for w in agents.STATES
+                       if any(s["state"] == w for s in found))
+    print(f"{n} session{'s' if n != 1 else ''}: {states}; "
+          + ("hb could tell all of them" if not noway else f"hb has no way to tell {noway}")
+          + ("" if root else " (only yours: sudo shows everyone's)"))
+    return 0
+
+
 def main(argv):
     verb = argv[1] if len(argv) > 1 else "status"
     if verb in ("help", "-h", "--help"):
         print(__doc__.strip())
         return 0
+    if verb == "agents" and len(argv) == 2:
+        return do_agents()
     if os.geteuid() != 0:
         print("error: run with sudo", file=sys.stderr)
         return 2
