@@ -310,7 +310,8 @@ Leave the name in `remove_accounts`: should the account appear again, `hb harden
   ```
   The password file moves only once the new key was added and opens the repository. Then
   replace the copy you keep off the box;
-- the web shell's password (`sudo hb webshell password`), the shares' (`sudo hb share password`),
+- the web shell's password (`sudo hb webshell password`) and keys (`sudo hb webshell key list`, then
+  `key remove NAME`), the shares' (`sudo hb share password`),
   and any application's passwords and tokens they had;
 - their keys on other boxes and services.
 

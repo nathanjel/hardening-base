@@ -25,6 +25,10 @@ body.login input { display: block; width: 100%; margin-top: 4px; padding: 9px 10
                    color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
 body.login input:focus { outline: none; border-color: var(--accent); }
 body.login button { width: 100%; padding: 9px; }
+body.login button:disabled { opacity: .5; cursor: default; }
+body.login .key { padding-bottom: 6px; margin-bottom: 14px; }
+body.login a { color: var(--accent); }
+body.login .code { font: 600 20px/1.4 ui-monospace, Menlo, Consolas, monospace; text-align: center; }
 body.login .msg { min-height: 1.4em; color: var(--warn); font-size: 14px; margin-top: 14px; }
 
 /* terminal */

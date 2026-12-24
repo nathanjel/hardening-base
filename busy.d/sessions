@@ -9,7 +9,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import busy, config  # noqa: E402
+from hbkit import busy, config, util  # noqa: E402
 
 mins, now, found = config.load()["busy"]["idle_minutes"], time.time(), []
 pts = os.environ.get("HB_PTS")
@@ -22,9 +22,10 @@ for path in glob.glob(f"{pts}/[0-9]*") if pts else \
     if stat.S_ISCHR(st.st_mode):
         found.append((int(st.st_atime), path))
 try:
-    with open(os.path.join(os.environ.get("HB_WEBSHELL_STATE") or "/var/lib/hb-webshell", "activity")) as f:
-        found.append((int(f.read(20)), "the web shell"))
-except (OSError, ValueError):
+    # the web shell's user can write there, so no plain open()
+    found.append((int(util.read_small(os.path.join(os.environ.get("HB_WEBSHELL_STATE") or "/var/lib/hb-webshell",
+                                                   "activity"), 20) or b""), "the web shell"))
+except ValueError:
     pass
 busy.answer([{"why": f"input on {where} {max(0, int(now - at)) // 60} min ago (busy.idle_minutes {mins})", "tty": where, "at": at}
              for at, where in sorted(found, reverse=True) if at >= now - mins * 60])

@@ -10,7 +10,12 @@
 <body class="login">
 <main>
   <h1>{{TITLE}}</h1>
-  <form method="post" action="/login" autocomplete="off">
+  <!--key--><div class="key">
+    <button type="button" id="key-login">Log in with a key</button>
+    <p class="msg" id="key-status" role="status"></p>
+  </div>
+  <script src="/static/key.js"></script><!--/key-->
+  <!--password--><form method="post" action="/login" autocomplete="off">
     <label>Password
       <input type="password" name="password" maxlength="256" autocomplete="current-password" required autofocus>
     </label>
@@ -19,8 +24,8 @@
              autocomplete="one-time-code" required>
     </label>
     <button type="submit">Log in</button>
-    <p class="msg" role="status">{{MESSAGE}}</p>
-  </form>
+  </form><!--/password-->
+  <p class="msg" role="status">{{MESSAGE}}</p>
 </main>
 </body>
 </html>

@@ -4,6 +4,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import tempfile
 
@@ -131,6 +132,38 @@ def read_json(path, default):
         return default
 
 
+def read_small(path, limit=8192):
+    """The bytes of a file that another user can write, or None. For root: a link there isn't followed, a pipe
+    isn't waited for, and more than limit bytes is no answer."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = b""
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
+            if not chunk:
+                return data
+            data += chunk
+        return None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_small_json(path, limit=8192):
+    """read_small's file as a dict; {} when it is anything else."""
+    try:
+        data = json.loads(read_small(path, limit) or b"{}")
+    except (ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def write_atomic(path, text, mode=0o600, group=None):
     """Replace path with text in one step, so readers never see half a file. The temporary file
     is new and randomly named, and a link at path is replaced, not written through. group: the
@@ -151,19 +184,24 @@ def write_atomic(path, text, mode=0o600, group=None):
         raise
 
 
-def write_json(path, data, mode=0o600):
-    write_atomic(path, json.dumps(data, indent=1) + "\n", mode)
+def write_json(path, data, mode=0o600, group=None):
+    write_atomic(path, json.dumps(data, indent=1) + "\n", mode, group)
 
 
 class Lock:
-    """An exclusive flock on a file, held for the duration of a with-block."""
+    """An exclusive flock on a file, held for the duration of a with-block. wait=False: BlockingIOError
+    when someone else holds it."""
 
-    def __init__(self, path):
-        self.path = path
+    def __init__(self, path, wait=True):
+        self.path, self.wait = path, wait
 
     def __enter__(self):
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_EX | (0 if self.wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            os.close(self.fd)
+            raise
         return self
 
     def __exit__(self, *exc):

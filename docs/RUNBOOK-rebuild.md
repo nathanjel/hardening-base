@@ -15,7 +15,8 @@ box: on your PC, and printed with the break-glass kit.
 **What comes back** (everything below is in the backup):
 - `/etc/hb`: hb's config and its secrets, i.e. the restic password, the
   WireGuard server key (your PCs reconnect unchanged), the TOTP secrets (the
-  same authenticator entries work) and the web shell's login;
+  same authenticator entries work) and the web shell's login (its keys too:
+  they belong to the host name, not to the machine);
 - the SSH host keys, so clients see the same fingerprints;
 - packages, snaps, accounts with their passwords, enabled services;
 - your data (`backup.paths`);

@@ -88,6 +88,7 @@ ENUMS = {
     "audit.controls": ["iso27001", ""],
     "fail2ban.mode": ["normal", "ddos", "extra", "aggressive"],
     "upgrade.reboot": ["idle", "never"],
+    "webshell.public_login": ["both", "keys"],
     "machines.reboot": ["never", "window"],
 }
 ITEM_ENUMS = {

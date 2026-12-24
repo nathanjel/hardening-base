@@ -216,6 +216,7 @@ DEFAULTS = {
         "issuer": "",
         "middlewares": "",
         "max_hours": 12,
+        "public_login": "both",         # "keys": the public address takes passkeys only, no password
     },
     "upgrade": {
         "enabled": False,

@@ -651,6 +651,10 @@ sudo hb webshell apply
 sudo hb webshell password               # the web shell's password and authenticator entry
 ```
 
+With `webshell.host` set, a USB key or a phone can log you in at the public address:
+`sudo hb webshell open 30m`, then `sudo hb webshell key add usb`
+([PHASE5](PHASE5.md), section 8).
+
 ## 16. Watching other boxes
 
 **Optional.** One box reads the checks of others over SSH, through an account on each that can

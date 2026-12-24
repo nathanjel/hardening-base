@@ -366,6 +366,7 @@ namespace = "default"         # where the Service, EndpointSlice, Certificate an
 issuer = ""                   # cert-manager ClusterIssuer for host, e.g. "letsencrypt"
 middlewares = ""              # traefik router.middlewares annotation, e.g. "default-redirect-https@kubernetescrd"
 max_hours = 12                # the longest window hb webshell open allows
+public_login = "both"         # the public host takes a key (hb webshell key add), or password and code; "keys": keys only
 
 [upgrade]
 # Nightly at start (hb-upgrade.timer, add it to install.timers), retried every 30 minutes until

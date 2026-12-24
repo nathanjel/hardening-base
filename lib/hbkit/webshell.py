@@ -10,8 +10,11 @@ for webshell.host, and only as HTTPS (X-Forwarded-Proto). Anything else is
 dropped without a word.
 
 Guards: a password (scrypt) and a 6-digit code from the web shell's own
-authenticator entry. 5 failed logins per address in 15 minutes; after 20 in an
-hour, logins stop for everyone until `hb webshell unlock`. Sessions: a random
+authenticator entry, or at the public address a passkey (hbkit.passkey: a USB
+key with its PIN, a phone with its screen lock; `hb webshell key`). With
+--keys-only the public address takes no password. 5 failed logins per address in
+15 minutes; after 20 with a password in an hour, passwords stop for everyone
+until `hb webshell unlock` (keys go on working). Sessions: a random
 token in an HttpOnly, SameSite=Strict cookie (__Host- and Secure over HTTPS),
 12 hours at most and 30 idle minutes. Every POST and the WebSocket must carry
 this site's Origin. No inline script, no framing. The request head, the body,
@@ -26,6 +29,7 @@ import base64
 import collections
 import fcntl
 import hashlib
+import hmac
 import html
 import ipaddress
 import json
@@ -42,16 +46,19 @@ import termios
 import time
 import urllib.parse
 
-from hbkit import otp, util
+from hbkit import otp, passkey, util
 
 WEB = os.path.join(util.HB_ROOT, "web")
 AUTH = os.environ.get("HB_WEBSHELL_AUTH") or os.path.join(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent"), "auth")
 STATE_DIR = os.environ.get("HB_WEBSHELL_STATE", "/var/lib/hb-webshell")
 WINDOW = "/run/hb-webshell-public"      # the public window's end: root's file, this daemon only reads it
+ENROL = "/run/hb-webshell-enrol"        # while `hb webshell key add` waits: root's too, for this daemon's group
 
 MAX_HEAD = 8192              # request line plus headers
 MAX_HEADERS = 64
 MAX_BODY = 2048              # the login form
+MAX_KEY_BODY = 8192          # a passkey's answer
+KEY_BODIES = ("/login/key", "/key/done")
 HEAD_TIMEOUT = BODY_TIMEOUT = 10
 MAX_CONNECTIONS = 32
 MAX_FRAME = 64 * 1024        # one WebSocket message from the browser
@@ -61,6 +68,8 @@ IP_FAILS, IP_WINDOW = 5, 15 * 60
 ALL_FAILS, ALL_WINDOW = 20, 3600
 PING_EVERY, PONG_WAIT = 30, 75
 FAIL_DELAY = 1               # seconds before answering a failed login
+CHALLENGE_LIFE = 6 * 60      # a passkey's challenge; fetching a phone and scanning takes a while
+TICK = 15                    # how often ended sessions are looked for
 TERMINAL = ("tmux", "new-session", "-A", "-s", "web")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 IP_FREEBIND = 15             # bind the tunnel address even before wg0 is up
@@ -75,6 +84,7 @@ STATIC = {
     "/static/xterm.css": ("vendor/xterm/xterm.css", "text/css"),
     "/static/addon-fit.js": ("vendor/xterm/addon-fit.js", "text/javascript"),
     "/static/term.js": ("term.js", "text/javascript"),
+    "/static/key.js": ("key.js", "text/javascript"),
     "/static/style.css": ("style.css", "text/css"),
 }
 # Inline styles are allowed because xterm.js writes its own <style> elements; scripts are 'self' only.
@@ -83,7 +93,7 @@ CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline';
 MESSAGES = {
     "bad": "Wrong password or code.",
     "slow": "Too many attempts from your address. Try again in 15 minutes.",
-    "locked": "Logins are locked after too many failed attempts. On the server: hb webshell unlock",
+    "locked": "Password logins are locked after too many failed attempts. On the server: hb webshell unlock",
     "off": "Not set up yet. On the server: hb webshell apply",
     "out": "Logged out.",
 }
@@ -126,19 +136,20 @@ def load_assets(web=WEB):
             bad.append(name)
         files[path] = (data, ctype + "; charset=utf-8")
     pages = {}
-    for page in ("login", "term"):
+    for page in ("login", "term", "key"):
         with open(os.path.join(web, page + ".html"), encoding="utf-8") as f:
             pages[page] = f.read()
     return files, pages, bad
 
 
 class Settings:
-    def __init__(self, listen, tunnel, host="", ingress_from=()):
+    def __init__(self, listen, tunnel, host="", ingress_from=(), keys_only=False):
         addr, _, port = listen.rpartition(":")
         self.addr, self.port = str(ipaddress.IPv4Address(addr)), int(port)
         self.wg_net = ipaddress.ip_network(tunnel, strict=False)
         self.ingress_nets = [ipaddress.ip_network(n, strict=False) for n in ingress_from]
         self.host = host.lower()
+        self.keys_only = keys_only
         self.wg_host = f"{self.addr}:{self.port}"
         self.title = socket.gethostname().split(".")[0]
         pw = pwd.getpwuid(os.getuid())
@@ -179,6 +190,7 @@ async def read_request(reader):
         raise HttpError(405)
     if not target.startswith("/") or len(target) > 1024:
         raise HttpError(400)
+    path, _, query = target.partition("?")
     headers = {}
     for line in lines[1:]:
         name, sep, value = line.partition(":")
@@ -198,14 +210,20 @@ async def read_request(reader):
         n = headers.get("content-length", "")
         if not n.isdigit():
             raise HttpError(400)
-        if int(n) > MAX_BODY:
+        if len(n) > 9 or int(n) > (MAX_KEY_BODY if path in KEY_BODIES else MAX_BODY):
             raise HttpError(413)
         try:
             body = await asyncio.wait_for(reader.readexactly(int(n)), BODY_TIMEOUT)
         except (asyncio.IncompleteReadError, asyncio.TimeoutError):
             return None
-    path, _, query = target.partition("?")
     return Request(method, path, query, headers, body)
+
+
+def block(text, name, keep):
+    """A page's text without the marks <!--name--> and <!--/name-->, and without what is between them unless keep."""
+    head, _, rest = text.partition(f"<!--{name}-->")
+    inside, _, tail = rest.partition(f"<!--/{name}-->")
+    return head + (inside if keep else "") + tail
 
 
 def response(status, body=b"", ctype="text/plain; charset=utf-8", extra=(), secure=False, cache="no-store"):
@@ -460,7 +478,16 @@ class Shell:
         self.all_fails = collections.deque()
         self.was_locked = locked()
         self.conns = 0
-        self.last_step = int(util.read_json(state_path("state.json"), {}).get("last_step", 0))
+        state = util.read_json(state_path("state.json"), {})
+        self.last_step = int(state.get("last_step", 0))
+        counts = state.get("counts")                 # a passkey's id -> its counter
+        self.counts = {i: n for i, n in counts.items() if isinstance(n, int)} if isinstance(counts, dict) else {}
+        self.secret = secrets.token_bytes(32)        # signs the challenges
+        self.used = {}                               # challenges that logged someone in -> their end
+        # the last link that brought a key: each brings one, also when the daemon restarts before root's answer
+        self.enrolled = util.read_small_json(state_path("enrol.json")).get("token")
+        brought = state.get("brought")               # that key's id, kept over a restart: not in the login file yet
+        self.brought = brought if isinstance(brought, str) else None
         self.last_login = None
         self.activity = 0.0
 
@@ -548,44 +575,77 @@ class Shell:
             q.popleft()
         return bool(q) and len(q) >= IP_FAILS
 
-    def failed(self, client):
+    def failed(self, client, password=True):
+        """Count a failure for its address; a password's also for everyone's lock. A passkey or a link can't
+        be guessed, and a stranger mustn't be able to lock the owner out."""
         now = time.time()
         if len(self.fails) > 10000:
             self.fails.clear()
         self.fails.setdefault(client, collections.deque()).append(now)
+        if not password:
+            return
         self.all_fails.append(now)
         while self.all_fails and now - self.all_fails[0] > ALL_WINDOW:
             self.all_fails.popleft()
         if len(self.all_fails) >= ALL_FAILS and not locked():
             util.write_json(state_path("lock"), {"since": int(now), "failures": len(self.all_fails)}, mode=0o644)
             self.was_locked = True
-            log(f"locked: {len(self.all_fails)} failed logins in the last hour; hb webshell unlock reopens")
+            log(f"password logins locked: {len(self.all_fails)} failures in the last hour; hb webshell unlock reopens")
 
     def check_unlocked(self):
         if self.was_locked and not locked():
             self.was_locked = False
             self.all_fails.clear()
             self.fails.clear()
-            log("unlocked")
+            log("password logins unlocked")
 
     # pages
 
     def page(self, name, req, message=""):
-        text = (self.pages[name].replace("{{TITLE}}", html.escape(self.s.title))
-                .replace("{{MESSAGE}}", html.escape(message)))
+        public = req.via == "ingress"
+        text = block(self.pages[name], "key", public and bool(self.keys()))
+        text = block(text, "password", not (public and self.s.keys_only))
+        text = text.replace("{{TITLE}}", html.escape(self.s.title)).replace("{{MESSAGE}}", html.escape(message))
         return response(200, text.encode(), "text/html; charset=utf-8", secure=req.via == "ingress")
+
+    def set_cookie(self, req, token):
+        attrs = "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if req.via == "ingress" else "")
+        return f"Set-Cookie: {self.cookie_name(req.via)}={token}; {attrs}; Max-Age={SESSION_MAX if token else 0}"
 
     def redirect(self, req, where, cookie=None):
         extra = [f"Location: {where}"]
         if cookie is not None:
-            name = self.cookie_name(req.via)
-            attrs = "Path=/; HttpOnly; SameSite=Strict" + ("; Secure" if req.via == "ingress" else "")
-            extra.append(f"Set-Cookie: {name}={cookie}; {attrs}; Max-Age={SESSION_MAX if cookie else 0}")
+            extra.append(self.set_cookie(req, cookie))
         return response(303, extra=extra, secure=req.via == "ingress")
+
+    def start_session(self, req, how=""):
+        """A new session's token, for the cookie."""
+        token, now = secrets.token_urlsafe(32), time.time()
+        self.sessions[hashlib.sha256(token.encode()).hexdigest()] = {
+            "created": now, "seen": now, "via": req.via, "client": req.client}
+        self.fails.pop(req.client, None)
+        self.last_login = {"at": int(now), "client": req.client, "via": req.via}
+        log(f"login: {req.client} via {req.via}{how}")
+        self.write_status()
+        return token
+
+    def save_state(self):
+        """A key's counter goes only when the login file, read whole, has no such key any more: not while its
+        keys belong to another host or can't be read. One just brought (add_key) isn't in there yet."""
+        auth = util.read_json(AUTH, None)
+        try:
+            known = {passkey.enc(k["id"]) for k in passkey.records(auth)} | {self.brought}
+            self.counts = {i: n for i, n in self.counts.items() if i in known}
+        except (ValueError, AttributeError):
+            pass
+        util.write_json(state_path("state.json"), {"last_step": self.last_step, "counts": self.counts,
+                                                   "brought": self.brought})
 
     async def login(self, req):
         if not self.same_origin(req) or not req.headers.get("content-type", "").startswith(
                 "application/x-www-form-urlencoded"):
+            return response(403, b"forbidden")
+        if req.via == "ingress" and self.s.keys_only:
             return response(403, b"forbidden")
         self.check_unlocked()
         if locked():
@@ -611,16 +671,126 @@ class Shell:
             await asyncio.sleep(FAIL_DELAY)
             return self.redirect(req, "/?m=bad")
         self.last_step = step
-        util.write_json(state_path("state.json"), {"last_step": step})
-        token = secrets.token_urlsafe(32)
+        self.save_state()
+        return self.redirect(req, "/", cookie=self.start_session(req))
+
+    # passkeys: at the public address only, the one place where browsers offer them
+
+    def keys(self):
+        """The keys that work here: made for this host, every one readable."""
+        auth = util.read_json(AUTH, {})
+        try:
+            return passkey.records(auth) if isinstance(auth, dict) and auth.get("host") == self.s.host else []
+        except ValueError:
+            return []
+
+    def challenge(self):
+        """A new one: nothing is kept of it, so nobody can flood the others out. It carries its own end and proof."""
+        body = secrets.token_bytes(16) + struct.pack("!Q", int(time.time()) + CHALLENGE_LIFE)
+        return passkey.enc(body + hmac.digest(self.secret, body, "sha256"))
+
+    def our_challenge(self, raw):
+        body, proof = raw[:24], raw[24:]
+        if len(raw) != 56 or not hmac.compare_digest(proof, hmac.digest(self.secret, body, "sha256")):
+            raise passkey.Refused("a challenge that isn't ours")
+        if struct.unpack("!Q", body[16:])[0] < time.time():
+            raise passkey.Expired("the challenge is too old")
+        if raw in self.used:
+            raise passkey.Refused("a challenge used before")
+
+    def spend(self, answer):
+        """answer's challenge, which check() took, never works again."""
         now = time.time()
-        self.sessions[hashlib.sha256(token.encode()).hexdigest()] = {
-            "created": now, "seen": now, "via": req.via, "client": req.client}
-        self.fails.pop(req.client, None)
-        self.last_login = {"at": int(now), "client": req.client, "via": req.via}
-        log(f"login: {req.client} via {req.via}")
-        self.write_status()
-        return self.redirect(req, "/", cookie=token)
+        self.used = {c: end for c, end in self.used.items() if end > now}
+        client = json.loads(passkey.dec(answer["clientDataJSON"], 2, 2048))
+        self.used[passkey.dec(client["challenge"], 56, 56)] = now + CHALLENGE_LIFE + 1
+
+    def answer(self, req, data, extra=()):
+        return response(200, json.dumps(data).encode(), "application/json", extra=extra, secure=True)
+
+    def refuse(self, text):
+        return response(403, json.dumps({"error": text}).encode(), "application/json", secure=True)
+
+    def posted(self, req):
+        """The JSON object posted from this site's own page, or None."""
+        if not self.same_origin(req) or req.headers.get("content-type", "") != "application/json":
+            return None
+        try:
+            data = json.loads(req.body)
+        except (ValueError, RecursionError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    async def login_key(self, req, data):
+        if self.too_many(req.client):
+            return self.refuse(MESSAGES["slow"])
+        keys = self.keys()
+        if req.path == "/login/key/begin":
+            return self.answer(req, {"challenge": self.challenge(), "host": self.s.host})
+        try:
+            raw = passkey.dec(data.get("id"), 1, passkey.MAX_ID, "the id")
+            key = next((k for k in keys if k["id"] == raw), None)
+            if key is None:
+                raise passkey.Refused("a key that isn't registered")
+            count, _ = passkey.check(key, self.counts.get(data["id"], 0), self.s.host, data, self.our_challenge)
+        except passkey.Expired:
+            return self.refuse("That took too long. Try again.")
+        except passkey.Refused as e:
+            self.failed(req.client, password=False)
+            log(f"key login failed: {req.client} via {req.via}: {e}")
+            await asyncio.sleep(FAIL_DELAY)
+            return self.refuse("This key isn't accepted here.")
+        self.spend(data)
+        self.counts[data["id"]] = count
+        self.save_state()
+        return self.answer(req, {"ok": True}, [self.set_cookie(req, self.start_session(req, f" with key {key['name']}"))])
+
+    # adding a key: root's `hb webshell key add` waits, and its one-time link opens the page
+
+    def enrolment(self):
+        """What root's enrol file says while a key may be added, else None."""
+        e = util.read_json(ENROL, {})
+        try:
+            return e if e["host"] == self.s.host and time.time() < e["until"] and isinstance(e["token"], str) else None
+        except (KeyError, TypeError):
+            return None
+
+    async def add_key(self, req, data, e):
+        if self.too_many(req.client):
+            return self.refuse(MESSAGES["slow"])
+        token = data.get("link")
+        if not isinstance(token, str) or not hmac.compare_digest(
+                hashlib.sha256(token.encode("utf-8", "replace")).hexdigest(), e["token"]):
+            self.failed(req.client, password=False)
+            log(f"key link refused: {req.client} via {req.via}")
+            await asyncio.sleep(FAIL_DELAY)
+            return self.refuse("This isn't the link that hb webshell key add printed.")
+        if self.enrolled == e["token"]:
+            return self.refuse("This link has brought its key already. See the terminal.")
+        if req.path == "/key/begin":
+            return self.answer(req, {
+                "challenge": self.challenge(), "host": self.s.host, "site": f"{self.s.title} shell",
+                "user": f"{self.s.user}@{self.s.title}", "handle": passkey.enc(passkey.handle(self.s.host)),
+                "name": e.get("name"), "known": e.get("known", [])})
+        try:
+            key = {"id": passkey.dec(data.get("id"), 1, passkey.MAX_ID, "the id"), "eligible": None,
+                   "key": passkey.public_key(passkey.dec(data.get("publicKey"), 1, 200, "the public key"))}
+            if data["id"] in e.get("known", []):
+                raise passkey.Refused("it is registered already")
+            count, eligible = passkey.check(key, 0, self.s.host, data, self.our_challenge)
+        except passkey.Expired:
+            return self.refuse("That took too long. Try it once more.")
+        except passkey.Refused as why:
+            log(f"new key refused: {req.client} via {req.via}: {why}")
+            return self.refuse(f"The key's answer is no good: {why}.")
+        self.spend(data)
+        self.brought, self.counts[data["id"]] = data["id"], count       # its counter starts here, not at 0
+        self.save_state()
+        util.write_json(state_path("enrol.json"), {"token": e["token"], "id": data["id"], "key": data["publicKey"],
+                                                   "eligible": eligible, "client": req.client})
+        self.enrolled = e["token"]
+        log(f"new key for the terminal to confirm: {req.client} via {req.via}")
+        return self.answer(req, {"code": passkey.fingerprint(key["id"], key["key"])})
 
     def logout(self, req):
         if not self.same_origin(req):
@@ -643,6 +813,17 @@ class Shell:
             return self.page("login", req, MESSAGES.get(m, ""))
         if req.path == "/login" and req.method == "POST":
             return await self.login(req)
+        if req.via == "ingress":
+            posted = req.method == "POST"
+            if posted and req.path in ("/login/key", "/login/key/begin") and self.keys():
+                data = self.posted(req)
+                return response(403, b"forbidden") if data is None else await self.login_key(req, data)
+            e = self.enrolment() if req.path in ("/key", "/key/begin", "/key/done") else None
+            if e and req.path == "/key" and not posted:
+                return self.page("key", req)
+            if e and req.path != "/key" and posted:
+                data = self.posted(req)
+                return response(403, b"forbidden") if data is None else await self.add_key(req, data, e)
         if req.path == "/logout" and req.method == "POST":
             return self.logout(req)
         return response(404, b"not found")
@@ -713,7 +894,7 @@ class Shell:
 
     async def housekeeping(self):
         while True:
-            await asyncio.sleep(15)
+            await asyncio.sleep(TICK)
             now, before = time.time(), len(self.sessions)
             self.end_sessions(lambda s: now - s["created"] > SESSION_MAX or now - s["seen"] > SESSION_IDLE)
             if now >= public_until():           # the public window closed: so do its sessions
@@ -749,12 +930,15 @@ class Shell:
 
 
 def parse_args(argv):
-    """(Settings, None) from `--listen ADDR:PORT --tunnel NET [--host NAME --ingress-from NET...]`,
+    """(Settings, None) from `--listen ADDR:PORT --tunnel NET [--host NAME --ingress-from NET...] [--keys-only]`,
     or (None, why not)."""
-    opts = {"--listen": "", "--tunnel": "", "--host": "", "--ingress-from": []}
+    opts = {"--listen": "", "--tunnel": "", "--host": "", "--ingress-from": [], "--keys-only": False}
     args = list(argv)
     while args:
         name = args.pop(0)
+        if name == "--keys-only":
+            opts[name] = True
+            continue
         if name not in opts or not args:
             return None, f"unknown or incomplete option {name!r}"
         if isinstance(opts[name], list):
@@ -762,7 +946,7 @@ def parse_args(argv):
         else:
             opts[name] = args.pop(0)
     try:
-        return Settings(opts["--listen"], opts["--tunnel"], opts["--host"], opts["--ingress-from"]), None
+        return Settings(*opts.values()), None            # opts is in Settings' order
     except ValueError as e:
         return None, str(e)
 

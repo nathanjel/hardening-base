@@ -218,7 +218,8 @@ People's keys, codes and sudo: [PEOPLE.md](PEOPLE.md). The rest:
 | A firewall change | `sudo hb fw export ZONE` shows a zone as it is; edit `[fw.zones.ZONE]`, install, `sudo hb fw apply`, then `sudo hb fw confirm` from a NEW SSH connection, outside tmux |
 | A ban to lift | `sudo hb fail2ban unban ADDRESS`, from another address or over WireGuard |
 | A new PC on WireGuard | its public key into `wg.peers`, install, `sudo hb wg apply`, then `sudo hb wg peer NAME` prints what it pastes |
-| The web shell from the internet | `sudo hb webshell open 2h`; it closes by itself, or `sudo hb webshell close`. After 20 failed logins in an hour it locks: `sudo hb webshell unlock` |
+| The web shell from the internet | `sudo hb webshell open 2h`; it closes by itself, or `sudo hb webshell close`. After 20 wrong passwords in an hour, passwords are locked: `sudo hb webshell unlock` (keys go on working) |
+| A key for the web shell | `sudo hb webshell open 30m`, then `sudo hb webshell key add usb` (or `phone`): open its link on a computer. A lost one: `sudo hb webshell key remove NAME` ([PHASE5](PHASE5.md), section 8) |
 | A new break-glass kit | `sudo hb breakglass kit`: after the kit was used, once a year, or when its holder changes. The old one stops working; its restic key is kept track of until it's gone: `sudo hb breakglass status` names one still to remove |
 
 ## Now and then

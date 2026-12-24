@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{TITLE}} shell: add a key</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="login">
+<main>
+  <h1>{{TITLE}}: add a key</h1>
+  <p>A USB key, or a phone: the browser shows a QR code for the phone to scan.</p>
+  <p><button type="button" id="key-make">1. Make the key</button></p>
+  <p><button type="button" id="key-try" disabled>2. Try it</button></p>
+  <p class="msg" id="key-status" role="status"></p>
+  <div id="key-done" hidden>
+    <p>It works. The terminal must show the same code:</p>
+    <p class="code" id="key-code"></p>
+    <p>If it does, answer y there. Then <a href="/">log in</a>.</p>
+  </div>
+</main>
+<script src="/static/key.js"></script>
+</body>
+</html>

@@ -7,20 +7,31 @@ only for a window you open.
   hb webshell apply [--yes]   make the changes, asking before each item
   hb webshell check           one-line verdict (exit 0 ok, 1 pending, 2 broken)
   hb webshell password        a new password and a new authenticator entry
+  hb webshell key add NAME    add a passkey for the public address: a USB key (with
+                              its PIN) or a phone (by QR code). Prints a one-time
+                              link for a browser; needs the public window open
+  hb webshell key list        the keys
+  hb webshell key remove NAME
   hb webshell open [2h]       publish webshell.host through the ingress for that
                               long (30m, 2h, ...; at most webshell.max_hours)
   hb webshell close           unpublish now (the window's timer does it itself)
-  hb webshell unlock          let logins in again after 20 failures in an hour
+  hb webshell unlock          let passwords in again after 20 failures in an hour
+                              (keys go on working)
   hb-webshell serve ...       the daemon (lib/hbkit/webshell.py), run by the unit
+  hb-webshell started ...     run by the unit as root at each start: notes the code,
+                              login file and settings it starts with
 
 Items:
   login     /etc/hb/webshell.json: the password's scrypt hash and the code's
-            secret, root-only (the unit hands them to the daemon)
+            secret, and the keys' public halves, root-only (the unit hands
+            them to the daemon)
   unit      /etc/systemd/system/hb-webshell.service: the daemon as
             webshell.user, settings from hb.toml on its command line
-  service   enabled, running, listening on the WireGuard address
+  service   enabled, running with the installed code, login file and settings,
+            listening on the WireGuard address
   firewall  webshell.port open in the WireGuard zone and in no other (hb fw's
             job; checked here)
+  keys      the passkeys, and what the public address takes (only looked at)
 
 Over WireGuard: http://<wg address>:<port>, plain HTTP inside the tunnel. Public:
 `hb webshell open` applies a Service, an EndpointSlice pointing at the WireGuard
@@ -31,32 +42,43 @@ daemon itself refuses the ingress once the window has passed, timer or not.
 Restarting the daemon leaves the tmux session "web" running (KillMode=process).
 
 Config ([webshell] in hb.toml): user, port, host, ingress_from, ingress_class,
-namespace, issuer, middlewares, max_hours. The tunnel comes from [wg].
+namespace, issuer, middlewares, max_hours, public_login ("both": a key, or password
+and code; "keys": keys only). Over WireGuard it is always password and code: browsers
+offer passkeys only on HTTPS. The tunnel comes from [wg].
 """
 import datetime
 import getpass
 import grp
+import hashlib
 import ipaddress
 import json
 import os
 import pwd
 import re
+import secrets
+import select
 import socket
 import sys
+import termios
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.pardir, "lib"))
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
-from hbkit import util  # noqa: E402
+from hbkit import passkey, sudocheck, util  # noqa: E402
 
 AUTH = "/etc/hb/webshell.json"
 UNIT = "/etc/systemd/system/hb-webshell.service"
 STATE_DIR = "/var/lib/hb-webshell"          # the daemon's (StateDirectory); root only reads it and removes "lock"
 WINDOW = "/run/hb-webshell-public"          # the public window: root's, the daemon only reads it
+ENROL = "/run/hb-webshell-enrol"            # what `key add` tells the daemon while it waits: root's
+ENROL_TIME = 10 * 60
+NOTE = "/run/hb-webshell-started"           # what the daemon was last started with, written by `started`
 NAME = "hb-webshell"                        # the unit, and the Kubernetes objects
 TIMER = "hb-webshell-close"
 KUBECTL = ("/snap/bin/microk8s", "kubectl")
 MIN_PASSWORD = 12
+RESTART_WAIT = 10
+LOOK_EVERY = 0.5                            # for the key while `key add` waits
 
 
 def settings(cfg):
@@ -67,7 +89,14 @@ def settings(cfg):
     return {"user": w["user"], "port": int(w["port"]), "host": w["host"].lower(), "iface": wg["interface"],
             "addr": str(iface.ip) if iface else "", "net": str(iface.network) if iface else "",
             "ingress_from": list(w["ingress_from"]), "class": w["ingress_class"], "ns": w["namespace"],
-            "issuer": w["issuer"], "middlewares": w["middlewares"], "max_hours": int(w["max_hours"])}
+            "issuer": w["issuer"], "middlewares": w["middlewares"], "max_hours": int(w["max_hours"]),
+            "public_login": w["public_login"]}
+
+
+def bad_word(s):
+    if s["public_login"] not in ("both", "keys"):
+        return f"webshell.public_login {s['public_login']!r}: \"both\" or \"keys\""
+    return None
 
 
 def prereq(s):
@@ -82,6 +111,35 @@ def prereq(s):
 
 # --- login ------------------------------------------------------------------------------
 
+class BadLogin(Exception):
+    """webshell.json is there, but hb can't read it: nothing may write over it."""
+
+
+def read_login():
+    """webshell.json, or {} when there is none."""
+    try:
+        with open(AUTH) as f:
+            auth = json.load(f)
+        if isinstance(auth, dict):
+            return auth
+        why = "not what hb writes"
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        why = str(e)
+    raise BadLogin(f"{AUTH}: {why}. Put it back from the backup, or move it away and run sudo hb webshell apply "
+                   "(a new password; keys must be added again)")
+
+
+def after_write(s):
+    """Bring a changed webshell.json to the daemon. None, or what went wrong. Without a unit (the first
+    apply) there is nothing to restart yet."""
+    if not os.path.exists(UNIT):
+        return None
+    why = restart(s)
+    return f"saved, but the web shell {why}: sudo hb webshell apply" if why else None
+
+
 def chk_login(s):
     try:
         st = os.stat(AUTH)
@@ -89,8 +147,11 @@ def chk_login(s):
         return 1, "needs a password and an authenticator entry (apply asks for both)"
     if st.st_uid != 0 or st.st_mode & 0o077:
         return 2, f"{AUTH} must be root's, mode 600"
-    auth = util.read_json(AUTH, {})
-    if not isinstance(auth, dict) or not auth.get("password") or not auth.get("secret"):
+    try:
+        auth = read_login()
+    except BadLogin as e:
+        return 2, str(e)
+    if not auth.get("password") or not auth.get("secret"):
         return 1, f"{AUTH} lacks the password or the code's secret"
     return 0, f"password and code set {auth.get('made', '')}".rstrip()
 
@@ -99,6 +160,10 @@ def fix_login(s, cfg):
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return "needs a terminal: sudo hb webshell password"
     from hbkit import otp
+    try:
+        auth = read_login()
+    except BadLogin as e:
+        return str(e)
     print(f"\nThe web shell's own password (at least {MIN_PASSWORD} characters; not your login or Samba password).")
     for _ in range(3):
         p1 = getpass.getpass("New password: ")
@@ -115,20 +180,26 @@ def fix_login(s, cfg):
     secret, _ = otp.enrol(issuer, f"{s['user']}-web")
     if secret is None:
         return "no code matched; nothing saved"
-    util.write_json(AUTH, {"password": otp.scrypt_hash(p1), "secret": secret,
+    util.write_json(AUTH, {**auth, "password": otp.scrypt_hash(p1), "secret": secret,      # the keys stay
                            "made": datetime.date.today().isoformat()}, mode=0o600)
-    util.run("systemctl", "try-restart", NAME)
-    return None
+    return after_write(s)
 
 
 # --- unit -------------------------------------------------------------------------------
 
-def unit_wanted(s):
-    args = ["serve", "--listen", f"{s['addr']}:{s['port']}", "--tunnel", s["net"]]
+def daemon_args(s):
+    args = ["--listen", f"{s['addr']}:{s['port']}", "--tunnel", s["net"]]
     if s["host"] and s["ingress_from"]:
         args += ["--host", s["host"]]
         for n in s["ingress_from"]:
             args += ["--ingress-from", n]
+        if s["public_login"] == "keys":
+            args.append("--keys-only")
+    return args
+
+
+def unit_wanted(s):
+    tool, args = os.path.join(util.HB_ROOT, "tools", "hb-webshell"), " ".join(daemon_args(s))
     return f"""# Managed by hb-webshell from hb.toml [webshell]; changes made here are overwritten.
 # The daemon runs as {s['user']}, because the shell it opens is {s['user']}'s (and may sudo).
 # It reads no config: settings below, the password hash and code secret through LoadCredential.
@@ -140,7 +211,10 @@ Wants=network-online.target
 [Service]
 User={s['user']}
 Group={grp.getgrgid(pwd.getpwnam(s['user']).pw_gid).gr_name}
-ExecStart={os.path.join(util.HB_ROOT, 'tools', 'hb-webshell')} {' '.join(args)}
+# As root (+), before each start: notes the code, login file and settings it starts with, for hb webshell's
+# check. If that fails, the daemon starts all the same (-).
+ExecStartPre=-+{tool} started {args}
+ExecStart={tool} serve {args}
 LoadCredential=auth:{AUTH}
 StateDirectory=hb-webshell
 StateDirectoryMode=0700
@@ -157,8 +231,11 @@ WantedBy=multi-user.target
 
 
 def chk_unit(s):
-    if os.stat(util.HB_ROOT).st_uid != 0:
-        return 2, f"run from the installed copy (sudo hb webshell ...), not {util.HB_ROOT}"
+    if bad_word(s):
+        return 2, bad_word(s)
+    bad = sudocheck.hb_problems(util.HB_ROOT)            # the unit runs it as root
+    if bad:
+        return 2, f"run from the installed copy (sudo hb webshell ...), not {util.HB_ROOT}: {bad[0]}"
     try:
         with open(UNIT) as f:
             have = f.read()
@@ -175,76 +252,138 @@ def fix_unit(s, cfg):
     rc, _, err = util.run("systemctl", "daemon-reload")
     if rc:
         return err.strip()
-    util.run("systemctl", "try-restart", NAME)
+    if main_process()[1]:
+        restart(s)                                       # the service item says how it went
     return None
 
 
 # --- service ----------------------------------------------------------------------------
 
 def listening(s):
-    rc, out, _ = util.run("ss", "-lntH", f"sport = :{s['port']}")
-    return [line.split()[3] for line in out.splitlines() if len(line.split()) > 3]
+    """[(address:port, its processes)] for whatever listens on the web shell's port. No processes: ss couldn't
+    tell, as in a container without CAP_SYS_PTRACE. None when ss failed."""
+    rc, out, _ = util.run("ss", "-lntpH", f"sport = :{s['port']}")
+    return None if rc else [(line.split()[3], {int(p) for p in re.findall(r"\bpid=(\d+)", line)})
+            for line in out.splitlines() if len(line.split()) > 3]
 
 
-CODE = ("lib/hbkit/webshell.py", "lib/hbkit/otp.py", "lib/hbkit/util.py", "tools/hb-webshell", "web")
+CODE = ("lib/hbkit/webshell.py", "lib/hbkit/passkey.py", "lib/hbkit/otp.py", "lib/hbkit/util.py",
+        "tools/hb-webshell", "web")
 
 
-def code_changed_since(started):
-    """True when the daemon's code or pages on disk are newer than the running daemon."""
-    newest = 0.0
+def code_hash():
+    """One hash over the daemon's code and pages as they are on disk."""
+    h = hashlib.sha256()
     for rel in CODE:
         path = os.path.join(util.HB_ROOT, rel)
-        for root, _, files in os.walk(path) if os.path.isdir(path) else [(os.path.dirname(path), [], [path])]:
-            for f in files:
-                try:
-                    newest = max(newest, os.stat(os.path.join(root, f)).st_mtime)
-                except OSError:
-                    pass
-    return newest > started
+        found = [path] if os.path.isfile(path) else sorted(
+            os.path.join(root, f) for root, _, files in os.walk(path) for f in files)
+        for name in found:
+            h.update(f"{os.path.relpath(name, util.HB_ROOT)} {file_hash(name)}\n".encode())
+    return h.hexdigest()
 
 
-def started_at():
-    """When the daemon started (wall clock), or None."""
-    rc, out, _ = util.run("systemctl", "show", NAME, "-p", "ActiveEnterTimestampMonotonic", "--value")
+def file_hash(path):
     try:
-        mono = int(out.strip()) / 1e6
-    except ValueError:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return ""
+
+
+def do_started(args):
+    """Root's note of this start, for running(). It reads no config, and takes no lock: whoever asked for
+    the start (apply, key add) holds it and waits for systemd."""
+    util.write_json(NOTE, {"start": os.environ.get("INVOCATION_ID", ""), "args": args, "code": code_hash(),
+                           "login": file_hash(AUTH)}, mode=0o600)
+    return 0
+
+
+def main_process():
+    """(is the unit active, its main process or 0, systemd's id of this start)."""
+    rc, out, _ = util.run("systemctl", "show", NAME, "-p", "ActiveState", "-p", "MainPID", "-p", "InvocationID")
+    show = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    pid = show.get("MainPID", "0")
+    return show.get("ActiveState") == "active", int(pid) if pid.isdigit() else 0, show.get("InvocationID", "")
+
+
+def runs_as(pid):
+    """(uid, gid) of a process, or None."""
+    try:
+        st = os.stat(f"/proc/{pid}")
+        return st.st_uid, st.st_gid
+    except OSError:
         return None
-    return time.time() - (time.monotonic() - mono) if mono else None
+
+
+UNSEEN = "runs, but hb can't see which program listens on its port (ss -lntp doesn't say)"
+
+
+def running(s):
+    """None when the daemon runs with what is installed and set now, else what is wrong, as words to put after
+    "the web shell". Told by root's own note of its start, never by what the daemon says of itself."""
+    active, pid, start = main_process()
+    if not active or not pid:
+        return f"isn't running (journalctl -u {NAME})"
+    user = pwd.getpwnam(s["user"])
+    if runs_as(pid) != (user.pw_uid, user.pw_gid):
+        return f"runs as another user than {s['user']}"
+    note = util.read_json(NOTE, {})
+    if not isinstance(note, dict) or not start or note.get("start") != start:
+        return "runs, but there is no note of its start, so hb can't tell with what"
+    if note.get("code") != code_hash():
+        return "runs older code than is installed"
+    if note.get("login") != file_hash(AUTH):
+        return "runs with an older login file"
+    if note.get("args") != daemon_args(s):
+        return "runs with older settings"
+    want = f"{s['addr']}:{s['port']}"
+    found = listening(s)
+    there = [pids for where, pids in found or [] if where == want]
+    if found is None or there and not any(there):
+        return UNSEEN
+    if not any(pid in pids for pids in there):
+        return f"runs, but doesn't listen on {want} (journalctl -u {NAME})"
+    return None
+
+
+def restart(s):
+    """Restart the daemon and give it RESTART_WAIT seconds. None, or what running() says is still wrong."""
+    util.run("systemctl", "restart", NAME)
+    end = time.monotonic() + RESTART_WAIT
+    while True:
+        why = running(s)
+        if why is None or time.monotonic() > end:
+            return why
+        time.sleep(0.3)
 
 
 def chk_service(s):
     if not os.path.exists(UNIT):
         return 1, "write the unit first"
-    enabled = util.run("systemctl", "is-enabled", "-q", NAME)[0] == 0
-    active = util.run("systemctl", "is-active", "-q", NAME)[0] == 0
-    if not (enabled and active):
+    if util.run("systemctl", "is-enabled", "-q", NAME)[0]:
         return 1, "will enable and start " + NAME
-    started = started_at()
-    if started and code_changed_since(started):
-        return 1, "runs older code than is installed; apply restarts it (the tmux session stays)"
     want = f"{s['addr']}:{s['port']}"
-    where = listening(s)
-    if where and where != [want]:
-        return 2, f"something listens on {', '.join(where)}, not only {want}"
-    if not where:
-        return 1, f"{NAME} runs but nothing listens on {want}: journalctl -u {NAME}"
+    pid = main_process()[1]                              # its own old address: only a restart is missing
+    others = [where for where, pids in listening(s) or [] if where != want and pid not in pids]
+    if others:
+        return 2, f"something else listens on {', '.join(others)}; the web shell belongs on {want} only"
+    why = running(s)
+    if why == UNSEEN:
+        return 2, why                                    # all else is right: a restart changes nothing
+    if why:
+        return 1, f"{why}; apply restarts it (the tmux session stays)"
     return 0, f"http://{want}"
 
 
 def fix_service(s, cfg):
-    rc, _, err = util.run("systemctl", "enable", "--now", NAME)
+    rc, _, err = util.run("systemctl", "enable", NAME)
     if rc:
         return err.strip()
-    started = started_at()
-    if started and code_changed_since(started):
-        rc, _, err = util.run("systemctl", "restart", NAME)
-        if rc:
-            return err.strip()
-    time.sleep(2)
-    if util.run("systemctl", "is-active", "-q", NAME)[0]:
-        return f"{NAME} didn't stay up: journalctl -u {NAME}"
-    return None
+    why = running(s)                                     # it may run already, only not enabled
+    if why and why != UNSEEN:
+        why = restart(s)
+    return f"the web shell {why}" if why else None
 
 
 # --- firewall ---------------------------------------------------------------------------
@@ -275,8 +414,217 @@ def chk_firewall(s):
     return 0, f"{s['port']}/tcp open in zone {zone} only"
 
 
+# --- keys -------------------------------------------------------------------------------
+
+def takes(s, keys):
+    if s["public_login"] == "keys":
+        return "the public address takes keys only"
+    return "the public address takes " + ("a key, or password and code" if keys else "password and code")
+
+
+def chk_keys(s):
+    try:
+        auth = read_login()
+    except BadLogin:
+        return 0, "not looked at"                        # the login item says so already
+    try:
+        keys = passkey.records(auth)
+    except ValueError as e:
+        return 2, f"{AUTH}: {e}. No key works until it is right"
+    if not s["host"]:
+        return 0, "none (they need webshell.host)" if not keys else f"{len(keys)}, unused: webshell.host is empty"
+    if keys and auth.get("host") != s["host"]:
+        return 2, (f"made for {auth.get('host')}, and webshell.host is {s['host']}: they can't work there. "
+                   "hb webshell key remove each, then add them again")
+    if s["public_login"] == "keys" and len(keys) < 2:
+        return (1, "a single key, and the public address takes nothing else: add a spare (hb webshell key add NAME)") \
+            if keys else (2, 'public_login is "keys" and there is no key: nobody can log in at the public address '
+                             "(hb webshell key add NAME)")
+    return 0, (", ".join(k["name"] for k in keys) or "none") + "; " + takes(s, keys)
+
+
+def ask_until(question, end):
+    """y/N from the terminal, until the time end. What was typed before the question doesn't count."""
+    print(f"{question} [y/N] ", end="", flush=True)
+    termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    if not select.select([sys.stdin], [], [], max(0, end - time.time()))[0]:
+        print("\nthe time is up")
+        return False
+    return sys.stdin.readline().strip().lower() in ("y", "yes")
+
+
+def new_key(token):
+    """The key the daemon wrote for our link, as {id, key, eligible, client}, or None while there is none.
+    Any program of webshell.user can write that file: nothing in it is believed, and what the owner compares
+    is worked out from the very bytes that get saved."""
+    a = util.read_small_json(os.path.join(STATE_DIR, "enrol.json"))
+    if a.get("token") != token or not isinstance(a.get("eligible"), bool):
+        return None
+    try:
+        key = {"id": passkey.dec(a.get("id"), 1, passkey.MAX_ID), "eligible": a["eligible"],
+               "key": passkey.public_key(passkey.dec(a.get("key"), 1, 200))}
+        return {**key, "client": str(ipaddress.ip_address(str(a.get("client"))))}
+    except (passkey.Refused, ValueError):
+        return None
+
+
+def kind(eligible):
+    return "can be synced to other devices" if eligible else "stays on the device"
+
+
+def unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def key_ready(s, name):
+    """What a new key NAME still needs, or None."""
+    if not passkey.NAME.fullmatch(name):
+        return "a name for the key: small letters, digits and -, at most 20, such as usb or phone"
+    if not s["host"] or not s["ingress_from"]:
+        return "keys need the public address: webshell.host and webshell.ingress_from in hb.toml"
+    auth = read_login()
+    if not auth.get("password"):
+        return "set the web shell up first: sudo hb webshell apply"
+    keys = passkey.records(auth)
+    if keys and auth.get("host") != s["host"]:
+        return chk_keys(s)[1]
+    if any(k["name"] == name for k in keys):
+        return f"there is a key {name} already (hb webshell key list)"
+    if len(keys) >= passkey.MAX_KEYS:
+        return f"{passkey.MAX_KEYS} keys are the most"
+    return None
+
+
+def key_add(s, name, lock):
+    """Wait, without hb webshell's lock, for the browser to bring a key; then save it under the lock. The
+    window's timer needs that lock to close. lock: a function that gives it."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print("needs a terminal")
+        return 2
+    why = key_ready(s, name)
+    stale = None if why else running(s)
+    if stale:
+        why = f"the web shell {stale}: sudo hb webshell apply"
+    if why:
+        print(why)
+        return 2
+    until, host = window()
+    if host != s["host"] or until < time.time() + ENROL_TIME:
+        print("the public address must be open for 10 more minutes: sudo hb webshell open 30m")
+        return 2
+    link, end, answer = secrets.token_urlsafe(32), time.time() + ENROL_TIME, os.path.join(STATE_DIR, "enrol.json")
+    token, key = hashlib.sha256(link.encode()).hexdigest(), None
+    try:
+        unlink(answer)                                   # one left there from before
+        util.write_json(ENROL, {"host": s["host"], "name": name, "until": end, "token": token,
+                                "known": [passkey.enc(k["id"]) for k in passkey.records(read_login())]},
+                        mode=0o640, group=pwd.getpwnam(s["user"]).pw_gid)
+        print(f"Open this link in a browser on a computer, within 10 minutes:\n\n  https://{s['host']}/key#{link}\n\n"
+              "A USB key must have its PIN set. For a phone, scan the QR code that the browser shows.\n"
+              "Waiting (Ctrl+C stops)...", flush=True)
+        while key is None:
+            if time.time() > end:
+                print("the time is up; nothing saved")
+                return 1
+            time.sleep(LOOK_EVERY)
+            key = new_key(token)
+        print(f"\nA key from {key['client']}. It {kind(key['eligible'])}.\n\n"
+              f"  {passkey.fingerprint(key['id'], key['key'])}\n")
+        if not ask_until(f"Does the page show the same code? Save the key as {name}?", end):
+            print("nothing saved")
+            return 1
+        with lock():
+            why = save_key(s, name, key)
+    except KeyboardInterrupt:
+        if key and any((k["name"], k["id"], k["key"]) == (name, key["id"], key["key"])
+                       for k in passkey.records(read_login())):
+            print(f"\nstopped, but key {name} is saved: sudo hb webshell apply sees that the web shell has it")
+            return 2
+        print("\nstopped; nothing saved")
+        return 1
+    finally:
+        unlink(ENROL)
+        unlink(answer)
+    print(why or f"saved: key {name}. Open web shells have to log in again (the tmux session stays)")
+    return 2 if why else 0
+
+
+def save_key(s, name, key):
+    from hbkit import config
+    now = settings(config.load())
+    if not now or now["host"] != s["host"]:
+        return "webshell.host has changed meanwhile; nothing saved"
+    why = key_ready(now, name)
+    auth = read_login()
+    if not why and any(k["id"] == key["id"] for k in passkey.records(auth)):
+        why = "this key is registered already"
+    if why:
+        return f"{why}; nothing saved"
+    auth["host"] = now["host"]
+    auth["keys"] = auth.get("keys", []) + [{
+        "name": name, "id": passkey.enc(key["id"]), "key": passkey.enc(key["key"]), "eligible": key["eligible"],
+        "made": datetime.date.today().isoformat()}]
+    util.write_json(AUTH, auth, mode=0o600)
+    util.notify("warn", "webshell.key", f"web shell: key {name} added, for https://{now['host']}")
+    return after_write(now)
+
+
+def key_remove(s, name):
+    auth = read_login()
+    keys = auth.get("keys", [])
+    left = [k for k in keys if not (isinstance(k, dict) and k.get("name") == name)] if isinstance(keys, list) else []
+    if not isinstance(keys, list) or len(left) == len(keys):
+        print(f"no key {name} (hb webshell key list)")
+        return 2
+    if not left and s["public_login"] == "keys":
+        print('It is the last one, and public_login is "keys": nobody can log in at the public address until one is added.')
+    if not util.ask(f"Remove key {name}? Open web shells have to log in again (the tmux session stays)."):
+        return 1
+    auth["keys"] = left
+    if not left:
+        del auth["keys"]
+        auth.pop("host", None)
+    util.write_json(AUTH, auth, mode=0o600)
+    util.notify("info", "webshell.key", f"web shell: key {name} removed")
+    why = after_write(s)
+    print(why or f"removed: key {name}")
+    return 2 if why else 0
+
+
+def do_key(s, args, lock):
+    verb, name = (args + ["", ""])[:2]
+    try:
+        if verb == "add" and len(args) == 2:
+            try:
+                with util.Lock(os.path.join(util.state_dir("webshell"), "key"), wait=False):
+                    return key_add(s, name, lock)
+            except BlockingIOError:
+                print("another hb webshell key add is running")
+                return 2
+        if verb == "list" and len(args) == 1:
+            keys = passkey.records(read_login())
+            for k in keys:
+                print(f"{k['name']:<20} {k['made']:<10} {kind(k['eligible'])}")
+            print(takes(s, keys) if s["host"] else "webshell.host is empty: no public address")
+            return 0
+        if verb == "remove" and len(args) == 2:
+            with lock():
+                return key_remove(s, name)
+    except BadLogin as e:
+        print(e)
+        return 2
+    except ValueError as e:                              # passkey.records
+        print(f"{AUTH}: {e}")
+        return 2
+    print("hb webshell key add NAME | list | remove NAME", file=sys.stderr)
+    return 2
+
+
 ITEMS = (("login", chk_login, fix_login), ("unit", chk_unit, fix_unit),
-         ("service", chk_service, fix_service), ("firewall", chk_firewall, None))
+         ("service", chk_service, fix_service), ("firewall", chk_firewall, None), ("keys", chk_keys, None))
 
 
 # --- the public window ----------------------------------------------------------------------
@@ -366,6 +714,7 @@ def do_open(s, arg):
     at = datetime.datetime.fromtimestamp(until)
     util.notify("warn", "webshell.public", f"web shell public at {s['host']} until {at:%H:%M}")
     print(f"open until {at:%d %b %H:%M}: https://{s['host']}/")
+    print(f"keys: {chk_keys(s)[1]}")
     for i in range(36):                          # the first open waits for the certificate
         rc, out, _ = kubectl("get", "certificate", NAME, "-n", s["ns"], "-o",
                              'jsonpath={.status.conditions[?(@.type=="Ready")].status}')
@@ -400,7 +749,7 @@ def do_close(s, by_timer):
 def do_unlock():
     try:
         os.remove(os.path.join(STATE_DIR, "lock"))
-        print("logins open again")
+        print("password logins open again")
     except FileNotFoundError:
         print("not locked")
     return 0
@@ -408,13 +757,22 @@ def do_unlock():
 
 # --- verdicts ---------------------------------------------------------------------------------
 
+def when(at):
+    """A time from the daemon's folder, or "" when it isn't one."""
+    try:
+        return f"{datetime.datetime.fromtimestamp(at):%d %b %H:%M}"
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
 def extra_checks(s):
     """(rc, line) for the lock and the window, beyond the items."""
-    lock = util.read_json(os.path.join(STATE_DIR, "lock"), None)
-    if lock is not None:
-        since = datetime.datetime.fromtimestamp(lock.get("since", 0)) if isinstance(lock, dict) else None
-        return 2, f"logins locked after {lock.get('failures', '?')} failures" + (
-            f" since {since:%d %b %H:%M}" if since else "") + ": sudo hb webshell unlock"
+    path = os.path.join(STATE_DIR, "lock")
+    if os.path.lexists(path):
+        lock = util.read_small_json(path)
+        since, failures = lock.get("since"), lock.get("failures")
+        return 2, "password logins locked" + (f" after {failures} failures" if isinstance(failures, int) else "") + (
+            f" since {when(since)}" if when(since) else "") + ": sudo hb webshell unlock"
     until, host = window()
     if until > time.time():
         return 0, f"public at {host} until {datetime.datetime.fromtimestamp(until):%H:%M}"
@@ -445,33 +803,40 @@ def do_status(s):
         print(f"{['ok', 'todo', 'FAIL'][rc]:<5} {name:<9} {line}")
     rc, line = extra_checks(s)
     print(f"{['ok', 'todo', 'FAIL'][rc]:<5} {'window':<9} {line}")
-    st = util.read_json(os.path.join(STATE_DIR, "status.json"), {})
-    if isinstance(st, dict) and st:
-        last = st.get("last_login") or {}
-        print(f"      {st.get('sessions', 0)} sessions, {st.get('terminals', 0)} terminals"
-              + (f"; last login {datetime.datetime.fromtimestamp(last['at']):%d %b %H:%M} from {last.get('client')}"
-                 f" via {last.get('via')}" if last.get("at") else ""))
+    st = util.read_small_json(os.path.join(STATE_DIR, "status.json"))     # the daemon's word, for information
+    if st:
+        last = st.get("last_login")
+        last = last if isinstance(last, dict) else {}
+        count = {n: st.get(n) if isinstance(st.get(n), int) else 0 for n in ("sessions", "terminals")}
+        text = f"last login {when(last.get('at'))} from {last.get('client')} via {last.get('via')}"
+        print(f"      {count['sessions']} sessions, {count['terminals']} terminals"
+              + (f"; {text}" if when(last.get("at")) and text.isprintable() else ""))
     return max(worst, rc)
 
 
 def do_plan(s, cfg, apply=False, yes=False):
-    worst, todo = 0, 0
+    """Each item that isn't right, repaired with apply. Without a login file that works nothing is restarted:
+    a daemon that runs still has the good one from its start, and a new one couldn't let anyone in."""
+    worst, todo, login = 0, 0, True
     for name, chk, fix in ITEMS:
         rc, line = chk(s)
         if rc == 0:
             continue
         todo += 1
         print(f"{name}: {line}")
-        if rc == 2 or not apply or fix is None:
-            worst = max(worst, rc)
-            continue
-        if not yes and not util.ask(f"  apply {name}?"):
-            worst = max(worst, 1)
-            continue
-        err = fix(s, cfg)
-        rc, line = chk(s)
-        print(f"  now: {line}" if not err else f"  failed: {err}")
-        worst = max(worst, rc if not err else 2)
+        if apply and not login and fix in (fix_unit, fix_service):
+            print("  not now: first the login")
+        elif apply and rc == 1 and fix:
+            if yes or util.ask(f"  apply {name}?"):
+                err = fix(s, cfg)
+                rc, line = chk(s)
+                if name == "login" and rc == 0:
+                    err = None                           # saved; how the daemon took it, the service item says
+                print(f"  now: {line}" if not err else f"  failed: {err}")
+                rc = rc if not err else 2
+        worst = max(worst, rc)
+        if name == "login" and rc:
+            login = False
     if not todo:
         print("nothing to change")
     return worst
@@ -488,6 +853,8 @@ def main(argv):
     if os.geteuid() != 0:
         print("error: run with sudo", file=sys.stderr)
         return 2
+    if verb == "started":
+        return do_started(argv[2:])
     from hbkit import config
     cfg = config.load()
     s = settings(cfg)
@@ -507,14 +874,23 @@ def main(argv):
         return rc
     if verb == "status":
         return do_status(s)
-    with util.Lock(os.path.join(util.state_dir("webshell"), "lock")):
+    if verb in ("plan", "apply", "open", "password", "key") and bad_word(s):
+        print(bad_word(s))
+        return 2
+
+    def lock():
+        return util.Lock(os.path.join(util.state_dir("webshell"), "lock"))
+    if verb == "key":
+        return do_key(s, argv[2:], lock)
+    with lock():
         if verb == "plan":
             return do_plan(s, cfg)
         if verb == "apply":
             return do_plan(s, cfg, apply=True, yes="--yes" in argv[2:])
         if verb == "password":
             err = fix_login(s, cfg)
-            print(err or "saved; the daemon restarted with it (the tmux session stays)")
+            print(err or ("saved; the web shell runs with it (the tmux session stays)" if os.path.exists(UNIT)
+                          else "saved; now sudo hb webshell apply sets the web shell up"))
             return 2 if err else 0
         if verb == "open":
             return do_open(s, argv[2] if len(argv) > 2 else "")

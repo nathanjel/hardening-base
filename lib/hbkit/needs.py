@@ -264,6 +264,7 @@ TABLE = [
         Use("install", git_checkout, why="copies the checkout's git-tracked files"),
         Use("clean", setting("clean.project_roots"), why="looks at idle projects")]),
     Need(["openssl"], "openssl", [
+        Use("webshell", setting("webshell.host"), why="checks what a passkey signed"),
         Use("k8s", setting("k8s.freeze_certs"), why="the frozen certificate's end date"),
         Use("certs", setting("certs.files", "certs.crls"), why="reads the certificates and CRLs it watches")]),
     Need(["sshd"], "openssh-server", [
