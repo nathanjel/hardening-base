@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Busy while one of hb's own long jobs runs: the backup, its weekly maintenance, the cleanup,
+# Busy while one of hb's own long jobs runs: the backup, its weekly maintenance, the dumps, the cleanup,
 # the restore drill, the worker machines' upgrade, the package files check (an upgrade during it
 # would show as changed files), the inventory on a box without backups.
 busy=0
-for u in hb-backup hb-backup-maintain hb-clean hb-restore hb-machines hb-integrity hb-inventory; do
-  if systemctl is-active -q "$u.service" 2>/dev/null; then
-    [ "${HB_BUSY:-}" = json ] || { echo "$u is running"; exit 1; }
-    printf '{"why": "%s is running"}\n' "$u"              # each is a reason of its own (hbkit.busy)
-    busy=1
-  fi
+for u in hb-backup hb-backup-maintain hb-dump hb-clean hb-restore hb-machines hb-integrity hb-inventory; do
+  case "$(systemctl is-active "$u.service" 2>/dev/null)" in      # a oneshot unit at work is "activating", so no -q
+    active | activating | reloading | refreshing | deactivating)
+      [ "${HB_BUSY:-}" = json ] || { echo "$u is running"; exit 1; }
+      printf '{"why": "%s is running"}\n' "$u"            # each is a reason of its own (hbkit.busy)
+      busy=1 ;;
+  esac
 done
 exit $busy

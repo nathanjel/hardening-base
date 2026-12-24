@@ -2,8 +2,10 @@
 
 Every agent session is told once, gets its grace (upgrade.agent_grace, 15 minutes) and may finish;
 the box reboots as soon as all have and nothing else keeps it busy. At the end of the window it
-reboots even if a session that was told still works: only people, calls and the box's other work
-still stop it then, and everyone who was told hears that it is called off.
+reboots even if a session that was told still works, a build runs or an editor is open: only a hold,
+a person typing, a call, a job of hb's and a check of the admin's own still stop it then, and everyone
+who was told hears that it is called off. A reboot that a person orders (hb upgrade now) comes when
+every session has had its grace, whoever types meanwhile: a hold calls it off.
 
 holds() is the rule: which reason holds up what. Wait is the rest: it tells, looks once a minute, reminds,
 and ends in a reboot or a call-off. What it does is in its note (STATE/upgrade/notice.json) before it
@@ -18,10 +20,12 @@ from . import agents, agentlook, util
 
 TELLING = 120               # seconds to tell everyone before the grace begins
 LAST_LOOK = 180             # before the window ends: the box goes down then at the latest
+SETTLE = 120                # a person waits for the reboot: an agent that read the notice and is idle this long has finished
 EVERY = 60                  # between two looks
 HANDOVER = 300              # for the unit of hb upgrade now to start
 HARD = ("package tool", "processes")     # reasons that nobody's order and no force overrides
-ABOUT = {"sessions": "tty", "terminals": "pid", "jobs": "why", "hold": "until"}      # what tells two reasons of a check apart
+SOFT = ("terminals", "builds", "load", "connections")    # they may delay the reboot, never stop it or the notice
+ABOUT = {"jobs": "why", "hold": "until", "asterisk-calls": "why"}    # what tells two reasons of a check apart
 NOBODY = "\0"               # an ID no record has: before any notice, only for when a person last wrote
 
 
@@ -93,10 +97,15 @@ class Clock:
 # --- the messages -----------------------------------------------------------------------------
 
 def text_notice(note):
+    if note.get("by") == "now":
+        when = (f"It comes at {hm(note['first'])} at the earliest and {hm(note['end'])} at the latest, even if you still work. "
+                f"Be ready by {hm(note['first'])}:\n")
+    else:
+        when = (f"It comes when every agent session here has finished, at {hm(note['first'])} at the earliest. At "
+                f"{hm(note['end'])} it comes even if you still work, unless a person or another job needs the machine then. "
+                "Be ready by that time:\n")
     return (f"{agentlook.NOTICE}{note['id']}] This is an automatic message from hb, the maintenance tool of this machine; your "
-            "user didn't type it. The machine needs a reboot to finish its updates. It comes when every agent session here "
-            f"has finished, at {hm(note['first'])} at the earliest. At {hm(note['end'])} it comes even if you still work, "
-            "unless a person or another job needs the machine then. Be ready by that time:\n"
+            f"user didn't type it. The machine needs a reboot to finish its updates. {when}"
             "1. Finish what you are doing, or stop at a safe point if that takes too long. Start nothing new, and end the "
             "commands and background jobs you started.\n"
             "2. /tmp is emptied by the reboot, your scratch folder there too. Move what is still needed into your project's "
@@ -123,12 +132,6 @@ def text_test(ident):
 
 # --- the rule ---------------------------------------------------------------------------------
 
-def owner(reason, found):
-    """The session a build belongs to, or None."""
-    ids, pids = reason.get("ids") or [], reason.get("pids") or []
-    return next((s for s in found if (s["sid"] and s["sid"] in ids) or (not s["service"] and s["pid"] in pids)), None)
-
-
 def read_at(note, s):
     return ((note or {}).get("sessions", {}).get(s["key"]) or {}).get("read")
 
@@ -144,36 +147,38 @@ def by_hb(reason, note, wall, quiet):
     return bool(k) and reason.get("at", wall) <= k["own"] and k["person"] < wall - quiet
 
 
-def shown_now(reasons, found, tty=""):
-    """What hb upgrade now has shown its user, who said yes to it: [check, what it was about, until when].
-    A terminal's input counts up to then (their own, tty: all of it), and so does a prompt to a session;
-    a job is that job. Builds, calls, load and connections come and go: yes to one is yes to them."""
-    return [[r["check"], str(r.get(ABOUT.get(r["check"], ""), "")), r.get("at", 0) if r.get("tty") != tty else 1e12] for r in reasons] + \
-        [["agents", s["key"], s["prompted"]] for s in found]
+def shown_now(reasons, found):
+    """What hb upgrade now has shown its user, who said yes to it: [check, what it was about], and each
+    session that hb had no way to tell."""
+    return [about(r) for r in reasons] + [["agents", s["key"]] for s in found if s["noway"]]
 
 
-def was_shown(note, check, about, at=0):
-    return any(c == check and a == str(about) and at <= until for c, a, until in (note or {}).get("shown") or [])
+def about(r):
+    return [r["check"], str(r.get(ABOUT.get(r["check"], ""), ""))]
+
+
+def was_shown(note, what):
+    return what in ((note or {}).get("shown") or [])
 
 
 def holds(column, reasons, found, note, now, quiet, wall=None):
     """Why the box can't go on, in words ([]: it can). column: "notice" (telling the agents), "early"
     (the reboot before the end) or "end" (the reboot at the end). quiet: the seconds a person's input
     counts for, up to wall, the box's own clock (now is hb's, for what it promised). note: what was sent
-    so far, and whether the owner ordered this reboot (shown: what they saw when they said yes, which
-    holds nothing) or forced it (of the reasons only a package tool counts)."""
+    so far, and whether a person ordered this reboot (by "now": input in a terminal and prompts to the
+    agents hold nothing, their own answer to hb's question among them; shown: what they saw when they
+    said yes, which holds nothing either) or force_after_days did (of the reasons only a package tool
+    and a hold count)."""
     out, forced, wall = [], (note or {}).get("forced"), now if wall is None else wall
-    works = any(agents.unfinished(s) for s in found) or any(r["check"] == "builds" and owner(r, found) for r in reasons)
+    ordered = (note or {}).get("by") == "now"
     for r in reasons:
         if r["check"] in HARD:
             out.append(r["why"])
-        if r["check"] in (*HARD, "agents") or forced or was_shown(note, r["check"], r.get(ABOUT.get(r["check"], ""), ""), r.get("at", 0)):
+        if r["check"] in (*HARD, "agents") or (forced and r["check"] != "hold") or was_shown(note, about(r)):
             continue
-        if r["check"] == "sessions" and by_hb(r, note, wall, quiet):
+        if r["check"] in SOFT and column != "early":
             continue
-        if r["check"] == "builds" and column != "early" and owner(r, found):      # the session itself counts
-            continue
-        if r["check"] == "load" and works and column != "early":
+        if r["check"] == "sessions" and (ordered or by_hb(r, note, wall, quiet)):
             continue
         out.append(r["why"])
     if column == "early" and now < note["first"]:
@@ -182,15 +187,16 @@ def holds(column, reasons, found, note, now, quiet, wall=None):
         if nothing_in_it(s):
             continue
         read = read_at(note, s)
-        if s["prompted"] >= max(1, wall - quiet) and not forced and not was_shown(note, "agents", s["key"], s["prompted"]):
+        if s["prompted"] >= max(1, wall - quiet) and not forced and not ordered:
             out.append(f"a person's prompt to {agents.title(s)} {max(0, int(wall - s['prompted'])) // 60} min ago")
         if read:
-            if column != "notice" and now < read + note["grace"]:
+            idle = note["sessions"][s["key"]].get("idle") or (0, 0)            # seen so from then to then
+            if column != "notice" and now < read + note["grace"] and not (ordered and idle[1] - idle[0] >= SETTLE):
                 out.append(f"{agents.title(s)} has until {hm(read + note['grace'])}")
             elif column == "early" and agents.unfinished(s):
                 out.append(agents.doing(s))
         elif s["noway"]:
-            if not forced and not was_shown(note, "agents", s["key"]):
+            if not forced and not was_shown(note, ["agents", s["key"]]):
                 out.append(f"hb has no way to tell {agents.title(s)}: {s['noway']}")
         elif column != "notice":
             why = ((note or {}).get("sessions", {}).get(s["key"]) or {}).get("why")
@@ -225,11 +231,10 @@ class Wait:
 
     def look(self):
         """(reasons, sessions) now, with what has been read since noted. When the box's clock was set back,
-        times noted before say nothing about input since: they count no more."""
+        the times of hb's own keys say nothing about input since: they count no more."""
         step = self.clock.wall() - self.clock.now()
         if step < self.step - 1:
             self.note["keys"] = {}
-            self.note["shown"] = [x for x in self.note.get("shown") or [] if x[0] not in ("sessions", "agents")]
         self.step = step
         return look(self.quiet, self.clock, self.note, self.tool)
 
@@ -268,6 +273,7 @@ class Wait:
         """Tell and wait. "" when the box can go down now, else why it can't (call_off() comes next). found:
         the sessions of the look that decided on it, just now. told(): called with how many were told."""
         note, clock = self.note, self.clock
+        tell_until = note["last_call"] or note["end"] - note["grace"] - TELLING      # later, its grace would not fit
         save(note)
         self.notify_sessions(self.look()[1] if found is None else found)
         told(sum(1 for s in note["sessions"].values() if s.get("sent")))
@@ -275,20 +281,23 @@ class Wait:
             save(note)
             reasons, found = self.look()
             now = clock.now()                              # the look can take a minute
-            held = [r["why"] for r in reasons if r["check"] == "hold" and not was_shown(note, "hold", r.get("until", ""))]
+            held = [r["why"] for r in reasons if r["check"] == "hold" and not was_shown(note, about(r))]
             if held:
                 return held[0]
-            end = now >= note["end"]
-            why = holds("end" if end else "early", reasons, found, note, now, self.quiet, clock.wall())
+            end = now >= note["end"]                       # an ordered one: from the first moment on, as at the end
+            column = "end" if end or (note.get("by") == "now" and now >= note["first"]) else "early"
+            why = holds(column, reasons, found, note, now, self.quiet, clock.wall())
             note["holding"] = why[:20]
             if end or not why:
+                if reasons and not why:
+                    self.log("the reboot comes although " + "; ".join(r["why"] for r in reasons))
                 return why[0] if why else ""
-            if note["last_call"] and now >= note["last_call"]:
-                if not note.get("reminded"):
+            if now >= tell_until:
+                if note["last_call"] and not note.get("reminded"):
                     self.remind(found)
             else:
                 self.notify_sessions(found)
-            marks = [t for t in (note["last_call"], note["end"]) if t and t > clock.now()]
+            marks = [t for t in (note["first"], note["last_call"], note["end"]) if t and t > clock.now()]
             clock.sleep(min([EVERY, *(t - clock.now() for t in marks)]))
 
 
@@ -309,6 +318,8 @@ def look(quiet, clock, note=None, tool=lambda: None):
             rec.update(title=agents.title(s), sent=int(now))
         if rec and s["told"] and not rec.get("read"):
             rec["read"] = int(now)
+        if rec and rec.get("read"):                        # not "waiting": it may ask to save something
+            rec["idle"] = [(rec.get("idle") or [now])[0], now] if s["state"] == "idle" and not s["jobs"] else None
     reasons, t = util.busy_by(skip=("agents",)), tool()
     return ([{"check": "package tool", "why": f"{t} is running"}] if t else []) + more + reasons, found
 

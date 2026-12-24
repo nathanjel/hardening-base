@@ -366,26 +366,37 @@ class CodexService:
 
     def sessions(self):
         """The threads loaded in it that are someone's session: not the throwaway ones (a thread's
-        title is made by one) and not an agent's helpers."""
-        out, cursor = [], None
+        title is made by one) and not an agent's helpers. While one of those works, its session does."""
+        out, helpers, cursor = {}, {}, None
         for _ in range(50):
             r = self.call("thread/loaded/list", {"cursor": cursor} if cursor else {})
             for tid in r.get("data") or []:
                 t = self.call("thread/read", {"threadId": tid}).get("thread")
-                if not isinstance(t, dict) or t.get("ephemeral") or t.get("parentThreadId"):
+                if not isinstance(t, dict) or (t.get("ephemeral") and not t.get("parentThreadId")):
                     continue
                 st = t.get("status") if isinstance(t.get("status"), dict) else {}
                 flags = st.get("activeFlags") or []
                 state = {"idle": "idle", "systemError": "idle", "notLoaded": None}.get(st.get("type"), "working")
                 if state == "working" and any(str(f).startswith("waitingOn") for f in flags):
                     state = "waiting"
-                if state:
-                    out.append({"state": state, "sid": tid, "cwd": t.get("cwd"), "name": t.get("name"), "record": t.get("path")})
+                if t.get("parentThreadId"):
+                    helpers[tid] = (t["parentThreadId"], state)
+                elif state:
+                    out[tid] = {"state": state, "sid": tid, "cwd": t.get("cwd"), "name": t.get("name"), "record": t.get("path"), "helpers": []}
             cursor = r.get("nextCursor")
             if not cursor:
                 break
-        return out
-
+        for tid, (up, state) in helpers.items():
+            seen = {tid}
+            while up in helpers and up not in seen:        # a helper's helper
+                seen.add(up)
+                up = helpers[up][0]
+            if up in out:
+                out[up]["helpers"].append(tid)
+                out[up]["state"] = max(out[up]["state"], state or "idle", key=("idle", "waiting", "working").index)
+            elif state == "working":
+                out[tid] = {"state": state, "sid": tid, "lost": True, "why": "it helps a session that Codex has put away"}
+        return list(out.values())
 
     def state(self, tid):
         """(status type, whether it waits at a question) of one thread now."""
@@ -480,7 +491,7 @@ def codex_own(p):
     if not main:
         return None
     return {"state": state, "sid": main[0], "cwd": main[1].get("cwd"), "batch": main[1].get("source") == "exec",
-            "record": main[1]["record"]}
+            "helpers": [t for t, _ in threads if t != main[0]], "record": main[1]["record"]}
 
 
 # --- where a session is: herdr, tmux ---------------------------------------------------------
@@ -557,17 +568,25 @@ def program(p, name, usual):
 
 # --- putting it together ----------------------------------------------------------------------
 
-def jobs(kind, sid, pid, table, envs):
-    """The commands a session runs that haven't ended: the topmost processes that carry its ID. Not its
+def left_behind(p):
+    """Whether a process is a helper that a command leaves running for the next one, with nothing to
+    lose: podman's pause process, the shared connection of ssh, a program that holds keys."""
+    return (base(p) == "catatonit" and p["argv"][1:2] == ["-P"]) or \
+        (p["comm"] == "ssh" and p["argv"][:1] != [] and p["argv"][0].startswith("ssh: ")) or \
+        base(p) == "ssh-agent" or (base(p) in ("gpg-agent", "keyboxd", "dirmngr") and "--daemon" in p["argv"])
+
+
+def jobs(kind, sids, pid, table, envs):
+    """The commands a session runs that haven't ended: the topmost processes that carry its ID, or one of its helpers'. Not its
     helpers: an MCP server of Claude's stays in Claude's own process session, a command gets one of its
     own; agy says in the environment what a process is for. Not what runs in a terminal multiplexer either: one started from a session
     hands its ID to everything a person does in it."""
     var, found = JOB_ID[kind], []
     for q, p in table.items():
-        if q == pid or envs.get(q, {}).get(var) != sid:
+        if q == pid or envs.get(q, {}).get(var) not in sids or p["left"]:
             continue
         up = p["ppid"]
-        if envs.get(up, {}).get(var) == sid and up != pid:
+        if envs.get(up, {}).get(var) in sids and up != pid:
             continue                                       # below another one of them
         chain, seen = p, set()
         while chain and chain["pid"] not in seen and not chain["mux"]:
@@ -723,7 +742,7 @@ def find(job):
                 elif s["kind"] == "codex" and word == "blocked" and s["state"] == "working":
                     s["state"] = "waiting"
         if isinstance(s.get("sid"), str):
-            s["jobs"] = max(s.get("jobs") or 0, len(jobs(s["kind"], s["sid"], p["pid"], table, envs)))
+            s["jobs"] = max(s.get("jobs") or 0, len(jobs(s["kind"], {s["sid"], *s.get("helpers", ())}, p["pid"], table, envs)))
         s["route"], s["noway"] = (None, s["why"]) if s.get("lost") else route(s, p)
         if s.get("editor") and s.get("sid"):
             s["route"], s["noway"] = None, "it runs in an editor, where hb can't reach it"

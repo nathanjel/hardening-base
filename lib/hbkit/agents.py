@@ -51,7 +51,8 @@ def tty_name(nr):
 
 def process(pid):
     """One process from /proc as a dict, or None when it is gone (or a zombie). agent says which agent
-    it is, if any, and mux which terminal multiplexer's server. Of any other process only the first
+    it is, if any, mux which terminal multiplexer's server, left that it only stayed behind a command. Of
+    any other process only the first
     words of its command line are kept: root reads all of them."""
     d = os.path.join(agentlook.proc(), str(pid))
     try:
@@ -72,7 +73,7 @@ def process(pid):
             p[name] = os.readlink(os.path.join(d, name))
         except OSError:
             p[name] = ""
-    p["agent"], p["mux"] = kind(p), agentlook.multiplexer(p)
+    p["agent"], p["mux"], p["left"] = kind(p), agentlook.multiplexer(p), agentlook.left_behind(p)
     if not p["agent"]:
         p["argv"] = [a[:200] for a in p["argv"][:3]]
     return None if p["state"] in "ZXx" else p
@@ -307,26 +308,11 @@ def doing(s):
     return f"{title(s)}, {what}"
 
 
-def belongs(p, table):
-    """Which agent session started a process: {"ids": [...], "pids": [...]}, both empty when none did.
-    ids are the sessions its environment names, pids the agents it runs below. Not through a terminal
-    multiplexer: what runs in its panes is whoever's types there, though the server may have been
-    started by an agent and hand its environment on."""
-    pids, found = [], {"ids": [], "pids": []}
-    for q in agentlook.above(p["pid"], table):
-        if table[q]["mux"]:
-            if not pids:
-                return found
-            break
-        if table[q]["agent"] and not helper(table[q], table[q]["agent"]):
-            pids.append(q)
-    env = agentlook.environ(p["pid"])
-    return {"ids": [clean(env[v]) for v in agentlook.JOB_ID.values() if env.get(v)], "pids": pids}
-
-
 # a shell that only waits for its user: no script, no command
 SHELLS = {"bash", "zsh", "sh", "dash", "fish", "ksh", "tcsh", "csh"}
 CLIENTS = {"tmux", "screen", "herdr", "zellij", "dtach", "abduco"}      # a person looking at other panes
+VIEWERS = {"btop", "htop", "top", "atop", "glances", "nvtop", "iotop", "iftop", "nethogs", "less", "more", "man", "tail",
+           "journalctl", "dmesg"}                                      # they only show something: nothing to lose
 
 
 def at_prompt(p):
@@ -334,8 +320,8 @@ def at_prompt(p):
 
 
 def panes_at_work(table):
-    """The panes of terminal multiplexers whose foreground job is more than a shell at its prompt and no
-    coding agent: busy reasons, each with its terminal."""
+    """The panes of terminal multiplexers whose foreground job is more than a shell at its prompt, no
+    coding agent and no viewer (btop, less): busy reasons, each with its terminal."""
     panes, found = {}, []
     for pid, p in table.items():
         if p["tty"] and p["pgrp"] == p["tpgid"]:
@@ -348,7 +334,8 @@ def panes_at_work(table):
                     break
     for (mux, tty), jobs in sorted(panes.items()):
         job = min(jobs, key=lambda p: (p["pid"] != p["tpgid"], p["pid"]))     # the job's first process
-        if any(p["agent"] for p in jobs) or at_prompt(job) or (agentlook.base(job) in CLIENTS and not job["mux"]):
+        if any(p["agent"] for p in jobs) or at_prompt(job) or all(agentlook.base(p) in VIEWERS for p in jobs) or \
+                (agentlook.base(job) in CLIENTS and not job["mux"]):
             continue
         found.append({"why": f"{mux} pane {tty.removeprefix('/dev/')} ({user_name(job['uid'])}) runs {clean(agentlook.base(job), 40)}",
                       "tty": tty, "pid": job["pid"]})

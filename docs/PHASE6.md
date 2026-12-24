@@ -15,32 +15,39 @@ runbook in `local/`.
 **How a night goes.** At 04:30 `hb upgrade run` takes a read-only snapshot
 of `/` (kept `upgrade.snapshot_days`; with 0 there is none, and the backup
 at 04:00 is the way back), runs `dnf upgrade --refresh -y`, then
-refreshes the held snaps and reboots, each only if the box is idle. A microk8s
-refresh restarts Kubernetes, so it waits like a reboot. A reboot happens only
-when `dnf needs-restarting -r` asks for one (or a newer kernel is installed).
-While busy, the next run at 05:00, 05:30 ... tries again; after
-`upgrade.window_end` it waits for the next night. Each step happens at most
-once a night.
+refreshes the held snaps, only if the box is idle, and reboots. A reboot happens
+only when `dnf needs-restarting -r` asks for one (or a newer kernel is
+installed). While busy, the next run at 05:00, 05:30 ... tries again. At the end
+of the window the reboot comes even if work is left open, unless one of the
+reasons below stops it: then the next night tries again. Each step happens at
+most once a night.
 
-**Idle** means every `busy.d` check passes:
+**Idle** means every `busy.d` check passes. A reboot closes security holes, so
+work that was left open only delays it, within the window:
 
-| Check | Busy when |
-|---|---|
-| `sessions` | someone typed in a terminal (SSH, console, a tmux, screen or herdr pane) or the web shell within `busy.idle_minutes` |
-| `terminals` | a pane of tmux, screen or herdr runs something other than a shell at its prompt: an editor, a job, a script |
-| `agents` | a coding agent (Claude Code, Codex, agy) works, has commands running, or can't be asked |
-| `builds` | a process in `busy.processes` runs (make, cargo, pytest, dnf, ...), or an image build |
-| `load` | the 5-minute load average is at or above `busy.max_load` |
-| `jobs` | hb's backup, its maintenance or the cleanup is running |
-| `hold` | `hb upgrade hold 8h` is in effect |
-| `asterisk-calls` | a call is up, or Asterisk can't be asked |
+| Check | Busy when | At the window's end |
+|---|---|---|
+| `hold` | `hb upgrade hold 8h` is in effect | stops the reboot |
+| `sessions` | someone typed in a terminal (SSH, console, a tmux, screen or herdr pane) or the web shell within `busy.idle_minutes` | stops it |
+| `asterisk-calls` | a call is up, or Asterisk can't be asked | stops it |
+| `jobs` | one of hb's own jobs is running: the backup, its maintenance, the dumps, the cleanup, the restore drill | stops it |
+| a check of your own in `busy.d` | it says so | stops it |
+| `agents` | a coding agent (Claude Code, Codex, agy) works, has commands running, or can't be asked | no, once it was told (below) |
+| `terminals` | a pane of tmux, screen or herdr runs something other than a shell at its prompt: an editor, a job, a script. Programs that only show something (btop, top, less, `tail`) don't count | no |
+| `builds` | a process in `busy.processes` runs (make, cargo, pytest, ...), or an image build | no |
+| `load` | the 5-minute load average is at or above `busy.max_load` | no |
+| `connections` | a client is connected to one of `busy.ports` | no |
 
-So leaving an editor open in tmux means no reboot that night. A
-reboot that has waited 7 days shows in `hb check` and in capitals in the
-digest. With `upgrade.force_after_days` set, it then happens even when busy.
+The window's end is 06:57 on a box with agent sessions, and the last run (06:30) on
+one without. A package tool (dnf, rpm, apt) that is running always stops it. So save
+your files when you leave: an editor left open in tmux delays the reboot to the end
+of the window, and ends with it. To keep the box up for something that must run through
+the night, use `sudo hb upgrade hold 12h`. A reboot that has waited 7 days shows
+in `hb check` and in capitals in the digest. With `upgrade.force_after_days` set,
+it then happens even when busy, but not during a hold.
 
-**Coding agents** are told before a reboot. When one is due and nothing but
-agents keeps the box busy, hb tells every session of Claude Code, Codex and
+**Coding agents** are told before a reboot. When one is due and nobody is there
+(no typing, call or backup), hb tells every session of Claude Code, Codex and
 agy, idle ones too: a reboot comes, `/tmp` goes with it, finish or stop at a safe
 point. An open question is cancelled for that, never answered. Then hb waits:
 
@@ -48,8 +55,8 @@ point. An open question is cancelled for that, never answered. Then hb waits:
   `upgrade.agent_grace` (15 minutes) and finished, and nothing else is busy.
 - At the end of the window (06:57 for `window_end = "07:00"`) it reboots even
   if an agent that was told still works. Who does is reminded 15 minutes before.
-- A person typing, a call, a backup or a job in a terminal still stops it then.
-  The agents hear that it is called off, and the next night tries again.
+- What the table says stops it, still does. The agents hear then that it is
+  called off, and the next night tries again.
 - A session hb has no way to tell (agy outside herdr, Claude Code that skips
   permission prompts without `"crossSessionInbound": "accept"` in its settings)
   means no notice and no reboot. `hb check` names it from the first night.
@@ -57,9 +64,12 @@ point. An open question is cancelled for that, never answered. Then hb waits:
 `hb upgrade agents` lists the sessions and how hb would tell each;
 `hb upgrade agents test PID` sends one a harmless message and says whether it
 was read. `hb upgrade hold 1h` calls off a reboot that is being waited for.
-`hb upgrade now` tells the agents too, and reboots when their time is over. hb
-saves nothing for them, and a session that was told stays stopped after the
-reboot until you resume it.
+`hb upgrade now` tells the agents too, and reboots when their time is over, 17
+minutes after your yes, whatever they do and whoever types meanwhile. It waits up
+to 15 minutes longer for a call, for a backup that began since, or for an agent that
+read the notice late and hasn't finished; if that isn't enough, it calls the reboot
+off. hb saves nothing for the agents, and a session that was told stays stopped after
+the reboot until you resume it.
 
 **The digest** at 06:45 reads what's already collected (every check, last
 night's upgrade, the event log) and writes a page to `/var/lib/hb/digest/` and

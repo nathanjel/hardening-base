@@ -159,10 +159,12 @@ sudo hb upgrade agents          # the Claude Code, Codex and agy sessions here, 
 sudo hb upgrade agents test PID # send one a harmless message, and see whether it is read
 ```
 
-- **A reboot waits** for an idle box: no typing in a terminal for `busy.idle_minutes`, no build,
-  no call, low load, no backup running. A tmux pane running anything but a shell counts as work;
-  leave panes at a prompt when you go. After 7 days of waiting the check warns;
-  `upgrade.force_after_days` reboots anyway after that many.
+- **A reboot waits** for an idle box, within the night's window. At its end (06:57, or 06:30 on a box
+  without coding agents) it comes even if a build runs, an editor is open in tmux or a coding agent
+  that was told still works. Only these stop it then, until the next night: `hb upgrade hold`, typing
+  in a terminal within `busy.idle_minutes`, a call, a backup, a package tool. Something must run
+  through the night: `sudo hb upgrade hold 12h`. After 7 days of waiting the check warns;
+  `upgrade.force_after_days` reboots anyway after that many, unless there is a hold.
 - **A failed update** stops the night's snap refresh and reboot. `hb upgrade status` says why.
   An `upgrade.after` step that keeps failing (a config test after an upgrade, say) stays pending
   until it passes or you run `sudo hb upgrade forget UNIT`.

@@ -48,27 +48,30 @@ Each night, once:
   4. snap refresh of upgrade.snaps, only when the box is idle (upgrade.refresh_snaps
      false: never, they are only held)
   5. a reboot when dnf needs-restarting -r asks for one (or another kernel is set to
-     boot), only when the box is idle. upgrade.reboot = "never": no reboot, it waits
+     boot), as soon as the box is idle. upgrade.reboot = "never": no reboot, it waits
      for you, and the check and the digest say so
 Idle means every busy.d check passes (no recent typing in a terminal or the
 web shell, no calls, low load, no builds, no tmux, screen or herdr pane running
-anything but a shell, no coding agent at work, no backup, no hold). Busy: the next run tries again, until
-upgrade.window_end, then the next night. A reboot waiting 7 days shows in
+anything but a shell or a viewer such as btop, no coding agent at work, no backup, no hold). Busy: the
+next run tries again. The night's last one reboots although a build runs, the load is high or an
+editor is open; a hold, typing, a call or a backup stops it until the next night. A reboot waiting 7 days shows in
 hb check and the digest; with upgrade.force_after_days set it then happens even
-when busy. Each step that changes the box (the dnf transaction, each upgrade.extra
+when busy, but not during a hold. Each step that changes the box (the dnf transaction, each upgrade.extra
 one, the snap refresh, the reboot) starts only inside [upgrade.start,
 upgrade.window_end), asked just before it starts; one that has started finishes.
 Fedora release upgrades stay manual.
 
 Coding agents (Claude Code, Codex, agy) are told before a reboot, idle ones too: they may keep
-files in /tmp, which a reboot empties. The first run that finds nothing but agents in the way
+files in /tmp, which a reboot empties. The first run that finds nobody typing, no call, backup or hold
 tells every session, and stays: the box reboots once each has read the notice, had
 upgrade.agent_grace (15 minutes) and finished. Three minutes before window_end it reboots even if
-one that was told still works (reminded once, agent_grace before); a person typing, a call, or
-another job of the box still stops it then, and the agents hear that it is called off. One notice a
+one that was told still works (reminded once, agent_grace before); a person typing, a call, a
+backup or a hold still stops it then, and the agents hear that it is called off. One notice a
 night. An open question is cancelled for the notice, never answered; a text is typed only into
 an empty input line. A session hb has no way to tell: no notice and no reboot, and the check names
-it. hold, while a reboot is waited for, calls it off.
+it. hold, while a reboot is waited for, calls it off. hb upgrade now goes by its user's yes: the
+reboot comes agent_grace later whoever types, and waits at most as long again for an agent that read
+the notice late, for a call, or for a backup that began since.
 
 On Debian and Ubuntu, unattended-upgrades installs the updates, as the distribution sets it up
 (apt's daily timers; what it takes: its Allowed-Origins in
@@ -899,6 +902,8 @@ def do_run(cfg, manual=False, now=None):
     failed = night_failed(st)
     if failed:
         log(f"no snap refresh or reboot tonight: {failed}")
+    if not manual:
+        let_jobs_finish()
     busy = util.busy(skip=("agents",))                     # a snap refresh ends no session
     if cfg["upgrade"]["snaps"] and cfg["upgrade"]["refresh_snaps"] and "snaps" not in st and not failed:
         wait = late() or (busy[0] if busy and not (manual and util.ask(f"busy ({busy[0]}); refresh snaps anyway?")) else "")
@@ -956,7 +961,7 @@ def do_run(cfg, manual=False, now=None):
         r["busy"] = "agent sessions here: they are told first"
         save_state(st)
         return due                                         # main: wait_for_agents(), without the lock
-    return plain_reboot(st, due, reasons, lambda: look_now(cfg))
+    return plain_reboot(st, due, reasons, lambda: look_now(cfg), last_run(cfg, now))
 
 
 class Due:
@@ -995,18 +1000,38 @@ def waits(st, why, agents_why=None, text="reboot waits"):
     return 0
 
 
-def plain_reboot(st, due, reasons, again):
+def last_run(cfg, now=None):
+    """Whether no other run of the timer comes before upgrade.window_end tonight, by the times hb install
+    gives it: upgrade.start, then every 30 minutes. (systemd names no next time while a run goes on.)"""
+    now = now or datetime.datetime.now()
+    start, end = (datetime.datetime.combine(now.date(), hhmm(cfg["upgrade"][k])) for k in ("start", "window_end"))
+    step = datetime.timedelta(minutes=30)
+    return now >= start + (end - start - datetime.timedelta(minutes=1)) // step * step
+
+
+def let_jobs_finish(clock=None):
+    """Wait while one of hb's jobs runs, 10 minutes at most: some start by the clock, together with this."""
+    clock = clock or notice.Clock()
+    until = clock.now() + 600
+    while util.run(os.path.join(util.HB_ROOT, "busy.d", "jobs"))[0] == 1 and clock.now() < until:
+        clock.sleep(15)
+
+
+def plain_reboot(st, due, reasons, again, last=False):
     """The reboot of a box without agent sessions: at once, when nothing keeps it busy. again: a last
-    look, after the notice to the owner (a session may have come meanwhile)."""
-    hard = [r for r in reasons if r["check"] in notice.HARD]   # mid-transaction: never forced (unattended-upgrades
-    if reasons and (hard or not due.forced):                   # runs on its own timer, maybe in the window)
-        return waits(st, (hard or reasons)[0]["why"])
+    look, after the notice to the owner (a session may have come meanwhile). last: no other run comes
+    tonight, so what may only delay it (notice.SOFT: an open editor, a build) counts no more."""
+    def stops(reasons):                                        # mid-transaction: never forced (unattended-upgrades
+        hard = [r for r in reasons if r["check"] in notice.HARD]     # runs on its own timer, maybe in the window)
+        return hard or [r for r in reasons if (r["check"] == "hold" if due.forced else not (last and r["check"] in notice.SOFT))]
+    if stops(reasons):
+        return waits(st, stops(reasons)[0]["why"])
     if reasons:
-        util.notify("warn", "upgrade.reboot", f"rebooting although busy ({reasons[0]['why']})")
+        util.notify("warn" if due.forced else "info", "upgrade.reboot", f"rebooting although busy ({reasons[0]['why']})")
 
     def late():
         reasons, found = again()
-        left = [r["why"] for r in reasons if r["check"] in notice.HARD or not due.forced]
+        left = [r["why"] for r in stops(reasons)]
         return left[0] if left else f"{agents.title(found[0])} came meanwhile" if found else due.late()     # the window last
     return reboot(st, due.why, late)
 
@@ -1018,15 +1043,11 @@ def now_or_not(cfg, st, due, reasons, found):
         log(f"first: {due.failed}")
     log(f"a reboot is needed: {due.why}" + (f"; busy: {'; '.join(r['why'] for r in reasons)}" if reasons else ""))
     rc = 2 if due.failed else 0
-    try:
-        tty = os.ttyname(0)
-    except OSError:
-        tty = ""
-    shown = notice.shown_now(reasons, found, tty)
+    shown = notice.shown_now(reasons, found)
     if not found:
         def late():                                        # yes was to what was shown, not to what began since
             since, came = look_now(cfg)
-            left = notice.holds("end", since, [], {"shown": shown}, time.time(), quiet_seconds(cfg))
+            left = notice.holds("end", since, [], {"by": "now", "shown": shown}, time.time(), quiet_seconds(cfg))
             return left[0] if left else f"{agents.title(came[0])} came meanwhile" if came else ""
         if util.ask("reboot now?"):
             return reboot(st, due.why, late) or rc
@@ -1041,8 +1062,9 @@ def now_or_not(cfg, st, due, reasons, found):
     if not util.ask(f"tell the agents ({n}) and reboot {grace + notice.TELLING // 60} minutes from now, whatever they do?"):
         save_state(st)
         return rc or 1
-    now = time.time()
-    note = notice.new_note(due.why, now, grace * 60, now + notice.TELLING + grace * 60, by="now", shown=shown)
+    now = time.time()                                      # who reads it late has the grace, too: that much later at most
+    shown = [x for x in shown if x[0] != "asterisk-calls"]  # there is time to let a call end, and the next one
+    note = notice.new_note(due.why, now, grace * 60, now + notice.TELLING + 2 * grace * 60, by="now", shown=shown)
     notice.save(note)
     save_state(st)
     util.run("systemctl", "reset-failed", "hb-upgrade-now.service")
@@ -1053,7 +1075,8 @@ def now_or_not(cfg, st, due, reasons, found):
         notice.save(note)
         print(f"error: the wait couldn't be started ({err.strip()}): no reboot", file=sys.stderr)
         return 2
-    print(f"the agents are being told; the box reboots at {notice.hm(note['end'])}. sudo hb upgrade hold 1h calls it off")
+    print(f"the agents are being told; the box reboots at {notice.hm(note['first'])} ({notice.hm(note['end'])} at the latest, when "
+          "one reads it late, or a call or a backup has to end first). sudo hb upgrade hold 1h calls it off")
     return rc
 
 
@@ -1072,7 +1095,7 @@ def wait_for_agents(cfg, due, clock=None):
     while True:
         reasons, found = look_now(cfg, clock)
         if not found:                                      # gone meanwhile (or they can't be told: a hard reason)
-            return plain_reboot(st, due, reasons, lambda: look_now(cfg))
+            return plain_reboot(st, due, reasons, lambda: look_now(cfg), last_run(cfg, datetime.datetime.fromtimestamp(clock.now())))
         now = clock.now()                                  # the look may have taken its time
         left = notice.holds("notice", reasons, found, {"forced": due.forced}, now, quiet, clock.wall())
         cant = [f"{agents.title(s)}: {s['noway']}" for s in found if s["noway"]] if not due.forced else []

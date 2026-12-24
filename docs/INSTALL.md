@@ -192,6 +192,7 @@ What a night does depends on the distribution:
 
 "Busy" means any `busy.d` check says so: typing in a terminal within `busy.idle_minutes`, high
 load, a build, a tmux, screen or herdr pane running more than a shell, a call, a backup, `hb upgrade hold`.
+A build, load or an open editor only delays a reboot, to the end of the window.
 Coding agents (Claude Code, Codex, agy) are told before a reboot and get time to finish
 (`upgrade.agent_grace`; [PHASE6](PHASE6.md) has the details).
 

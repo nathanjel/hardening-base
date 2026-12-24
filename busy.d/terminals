@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -IB
 """Busy while a pane of tmux, screen or herdr, of any user, runs something other than a shell at its
-prompt: an editor, a job, a script, a connection to another box. A coding agent in a pane is left to
-busy.d/agents: an idle one holds nothing up. Read from /proc alone, so no server of a user's is asked."""
+prompt: an editor, a job, a script, a connection to another box. A program that only shows something
+(btop, less, tail) doesn't count. A coding agent in a pane is left to busy.d/agents: an idle one holds
+nothing up. Read from /proc alone, so no server of a user's is asked."""
 import os
 import sys
 

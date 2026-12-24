@@ -1,7 +1,6 @@
 #!/usr/bin/python3 -IB
 """Busy while a build, test or package job runs: a process named in busy.processes, or an
-image build (docker build, docker buildx, podman build). Each names the agent session it belongs to,
-when one started it."""
+image build (docker build, docker buildx, podman build)."""
 import os
 import sys
 
@@ -9,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), os.
 import hbkit.start  # noqa: E402,F401  (first: Python 3.11+, and a quiet end when the output pipe closes)
 from hbkit import agents, busy, config  # noqa: E402
 
-names, found = set(config.load()["busy"]["processes"]), []
+names, found = set(config.load()["busy"]["processes"]), {}
 try:
     table = agents.processes()
 except agents.TooMuch as e:
@@ -17,10 +16,11 @@ except agents.TooMuch as e:
 for pid, p in sorted(table.items()):
     words = [agents.agentlook.base(p), *p["argv"][1:3]]
     if p["comm"] in names:
-        why = f"{p['comm']} is running (pid {pid})"
+        what = p["comm"]
     elif words[0] in ("docker", "podman") and ("build" in words[1:] or "buildx" in words[1:]):
-        why = f"an image build is running (pid {pid})"
+        what = "an image build"
     else:
         continue
-    found.append({"why": why, "pid": pid, **agents.belongs(p, table)})
-busy.answer(found)
+    found.setdefault(what, []).append(pid)
+busy.answer([{"why": f"{what} is running (" + (f"{len(pids)} processes)" if len(pids) > 1 else f"pid {pids[0]})")}
+             for what, pids in found.items()])

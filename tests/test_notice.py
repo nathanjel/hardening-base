@@ -5,10 +5,14 @@ import datetime
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_agents import SID, TID, Box, pts  # noqa: E402
@@ -44,8 +48,11 @@ class HoldsTest(unittest.TestCase):
 
     def test_the_boxs_own_reasons(self):
         s = session()
-        for check in ("asterisk-calls", "jobs", "hold", "connections", "terminals", "package tool", "processes", "someones-own-check"):
+        for check in ("asterisk-calls", "jobs", "hold", "package tool", "processes", "someones-own-check"):
             self.assertEqual(self.cells([{"check": check, "why": "x"}], [s], read=at("04:33")), [True] * 3, check)
+        for check in ("terminals", "builds", "load", "connections"):                                       # they only delay it
+            self.assertEqual(self.cells([{"check": check, "why": "x"}], [s], read=at("04:33")), [False, True, False], check)
+            self.assertEqual(self.cells([{"check": check, "why": "x"}], [s]), [False, True, True], check)     # not told
         self.assertEqual(self.cells([], [s], read=at("04:33")), [False] * 3)
 
     def test_sessions(self):
@@ -64,26 +71,14 @@ class HoldsTest(unittest.TestCase):
             self.assertEqual(self.cells([], [s], read=read), want, (s, read))
         empty = session(kind="codex", sid="", route="nothing to tell")
         self.assertEqual(self.cells([], [empty]), [False] * 3)
-
-    def test_builds(self):
-        s, read = session(), at("04:33")
-        mine = {"check": "builds", "why": "make is running", "ids": ["sid-50"], "pids": []}
-        below = {"check": "builds", "why": "make is running", "ids": [], "pids": [50]}
-        for b in (mine, below):
-            self.assertEqual(self.cells([b], [s], read=read), [False, True, False])
-            self.assertEqual(self.cells([b], [s]), [False, True, True])                                   # never told
-        for b in ({"check": "builds", "why": "x", "ids": ["sid-of-a-closed-one"], "pids": []}, {"check": "builds", "why": "x"}):
-            self.assertEqual(self.cells([b], [s], read=read), [True] * 3)
-        service = session(service=True, kind="codex", sid="t-1")                    # its pid is everyone's
-        self.assertEqual(self.cells([below], [service], read=read), [True] * 3)
-
-    def test_load(self):
-        load, read = {"check": "load", "why": "5-minute load 9"}, at("04:33")
-        build = {"check": "builds", "why": "x", "ids": ["sid-50"]}
-        self.assertEqual(self.cells([load], [session()], read=read), [True] * 3)                           # not an agent's
-        self.assertEqual(self.cells([load], [session(state="working")], read=read), [False, True, False])
-        self.assertEqual(self.cells([load], [session(jobs=1)], read=read), [False, True, False])
-        self.assertEqual(self.cells([load, build], [session()], read=read), [False, True, False])
+        s = session(state="idle")
+        for idle, want in ((("06:54", "06:56"), False),                                                      # a person waits: it has finished
+                           (("06:55", "06:56"), True),                                                     # or is about to go on:
+                           (("06:55", "06:55"), True), (None, True)):                                      # the look took two minutes
+            note = {"by": "now", "first": at("04:47"), "grace": GRACE,
+                    "sessions": {s["key"]: {"read": at("06:50"), "idle": idle and [at(t) for t in idle]}}}
+            self.assertEqual(bool(notice.holds("end", [], [s], note, at("06:57"), QUIET)), want, idle)
+            self.assertTrue(notice.holds("end", [], [s], {**note, "by": "night"}, at("06:57"), QUIET))      # at night each has its time
 
     def test_people(self):
         s, read = session(), at("04:33")
@@ -108,7 +103,7 @@ class HoldsTest(unittest.TestCase):
         s, read, f = session(), at("04:33"), {"forced": True}
         for check in ("asterisk-calls", "terminals", "sessions", "load"):
             self.assertEqual(self.cells([{"check": check, "why": "x"}], [s], read=read, **f), [False] * 3)
-        for check in ("package tool", "processes"):
+        for check in ("package tool", "processes", "hold"):
             self.assertEqual(self.cells([{"check": check, "why": "x"}], [s], read=read, **f), [True] * 3)
         self.assertEqual(self.cells([], [session(noway="x", route="")], **f), [False] * 3)
         self.assertEqual(self.cells([], [session(state="working")], read=read, **f), [False, True, False])
@@ -116,26 +111,25 @@ class HoldsTest(unittest.TestCase):
         self.assertEqual(self.cells([], [s], read=at("06:50"), **f), [False, True, True])
 
     def test_what_was_shown_to_who_said_yes(self):
-        s, t = session(noway="x", route="", prompted=at("06:30")), int(at("06:40"))
-        mine, other = ({"check": "sessions", "why": "x", "tty": f"/dev/pts/{n}", "at": t} for n in (3, 4))
-        call, job, pane = {"check": "asterisk-calls", "why": "1 call"}, {"check": "jobs", "why": "hb-backup is running"}, \
-            {"check": "terminals", "why": "x", "tty": "/dev/pts/5", "pid": 7}
+        s, typed = session(noway="x", route=""), {"check": "sessions", "why": "x", "tty": "/dev/pts/4", "at": int(at("06:40"))}
+        call, job = {"check": "asterisk-calls", "why": "1 call"}, {"check": "jobs", "why": "hb-backup is running"}
         hold = {"check": "hold", "why": "until 08:00", "until": 1}
-        seen = [call, mine, other, job, pane, hold]
-        shown = {"shown": json.loads(json.dumps(notice.shown_now(seen, [s], "/dev/pts/3")))}               # as the unit reads it
-        self.assertEqual(self.cells([{"check": "package tool", "why": "x"}], [s], **shown), [True] * 3)
+        seen = [call, job, hold]
+        ordered = {"by": "now", "shown": json.loads(json.dumps(notice.shown_now(seen, [s])))}              # as the unit reads it
+        self.assertEqual(self.cells([{"check": "package tool", "why": "x"}], [s], **ordered), [True] * 3)
         for reasons, found, want in ((seen, [s], False),
-                                     ([{**mine, "at": t + 60}], [s], False),                               # their own terminal
-                                     ([{**other, "at": t + 60}], [s], True),                               # somebody went on there
-                                     ([{**call, "why": "2 calls"}], [s], False),
+                                     ([typed], [s], False),                                                # their answer, or anyone
+                                     ([], [{**s, "prompted": at("06:41")}], False),                        # "stop now, please"
+                                     ([{**call, "why": "2 calls"}], [s], True),                            # one more
                                      ([{"check": "jobs", "why": "hb-restore is running"}], [s], True),     # another job
-                                     ([{**pane, "pid": 8}], [s], True),
                                      ([job, {"check": "jobs", "why": "hb-restore is running"}], [s], True),
                                      ([{"check": "hold", "why": "until 08:00", "until": 2}], [s], True),    # given again since
-                                     ([{"check": "load", "why": "x"}], [s], True),                         # not shown at all
-                                     ([], [{**s, "prompted": at("06:31")}], True),                         # a new prompt to it
+                                     ([{"check": "someones-own-check", "why": "x"}], [s], True),           # not shown at all
                                      ([], [s, session(51, noway="x", route="")], True)):
-            self.assertEqual(self.cells(reasons, found, **shown), [want] * 3, (reasons, found))
+            self.assertEqual(self.cells(reasons, found, **ordered), [want] * 3, (reasons, found))
+        lost = {"by": "now", "shown": notice.shown_now([], [session()])}                                   # could be told when shown
+        self.assertEqual(self.cells([], [session(noway="it doesn't answer", route="")], **lost), [True] * 3)
+        self.assertEqual(self.cells([typed], [session()], read=at("04:33")), [True] * 3)                   # nobody ordered it
 
 
 class Night:
@@ -265,7 +259,7 @@ class NightTest(unittest.TestCase):
     def test_the_end_of_the_window_comes_first(self):
         n = Night(self, "04:32")
         n.found = [session(50, "working"), session(51)]
-        n.reasons = [{"check": "builds", "why": "make is running", "ids": ["sid-50"]}, {"check": "load", "why": "load 12"}]
+        n.reasons = [{"check": "builds", "why": "make is running"}, {"check": "load", "why": "load 12"}]
         self.assertEqual(n.go(), ("reboot", "06:57"))
         self.assertEqual(n.told("reminder"), [("06:40", 50)])             # only who still works, once
         self.assertEqual([c for _, w, _, c in n.sent if w == "reminder"], [False])
@@ -280,7 +274,7 @@ class NightTest(unittest.TestCase):
 
     def test_somebody_there_at_the_end(self):
         for reason in ({"check": "sessions", "why": "input on /dev/pts/3", "tty": "/dev/pts/3", "at": at("06:50")},
-                       {"check": "jobs", "why": "hb-backup is running"}, {"check": "terminals", "why": "tmux pane runs vim"}):
+                       {"check": "jobs", "why": "hb-backup is running"}, {"check": "asterisk-calls", "why": "1 call"}):
             n = Night(self, "04:32")
             n.found = [session(50, "working"), session(51)]
             n.at("06:50", lambda r=reason: n.reasons.append(r))
@@ -392,12 +386,20 @@ class NightTest(unittest.TestCase):
         self.assertEqual(n.go()[0], "no reboot")
         self.assertIn("too short to tell the agents 15 minutes before", n.why())
 
-    def test_steady_load_of_something_else(self):
-        n = Night(self, "06:30")
-        n.ticks, n.found = [], [session(50)]
-        n.reasons = [{"check": "load", "why": "5-minute load 9"}]
-        self.assertEqual(n.go(), ("no reboot", "06:40"))
-        self.assertEqual(n.sent, [])                                      # nobody is woken for nothing
+    def test_what_is_left_open_only_delays_it(self):
+        """A forgotten editor, a build, load: the agents are told all the same, and the reboot comes at the end."""
+        for check in notice.SOFT:
+            n = Night(self, "04:32")
+            n.found = [session(50)]
+            n.reasons = [{"check": check, "why": "tmux pane runs vim"}]
+            self.assertEqual(n.go(), ("reboot", "06:57"), check)
+            self.assertEqual((n.told("notice"), n.told("off")), ([("04:32", 50)], []))
+            self.assertIn("the reboot comes although tmux pane runs vim", sys.stdout.getvalue())
+        n = Night(self, "04:32")
+        n.found = [session(50)]
+        n.reasons = [{"check": "builds", "why": "make is running"}]
+        n.at("05:10:30", n.reasons.clear)                                 # it gets to finish
+        self.assertEqual(n.go()[1][:4], "05:1")
 
     def test_hold_calls_it_off_at_once(self):
         n = Night(self, "04:32")
@@ -492,19 +494,17 @@ class NightTest(unittest.TestCase):
         n.at("04:40", back)
         self.assertEqual(n.go()[1][:4], "05:4")                           # an hour after the prompt, by any clock
 
-    def test_the_clock_set_back_takes_what_was_shown_with_it(self):
-        n = Night(self, "12:00")
-        s, t = session(50, prompted=int(at("12:00"))), int(at("12:00"))
-        typed = {"check": "sessions", "why": "x", "tty": "/dev/pts/4", "at": t}
-        note = notice.new_note("x", n.t, GRACE, n.t + 1020, by="now", shown=notice.shown_now([typed, {"check": "jobs", "why": "y"}], [s]))
-        note["keys"] = {"/dev/pts/4": {"person": 0, "own": t}}
+    def test_the_clock_set_back_takes_hbs_own_keys_with_it(self):
+        n = Night(self, "04:32")
+        note = notice.new_note("x", n.t, GRACE, at("06:57"), at("06:40"), by="night")
+        note["keys"] = {"/dev/pts/4": {"person": 0, "own": int(at("04:32"))}}
         w = notice.Wait(note, QUIET, n)
         n.step = 600
         w.look()
-        self.assertEqual((len(note["shown"]), len(note["keys"])), (3, 1))  # set forward: they still say what they said
+        self.assertEqual(len(note["keys"]), 1)                            # set forward: they still say what they said
         n.step = 600 - 3600
         w.look()
-        self.assertEqual((note["shown"], note["keys"]), ([["jobs", "y", 0]], {}))
+        self.assertEqual(note["keys"], {})
 
     def test_every_wait_has_its_own_id(self):
         Night(self)
@@ -532,6 +532,54 @@ class NightTest(unittest.TestCase):
         up.plain_reboot(st, up.Due("new kernel", late=lambda: "the window ended" if ended else ""), [], lambda: ended.append(1) or ([], []))
         self.assertIsNone(n.ended)
         self.assertEqual(up.load_state()["reboot"]["busy"], "the window ended")
+
+    def test_without_agents_the_last_run_of_the_night(self):
+        """What is left open delays the reboot to the night's last run; what stops it stops that one, too."""
+        vim, job, tool, hold = ({"check": c, "why": c} for c in ("terminals", "jobs", "package tool", "hold"))
+        for start, reasons, forced, boots in (("04:32", [], False, True), ("04:32", [vim], False, False), ("06:00:01", [vim], False, False),
+                                              ("06:30:01", [vim], False, True), ("06:30:01", [vim, job], False, False),
+                                              ("06:30:01", [vim, tool], False, False), ("04:32", [vim, job], True, True),
+                                              ("04:32", [tool], True, False), ("06:30:01", [vim, hold], True, False)):
+            n = Night(self, start)
+            n.reasons = reasons
+            up.wait_for_agents(n.cfg, up.Due("new kernel", forced), n)
+            self.assertEqual(bool(n.ended), boots, (start, reasons, forced))
+            if not boots:
+                self.assertEqual(n.why(), [r for r in reasons if r != vim or not up.last_run(n.cfg, datetime.datetime.fromtimestamp(n.t))][-1]["why"])
+        for start, boots in (("06:00:01", False), ("06:30:01", True)):    # and through the night's own run
+            n = Night(self, start)
+            n.reasons = [vim]
+            up.save_state({**up.load_state(), "night": datetime.date.today().isoformat(), "dnf": {"rc": 0}})
+            self.assertEqual(up.do_run(n.cfg, now=datetime.datetime.fromtimestamp(n.t)), 0)
+            self.assertEqual(bool(n.ended), boots, start)
+        n = Night(self, "06:30:01")                                       # one that came in the last look
+        up.plain_reboot(up.load_state(), up.Due("new kernel"), [vim], lambda: ([vim, job], []), True)
+        self.assertEqual((n.ended, n.why()), (None, "jobs"))
+
+    def test_the_last_run(self):
+        n = Night(self)
+        last = lambda text: up.last_run(n.cfg, datetime.datetime.fromtimestamp(at(text)))
+        for start, end, times in (("04:30", "07:00", {"04:30": False, "06:29:59": False, "06:30": True, "06:59": True}),
+                                  ("04:30", "05:01", {"04:32": False, "05:00": True}), ("04:30", "05:00", {"04:30": True}),
+                                  ("01:45", "03:45", {"02:45": False, "03:14": False, "03:15": True})):
+            n.cfg["upgrade"].update(start=start, window_end=end)          # hb install's times: every 30 minutes before the end
+            self.assertEqual({t: last(t) for t in times}, times)
+
+    def test_hbs_own_jobs_go_first(self):
+        """hb machines starts at the same minute as each run, and a backup can run into the first one."""
+        n, real, jobs = Night(self, "06:30:01"), up.util.run, [1, 1, 0]
+        up.util.run = lambda *c, **k: (jobs.pop(0) if len(jobs) > 1 else jobs[0], "", "") if c[0].endswith("busy.d/jobs") else real(*c, **k)
+        up.let_jobs_finish(n)
+        self.assertEqual((n.t, jobs), (at("06:30:31"), [0]))
+        jobs[:] = [1]                                                     # a long one: the busy check has it then
+        up.let_jobs_finish(n)
+        self.assertEqual(n.t, at("06:40:31"))
+        asked = []
+        self.addCleanup(setattr, up, "let_jobs_finish", up.let_jobs_finish)
+        up.let_jobs_finish = lambda: asked.append(1)
+        up.save_state({**up.load_state(), "night": datetime.date.today().isoformat(), "dnf": {"rc": 0}})
+        up.do_run(n.cfg, now=datetime.datetime.fromtimestamp(at("06:30:01")))
+        self.assertEqual(asked, [1])
 
     def test_nobody_is_told_after_the_last_call(self):
         n = Night(self, "06:39")
@@ -602,7 +650,7 @@ class AfterAnEndTest(unittest.TestCase):
     def test_now(self):
         n = Night(self, "12:00")
         n.found = [session(50, "working", prompted=int(at("11:55"))), session(51, noway="x", route="")]
-        n.reasons = [{"check": "sessions", "why": "input on /dev/pts/3", "tty": "/dev/pts/3", "at": 1}]
+        n.reasons = [{"check": "jobs", "why": "hb-backup is running"}, {"check": "terminals", "why": "herdr pane runs vim"}]
         asked = []
         self.addCleanup(setattr, up.util, "ask", up.util.ask)
         up.util.ask = lambda q: asked.append(q) or False
@@ -617,24 +665,114 @@ class AfterAnEndTest(unittest.TestCase):
         self.assertTrue(n.fake.did("systemd-run", "--unit=hb-upgrade-now"))
         self.assertFalse(n.fake.did("systemctl", "reboot"))
         note = notice.load()
-        self.assertEqual((note["by"], note["first"], note["last_call"]), ("now", note["end"], None))
-        self.assertIn(["sessions", "/dev/pts/3", 1], note["shown"])
+        self.assertEqual((note["by"], note["first"] - note["started"], note["end"] - note["first"], note["last_call"]),
+                         ("now", 120 + GRACE, GRACE, None))
+        self.assertIn(["jobs", "hb-backup is running"], note["shown"])
         self.assertIn("a reboot waits for the agents (0 told", up.waiting_line())                         # before its unit runs
         # the unit's own part: the window doesn't count, what was shown holds nothing
         n.t = note["started"]
         self.assertEqual(n.fake.calls[-1][-2:], ("wait", note["id"]))
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(up.do_wait(n.cfg, "2026-12-20 11:00:00"), 2)                                 # only its own
+        n.reasons.append({"check": "sessions", "why": "input on /dev/pts/3", "tty": "/dev/pts/3", "at": n.t + 60})     # their "y"
+        n.found[0]["prompted"] = int(n.t) + 120                                                           # "stop now, please"
         rc = up.end_wait(n.cfg, notice.Wait(note, QUIET, n))
-        self.assertEqual((rc, n.ended[0], n.t >= note["end"]), (0, "reboot", True))
+        self.assertEqual((rc, n.ended[0], n.t - note["first"]), (0, "reboot", 0))                         # though it still works
         self.assertEqual([p for _, p in n.told("notice")], [50])
+
+    def ordered(self, n):
+        """hb upgrade now's wait, from the yes to its end: (how, minutes after the first moment it could come)."""
+        with mock.patch.object(up, "time", types.SimpleNamespace(**{**vars(time), "time": lambda: n.t})), \
+                mock.patch.object(up.util, "ask", lambda q: True):
+            self.assertEqual(up.now_or_not(n.cfg, up.load_state(), up.Due("new kernel"), *up.look_now(n.cfg, n)), 0)
+        note = notice.load()
+        up.end_wait(n.cfg, notice.Wait(note, QUIET, n))
+        return (n.ended or ["no reboot"])[0], round((n.t - note["first"]) / 60, 1 if n.ended else 0)
+
+    def test_now_waits_for_who_reads_it_late(self):
+        for read, want in ((1, 0), (3, 1), (10, 8), (16.5, 15)):
+            n = Night(self, "12:00")
+            n.found = [session(50, "working", slow=True), session(51)]
+            key = n.found[0]["key"]
+            n.events.append((n.t + read * 60, lambda n=n, key=key: n.reads.update({(key, f"{agentlook.NOTICE}{notice.load()['id']}]"): n.t})))
+            how, after = self.ordered(n)
+            self.assertEqual(how, "reboot", read)
+            self.assertTrue(want - 1 <= after <= want + 1, (read, after))
+        idle, works, asks = {"state": "idle"}, {"state": "working"}, {"state": "waiting"}
+        for work, want in (((("12:14", idle),), 0),                       # read at 12:13; done before the first moment,
+                           ((("12:18:30", idle),), 4),                    # after it: two minutes idle are enough,
+                           ((("12:16:55", idle), ("12:17:05", works)), 11),            # an instant between two turns isn't,
+                           ((("12:16:30", idle), ("12:17:30", works), ("12:19:30", idle), ("12:20:30", works)), 11),       # nor two of them,
+                           ((("12:14", asks),), 11),                      # nor is a question,
+                           ((("12:14", {**idle, "jobs": 1}),), 11)):      # nor a job that goes on
+            n = Night(self, "12:00")
+            n.found = [session(50, "working", slow=True)]
+            key = n.found[0]["key"]
+            n.at("12:13", lambda n=n, key=key: n.reads.update({(key, f"{agentlook.NOTICE}{notice.load()['id']}]"): n.t}))
+            for t, what in work:
+                n.at(t, lambda n=n, what=what: n.found[0].update(what))
+            how, after = self.ordered(n)
+            self.assertEqual((how, want - 1 <= after <= want + 1), ("reboot", True), (work, after))
+        n = Night(self, "12:00")                                          # one that never does
+        n.found = [session(50, "working", slow=True)]
+        self.assertEqual(self.ordered(n), ("no reboot", 15))
+        self.assertEqual([p for _, p in n.told("off")], [50])
+
+    def test_now_and_what_begins_meanwhile(self):
+        call, job = {"check": "asterisk-calls", "why": "1 call"}, {"check": "jobs", "why": "hb-backup is running"}
+        for reason in (call, job):                                        # it goes first, if it doesn't take too long
+            n = Night(self, "12:00")
+            n.found = [session(50)]
+            n.at("12:10", lambda n=n, r=reason: n.reasons.append(r))
+            n.at("12:20:30", lambda n=n: n.reasons.clear())
+            how, after = self.ordered(n)
+            self.assertEqual((how, 3 <= after <= 5), ("reboot", True), after)
+        n = Night(self, "12:00")
+        n.found = [session(50)]
+        n.at("12:10", lambda: n.reasons.append(call))
+        self.assertEqual(self.ordered(n), ("no reboot", 15))
+        for shown, end, want in ((call, "12:25:30", (9, "reboot")), (call, None, (15, "no reboot")),      # a call gets to end, shown or not
+                                 (job, None, (0, "reboot"))):                                             # yes was to this backup
+            n = Night(self, "12:00")
+            n.found, n.reasons = [session(50)], [shown]
+            if end:
+                n.at(end, n.reasons.clear)
+            how, after = self.ordered(n)
+            self.assertEqual((round(after), how), want, (shown, end))
+        n = Night(self, "12:00")                                          # who turns up is told, while a full grace fits
+        n.found = [session(50)]
+        n.at("12:14", lambda: n.found.append(session(51)))
+        self.assertEqual((self.ordered(n)[0], len(n.told("notice"))), ("reboot", 2))
+        n = Night(self, "12:00")
+        n.found, n.reasons = [session(50, "working")], [{"check": "jobs", "why": "x"}]
+        n.at("12:01", n.reasons.clear)
+        n.at("12:03", lambda: n.reasons.append(job))
+        n.at("12:22", lambda: n.found.append(session(51, "waiting")))
+        self.assertEqual(self.ordered(n), ("no reboot", 15))
+        self.assertEqual((n.told("notice"), n.told("reminder")), ([("12:00", 50)], []))
+        n = Night(self, "12:00")
+        n.found = [session(50)]
+        n.at("12:05:30", lambda: n.reasons.append({"check": "hold", "why": "hb upgrade hold until 13:05", "until": 5}))
+        self.assertEqual(self.ordered(n)[0], "no reboot")
+        self.assertLess(n.t, at("12:08"))
+
+    def test_what_the_agents_are_told(self):
+        note = notice.new_note("x", at("12:00"), GRACE, at("12:32"), by="now")
+        text = notice.text_notice(note)
+        self.assertIn("It comes at 12:17 at the earliest and 12:32 at the latest, even if you still work. Be ready by 12:17:\n1. Finish", text)
+        self.assertNotIn("unless a person", text)
+        text = notice.text_notice(notice.new_note("x", at("04:30"), GRACE, at("06:57"), at("06:40"), by="night"))
+        self.assertIn("when every agent session here has finished, at 04:47 at the earliest. At 06:57 it comes even if you still work, "
+                      "unless a person or another job needs the machine then. Be ready by that time:\n1. Finish", text)
 
     def test_now_without_agents(self):
         """Yes is to what was shown: not to a package tool, nor to what began while the question stood."""
         n = Night(self, "12:00")
         self.addCleanup(setattr, up.util, "ask", up.util.ask)
         job, call = {"check": "jobs", "why": "hb-backup is running"}, {"check": "asterisk-calls", "why": "1 call"}
-        for before, after, boots in (([job], [job], True), ([], [], True), ([], [call], False), ([job], [call], False)):
+        yes = {"check": "sessions", "why": "input on /dev/pts/8 0 min ago", "tty": "/dev/pts/8", "at": 1e12}    # the answer itself
+        for before, after, boots in (([job], [job], True), ([], [], True), ([], [call], False), ([job], [call], False), ([], [yes], True),
+                                     ([call], [call], True), ([call], [{**call, "why": "2 calls"}], False)):
             n.reasons, n.ended = before, None
             up.util.ask = lambda q, a=after: n.__dict__.update(reasons=a) or True
             up.now_or_not(n.cfg, up.load_state(), up.Due("new kernel"), *up.look_now(n.cfg))
@@ -693,7 +831,7 @@ class ChecksTest(unittest.TestCase):
             self.box.add(60, 50, "bash", ["bash", "-c", "x"], env={"CLAUDE_CODE_SESSION_ID": SID})
             self.assertIn("has 1 command running", self.check("agents")[2][0]["why"])
 
-    def test_builds_and_whose_they_are(self):
+    def test_builds(self):
         self.box.add(10, 1, "bash", ["-bash"])
         self.box.add(11, 1, "python3", ["/usr/bin/python3", "-m", "http.server"])
         self.assertEqual(self.check("builds"), (0, "", []))
@@ -709,9 +847,11 @@ class ChecksTest(unittest.TestCase):
         rc, out, reasons = self.check("builds")
         self.assertEqual(rc, 1)
         self.assertEqual(out, "make is running (pid 61) (and 3 more)")
-        self.assertEqual({r["pid"]: (r["ids"], r["pids"]) for r in reasons},
-                         {61: ([SID], [50]), 62: ([TID], []), 64: ([], []), 65: ([], [])})
-        self.assertIn("an image build is running (pid 64)", [r["why"] for r in reasons])
+        self.assertEqual([r["why"] for r in reasons], ["make is running (pid 61)", "cargo is running (pid 62)",
+                                                       "an image build is running (pid 64)", "go is running (pid 65)"])
+        for pid in range(70, 106):                                                                         # each once, with their number
+            self.box.add(pid, 61, "make", ["make"])
+        self.assertEqual([r["why"] for r in self.check("builds")[2]][:2], ["make is running (37 processes)", "cargo is running (pid 62)"])
 
     def test_terminals(self):
         box = self.box
@@ -726,7 +866,14 @@ class ChecksTest(unittest.TestCase):
         box.add(43, 20, "bash", ["-bash"], tty=pts(11), front=False)
         box.claude(50, ppid=43, tty=pts(11))                               # an agent: busy.d/agents'
         box.add(51, 50, "sleep", ["sleep", "9"], tty=pts(12))              # in a terminal the agent gave it
+        for i, argv in enumerate((["btop"], ["/usr/bin/less", "x"], ["tail", "-f", "log"], ["man", "ls"])):       # they only show something
+            box.add(44 + i, 20, os.path.basename(argv[0]), argv, tty=pts(13 + i))
         self.assertEqual(self.check("terminals"), (0, "", []))
+        box.add(70, 20, "tail", ["tail", "-f", "log"], tty=pts(20))        # one that feeds a job
+        box.add(71, 20, "python3", ["python3", "importer.py"], tty=pts(20), group=70)
+        self.assertEqual([r["tty"] for r in self.check("terminals")[2]], ["/dev/pts/20"])
+        for pid in (70, 71):
+            shutil.rmtree(f"{box.proc}/{pid}")
         for pid, ppid, argv, name in ((60, 21, ["bash", "job.sh"], "bash"), (61, 22, ["vim", "x"], "vim"), (62, 20, ["sh", "-ec", "x"], "sh")):
             box.add(pid, ppid, name, argv, tty=pts(pid))
             rc, out, reasons = self.check("terminals")
@@ -753,10 +900,17 @@ class ChecksTest(unittest.TestCase):
         self.assertEqual(self.check("hold", HB_STATE=self.box.d), (0, "", []))
 
     def test_every_job_is_a_reason(self):
-        self.box.script("systemctl", '#!/bin/sh\ncase $3 in hb-backup.service|hb-restore.service) exit 0;; esac\nexit 3\n')
+        self.box.script("systemctl", """#!/bin/sh
+case "$*" in
+  "is-active hb-backup.service") echo activating; exit 3;;                 # as systemd has a oneshot unit at work
+  "is-active hb-restore.service") echo active;;
+  "is-active hb-clean.service") echo failed; exit 3;;
+  *) echo inactive; exit 3;;
+esac
+""")
         env = {"PATH": f"{self.box.d}:{os.environ['PATH']}"}
         self.assertEqual(self.check("jobs", **env), (1, "hb-backup is running", [{"why": "hb-backup is running"}, {"why": "hb-restore is running"}]))
-        self.box.script("systemctl", "#!/bin/sh\nexit 3\n")
+        self.box.script("systemctl", "#!/bin/sh\necho inactive\nexit 3\n")
         self.assertEqual(self.check("jobs", **env), (0, "", []))
 
     def test_asterisk(self):

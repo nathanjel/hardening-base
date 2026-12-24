@@ -1,13 +1,19 @@
 """Config loading: defaults manage nothing, the host file overlays them."""
+import contextlib
+import io
 import os
 import sys
 import tempfile
 import shutil
 import subprocess
+import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir, "lib"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from hbkit import config  # noqa: E402
+from tools import load_tool  # noqa: E402
 
 
 class ConfigTest(unittest.TestCase):
@@ -68,6 +74,28 @@ class ConfigTest(unittest.TestCase):
                            env={**os.environ, "HB_CONFIG": f"{d}/hb.toml"}, timeout=60)
         self.assertEqual((r.returncode, r.stdout.strip()), (2, f"fail: {d}/hb.toml: integrity.web_writable_allowed: "
                                                                "a list, not '/srv/site/uploads'"))
+
+    def test_a_checkout_that_is_its_editors(self):
+        """sudo env HB_CONFIG="$PWD/hb.toml" ./hb config check && sudo ./hb install apply: as the manual has it."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        p, tool = f"{d}/hb.toml", load_tool("config")
+        with open(p, "w") as f:
+            f.write("[ssh]\nkeys = []\n")
+        no = f"warn: {p} isn't owned by root, yet root acts on it"
+        root, theirs, out = mock.patch("os.geteuid", lambda: 0), types.SimpleNamespace(st_uid=1000, st_mode=0o100644, st_dev=1, st_ino=1), io.StringIO()
+        with root, mock.patch.object(tool.os, "stat", lambda p: theirs), contextlib.redirect_stdout(out):
+            with mock.patch.dict(os.environ, {"HB_CONFIG": p}):
+                self.assertEqual(tool.check(), 1)                             # the installed one, by another name
+                with mock.patch("os.path.samefile", lambda a, b: a == b):
+                    self.assertEqual(tool.check(), 0)
+                with mock.patch("os.path.exists", lambda p: False):           # none installed yet
+                    self.assertEqual(tool.check(), 0)
+            with mock.patch.dict(os.environ), mock.patch.object(tool.config, "path", lambda: p), \
+                    mock.patch.object(tool.config, "read_host_file", lambda: {}):
+                os.environ.pop("HB_CONFIG", None)
+                self.assertEqual(tool.check(), 1)                             # the file root's own runs read
+        self.assertEqual(out.getvalue().splitlines(), [no, f"ok: {p}", f"ok: {p}", no])
 
     def test_unknown_keys_flags_typos(self):
         data = {"harden": {"remove_acounts": []}, "extra": {}}

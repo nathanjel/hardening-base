@@ -123,10 +123,11 @@ class Box:
             case.addCleanup(lambda k=k, old=old: os.environ.pop(k) if old is None else os.environ.update({k: old}))
         self.case = case
 
-    def add(self, pid, ppid, comm, argv, tty=0, env=None, files=(), state="S", front=True, start=None, uid=None, exe=None, leader=None):
+    def add(self, pid, ppid, comm, argv, tty=0, env=None, files=(), state="S", front=True, start=None, uid=None, exe=None, leader=None,
+            group=None):
         d = f"{self.proc}/{pid}"
         os.makedirs(f"{d}/fd")
-        rest = [state, ppid, pid, leader or pid, tty, pid if front else 1] + [0] * 13 + [start or pid * 10] + [0] * 10
+        rest = [state, ppid, group or pid, leader or pid, tty, (group or pid) if front else 1] + [0] * 13 + [start or pid * 10] + [0] * 10
         for name, text in (("stat", f"{pid} ({comm}) " + " ".join(map(str, rest)) + "\n"),
                            ("status", f"Name:\t{comm}\nUid:\t" + "\t".join([str(ME if uid is None else uid)] * 4) + "\n"),
                            ("cmdline", "\0".join(argv) + "\0"),
@@ -368,6 +369,14 @@ class ClaudeTest(unittest.TestCase):
         self.assertEqual(self.one()["jobs"], 2)
         self.box.add(68, 50, "make", ["make"], env=mine)                                   # bash -c 'exec make'
         self.assertEqual(self.one()["jobs"], 3)
+        self.box.add(70, 1, "catatonit", ["catatonit", "-P"], env=mine)                    # what a command leaves for the next one
+        self.box.add(71, 1, "ssh", ["ssh: /home/alice/.ssh/cm-1 [mux]"], env=mine)
+        self.box.add(72, 1, "gpg-agent", ["/usr/bin/gpg-agent", "--homedir", "/home/alice/.gnupg", "--use-standard-socket", "--daemon"], env=mine)
+        self.assertEqual(self.one()["jobs"], 3)
+        self.box.add(73, 1, "catatonit", ["catatonit", "--", "make"], env=mine)            # a container's first process
+        self.box.add(74, 1, "ssh", ["ssh", "box", "make"], env=mine)
+        self.box.add(75, 1, "dirmngr", ["dirmngr", "--fetch-crl", "http://x"], env=mine)
+        self.assertEqual(self.one()["jobs"], 6)
 
 
 class CodexTest(unittest.TestCase):
@@ -425,6 +434,8 @@ class CodexTest(unittest.TestCase):
                  self.box.rollout(other, "task_started", source={"subagent": "review"}))
         s = self.box.look()[50]
         self.assertEqual((s["sid"], s["state"]), (TID, "working"))
+        self.box.add(60, 1, "make", ["make"], env={"CODEX_THREAD_ID": other})
+        self.assertEqual(self.box.look()[50]["jobs"], 1)
         first = "00" + TID[2:]                                            # its ID sorts before the session's
         self.own(51, self.lock(TID), self.lock(first), self.box.rollout(first, "task_complete", source={"subagent": "x"}))
         self.assertEqual(self.box.look()[51]["sid"], TID)
@@ -444,15 +455,25 @@ class CodexTest(unittest.TestCase):
             "t-error": {**base_, "status": {"type": "systemError"}},
             "t-gone": {**base_, "status": {"type": "notLoaded"}},
             "t-title": {**base_, "status": {"type": "idle"}, "ephemeral": True},
-            "t-helper": {**base_, "status": {"type": "active"}, "parentThreadId": "t-idle"}})
+            "t-gones": {**base_, "status": {"type": "active"}, "parentThreadId": "t-gone"},
+            "t-goner": {**base_, "status": {"type": "idle"}, "parentThreadId": "t-gone"},
+            "t-helped": {**base_, "status": {"type": "idle"}},
+            "t-help": {**base_, "status": {"type": "idle"}, "parentThreadId": "t-helped"},
+            "t-help2": {**base_, "status": {"type": "active"}, "parentThreadId": "t-help"}})
         self.box.add(31, 1, "codex", ["codex", "app-server", "daemon", "pid-update-loop"])
         self.own(50, args=())                                             # its window: the same session
         self.box.add(60, 30, "codex-linux-san", ["codex-linux-sandbox"], env={"CODEX_THREAD_ID": "t-idle"})
+        self.box.add(61, 30, "codex-linux-san", ["codex-linux-sandbox"], env={"CODEX_THREAD_ID": "t-help2"})
+        self.box.add(62, 61, "make", ["make"], env={"CODEX_THREAD_ID": "t-help2"})
         got = self.box.look()
         self.assertEqual({k: s["state"] for k, s in got.items()},
-                         {"t-idle": "idle", "t-busy": "working", "t-asks": "waiting", "t-input": "waiting", "t-error": "idle"})
+                         {"t-idle": "idle", "t-busy": "working", "t-asks": "waiting", "t-input": "waiting", "t-error": "idle",
+                          "t-helped": "working",                                                           # its helper's helper is
+                          "t-gones": "working"})                                                           # whose session isn't there
+        self.assertEqual((got["t-gones"]["route"], got.pop("t-gones")["noway"]), (None, "it helps a session that Codex has put away"))
         self.assertEqual({s["route"] for s in got.values()}, {"Codex's background service"})
         self.assertEqual((got["t-idle"]["jobs"], got["t-busy"]["jobs"], got["t-idle"]["name"]), (1, 0, "one"))
+        self.assertEqual(got["t-helped"]["jobs"], 1)
         self.assertIn("pong", server.asked)
         self.assertEqual(set(server.asked), {"initialize", "initialized", "thread/loaded/list", "thread/read", "pong"})   # it only looks
 

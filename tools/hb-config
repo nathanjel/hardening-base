@@ -55,7 +55,9 @@ def check():
     unknown = config.unknown_keys(data)
     if unknown:
         notes.append("unknown keys " + ", ".join(unknown))
-    if os.geteuid() == 0 and os.stat(p).st_uid != 0:
+    # a file named by HB_CONFIG is one to check before hb install copies it, and may be its editor's
+    named = os.environ.get("HB_CONFIG") and not (os.path.exists(config.SYSTEM_FILE) and os.path.samefile(p, config.SYSTEM_FILE))
+    if os.geteuid() == 0 and os.stat(p).st_uid != 0 and not named:
         notes.append(f"{p} isn't owned by root, yet root acts on it")
     if notes:
         print(f"warn: {'; '.join(notes)}")

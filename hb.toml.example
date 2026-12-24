@@ -370,7 +370,8 @@ public_login = "both"         # the public host takes a key (hb webshell key add
 
 [upgrade]
 # Nightly at start (hb-upgrade.timer, add it to install.timers), retried every 30 minutes until
-# window_end while the box is busy: a snapshot, dnf upgrade, then snap refresh and a reboot only when idle.
+# window_end while the box is busy: a snapshot, dnf upgrade, then a snap refresh when idle, and a reboot: when idle,
+# or at the window's end if only work left open is in the way (docs/PHASE6.md).
 # Debian, Ubuntu: unattended-upgrades installs (its own settings choose what), hb looks at what it did and
 # reboots when idle; release, security_only, repos, extra and after are dnf's, and no snapshot is taken.
 # hb upgrade apply moves apt-daily-upgrade.timer to 45 minutes before start (a drop-in), so what it
@@ -401,12 +402,14 @@ reboot = "idle"               # "never": hb never reboots; the check and the dig
 #                             # fails, and nothing refreshes or reboots until it is done
 snapshot_days = 3             # how long the pre-upgrade snapshots stay; 0: none (on a busy disk,
                               # where they'd hold days of deleted files: the backup is the way back)
-force_after_days = 0          # 0: never reboot while busy; N: reboot anyway once it has waited N days
+force_after_days = 0          # N: once it has waited N days, reboot even while someone types or a call is up
+                              # (not during hb upgrade hold); 0: never
 agent_grace = 15              # coding agents (Claude Code, Codex, agy) are told before a reboot; each gets at least
                               # these minutes, and may finish: the reboot waits for them until window_end
 
 [busy]
-# What busy.d counts as "someone is working": hb upgrade waits, and so do disruptive hb k8s steps.
+# What busy.d counts as "someone is working": hb upgrade waits, and so do disruptive hb k8s steps. A build, load,
+# a connection or an open editor delays a reboot only to the end of the night's window (docs/PHASE6.md).
 idle_minutes = 60             # typing in any terminal or the web shell within this long
 max_load = 2.0                # 5-minute load average
 processes = ["make", "cargo", "rustc", "cc1", "cc1plus", "go", "gradle", "mvn", "npm", "pytest", "buildkitd", "dnf", "rpm"]
