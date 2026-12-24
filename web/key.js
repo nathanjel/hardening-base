@@ -16,11 +16,15 @@
     return answer;
   }
 
+  // What to offer first. Windows draws its own window and gets both. Chrome elsewhere counts only the first
+  // hint and shows the USB key and the QR code apart; without hints it shows them together.
+  const HINTS = /Windows/.test(navigator.userAgent) ? ["security-key", "hybrid"] : [];
+
   // Any key made for this site: the USB key or phone knows which it has, so the page names none.
   async function sign(begin) {
     const c = await navigator.credentials.get({publicKey: {
       challenge: bytes(begin.challenge), rpId: begin.host, allowCredentials: [], userVerification: "required",
-      timeout: WAIT}});
+      timeout: WAIT, hints: HINTS}});
     return {id: text(c.rawId), authenticatorData: text(c.response.authenticatorData),
             clientDataJSON: text(c.response.clientDataJSON), signature: text(c.response.signature),
             userHandle: c.response.userHandle ? text(c.response.userHandle) : ""};
@@ -71,9 +75,9 @@
     const c = await navigator.credentials.create({publicKey: {
       challenge: bytes(b.challenge), rp: {id: b.host, name: b.site},
       user: {id: bytes(b.handle), name: b.user, displayName: b.user},
-      pubKeyCredParams: [{type: "public-key", alg: -7}], attestation: "none", timeout: WAIT,
+      pubKeyCredParams: [{type: "public-key", alg: -7}], attestation: "none", timeout: WAIT, hints: HINTS,
       excludeCredentials: b.known.map((id) => ({type: "public-key", id: bytes(id)})),
-      // a USB key or a phone, never this computer's own store
+      // a USB key or a phone, not this computer's own store; Windows 11 lists that all the same
       authenticatorSelection: {authenticatorAttachment: "cross-platform", residentKey: "required",
                                requireResidentKey: true, userVerification: "required"}}});
     const key = c.response.getPublicKey && c.response.getPublicKey();

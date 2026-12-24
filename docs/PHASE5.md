@@ -146,9 +146,14 @@ so the WireGuard address keeps the password and the code.
 - **Phone:** the browser shows a QR code, the phone scans it. Both need Bluetooth
   on. On Linux that takes Chrome or Edge; Firefox there knows USB keys only. The
   phone's key is usually synced, and then as safe as the account that syncs it.
-- When you add a key, the computer's own store (Windows Hello, Touch ID) isn't
-  offered, on purpose. A synced phone key can still turn up on your other
-  computers: an iPhone's on a Mac, for example, where Touch ID opens it.
+- When you add a key, the page asks for a USB key or a phone, not for the
+  computer's own store (Windows Hello, Touch ID). The browser or the system may
+  offer that all the same: Windows 11 starts with a USB key that is plugged in,
+  and "Change" there lists the phone and this computer too. Don't pick this
+  computer: such a key is only as safe as the computer. hb can't tell it from
+  the others.
+- A synced phone key can still turn up on your other computers: an iPhone's on
+  a Mac, for example, where Touch ID opens it.
 
 **Risk.** Over WireGuard, low. The public window puts your shell one password
 and one code away from anyone, so keep it short. With `public_login = "keys"` it
