@@ -18,7 +18,8 @@ add a key) and lets in only members of `hb-ssh`. From the internet it then asks
 for a code: the prompt says `Password:` (PAM's word, not ours), and you type the
 6 digits from the app, or one recovery code. From the networks in
 `ssh.key_only_from` the key alone is enough. A wrong code or any error refuses
-the login; sshd only shows the prompt to someone whose key it already accepted.
+the login without saying why; look for the reason in `sudo journalctl -t hb-totp`. sshd
+only shows the prompt to someone whose key it already accepted.
 
 **Lockout risk.** This is the phase that can lock you out, so `hb ssh apply`
 undoes itself after `ssh.revert_minutes` unless confirmed from a new session,

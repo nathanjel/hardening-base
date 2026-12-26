@@ -1,7 +1,11 @@
 """hb-totp: RFC 6238 vectors, the PAM verdict, replay and recovery codes."""
 import base64
+import contextlib
+import fcntl
 import io
 import os
+import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,7 +28,7 @@ def counted(data, text, now):
     with open(tried, "a") as f:
         f.write("x")
     return real(data, text, now)
-totp.answer, totp.locked = counted, lambda user: None
+totp.answer, totp.locked, totp.tell = counted, lambda user: None, lambda env, why: None
 totp.verify({"PAM_TYPE": "auth", "PAM_USER": "alice"}, b"000000")
 """
 RFC_SECRET = base64.b32encode(KEY).decode()
@@ -38,6 +42,13 @@ class TotpTest(unittest.TestCase):
                         or setattr(totp, "locked", old[2]))
         totp.DIR = d
         self.notes, self.locks = [], []
+        # the journal's end of the log socket: a test run leaves no line in this machine's
+        self.journal = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(self.journal.close)
+        self.journal.bind(os.path.join(d, ".log"))
+        self.journal.setblocking(False)
+        self.addCleanup(setattr, totp, "LOG_SOCKET", totp.LOG_SOCKET)
+        totp.LOG_SOCKET = os.path.join(d, ".log")
         totp.announce = lambda user, left: self.notes.append((user, left))
         totp.locked = self.locks.append
         self.now = 1111111111
@@ -165,6 +176,134 @@ class TotpTest(unittest.TestCase):
         self.addCleanup(os.environ.pop, "PAM_TYPE", None)
         os.environ.update(PAM_TYPE="auth", PAM_USER="broken")
         self.assertEqual(totp.safe_verify(), 1)
+
+    def said(self):
+        """What the journal got since the last call, each record whole but for its fixed start (checked here)."""
+        out = []
+        while True:
+            try:
+                record = self.journal.recv(4096).decode()
+            except BlockingIOError:
+                return out
+            head = f"<85>hb-totp[{os.getpid()}]: refused "                    # 85: authpriv.notice
+            self.assertEqual(record[:len(head)], head)
+            out.append(record[len(head):])
+
+    def test_the_journal_says_why(self):
+        # 26 Dec 2026: Num Lock was off, the prompt shows nothing typed, and hb-totp kept its reasons to itself
+        def refused(typed, after=0, user="alice"):
+            self.assertEqual(self.pam(typed, user=user, now=self.now + after), 1)
+            line, = self.said()
+            return line
+        n = "; wrong answer {} of 5 in 15 minutes".format
+        self.assertEqual(refused("\x1b[D\x1b[C5"), "alice: neither 6 digits nor a recovery code" + n(1))
+        self.assertEqual(refused("", 1), "alice: an empty answer" + n(2))
+        self.assertEqual(refused("000000", 2), "alice: 6 digits, but not the current code" + n(3))
+        self.assertEqual(refused("\u0661\u0662\u0663\u0664\u0665\u0666x", 3), "alice: neither 6 digits nor a recovery code" + n(4))
+        self.assertEqual(self.pam("050471"), 0)
+        self.assertEqual(self.said(), [])                                    # a good login: sshd's line is enough
+        self.assertEqual(refused("050471"), "alice: a code already used, or older than the last one used" + n(1))
+        self.assertEqual(refused("AAAAA-AAAAA", 100), "alice: not one of the recovery codes left" + n(2))
+        for i in (3, 4, 5):
+            self.assertEqual(refused("000000", 100 * i), "alice: 6 digits, but not the current code" + n(i))
+        # blocked until the oldest is 15 minutes old, not the newest; part of a second counts as one
+        self.assertEqual(refused("000000", 600.5), "alice: blocked after 5 wrong answers, for another 300 s; this one wasn't looked at")
+        totp.save("rescue", {"codes": ["x"], "last_step": 0})
+        self.assertEqual(refused("050471", user="rescue"), "rescue: 6 digits, but the account has recovery codes only" + n(1))
+        self.assertEqual(refused("050471", user="nobody"), "nobody: no code is set up for the account")
+        self.assertEqual(self.pam("050471", kind="account"), 1)
+        self.assertEqual(self.said(), [])                                    # not a login at all
+
+    def test_the_journal_never_gets_the_answer(self):
+        # the only words it may use, whatever was typed
+        words = re.compile(r"alice: (neither 6 digits nor a recovery code|6 digits, but not the current code|"
+                           r"not one of the recovery codes left|an empty answer); wrong answer 1 of 5 in 15 minutes")
+        for typed in ("hunter2-hunter2", "correct horse", "123456", "ABCDE-FGHJK", "%s%n", "\xff\0x", " ",
+                      "x\nAccepted publickey for root from 192.0.2.1 port 1"):
+            totp.save("alice", {"secret": RFC_SECRET, "codes": [], "last_step": 0})
+            self.pam(typed)
+            line, = self.said()
+            self.assertRegex(line, words)
+            self.assertEqual(words.fullmatch(line).group(), line)
+
+    def test_names_from_outside_stay_out_of_the_journal(self):
+        for user, service in (("a\nb", "sshd"), ("alice\n", "x\ny"), ("alice", "sshd")):
+            totp.verify({"PAM_TYPE": "auth", "PAM_USER": user, "PAM_SERVICE": service}, b"1", now=self.now)
+        lines = self.said()
+        self.assertEqual(lines[0], "an account name hb doesn't take (sshd): no code can be set up for it")
+        self.assertTrue(lines[1].startswith("an account name hb doesn't take: "), lines[1])
+        self.assertTrue(lines[2].startswith("alice (sshd): "), lines[2])
+
+    def test_the_log_waits_for_nothing_and_holds_nobody_up(self):
+        # Codex: syslog(3) waits for a stuck journal, and two reasons were logged while the lock was held
+        real, held = totp.tell, []
+
+        def tell(env, why):
+            with open(os.path.join(totp.DIR, ".lock")) as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)                # an error if verify still held it
+            held.append(why)
+            real(env, why)
+        sent = 1
+        while sent:                                                          # a journal that reads nothing any more: full
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:      # when a new sender's first line has no room
+                s.setblocking(False)
+                sent = 0
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        s.sendto(b"x", totp.LOG_SOCKET)
+                        sent += 1
+
+        class Careful(socket.socket):
+            def sendto(self, *args):
+                if self.getblocking():                                       # said at once, not after a wait without end
+                    raise AssertionError("a send that waits")
+                modes.append("no wait")
+                return super().sendto(*args)
+        modes = []
+        with unittest.mock.patch.object(totp, "tell", tell), unittest.mock.patch.object(totp.socket, "socket", Careful):
+            for _ in range(totp.FAIL_LIMIT + 1):
+                self.assertEqual(self.pam("000000"), 1)
+            self.assertEqual(self.pam("000000", user="nobody"), 1)
+        self.assertEqual(len(held), totp.FAIL_LIMIT + 2)
+        self.assertEqual(modes, ["no wait"] * (totp.FAIL_LIMIT + 2))
+        self.assertEqual(self.locks, ["alice"])
+        self.assertEqual(len(totp.load("alice")["fails"]), totp.FAIL_LIMIT)
+
+    def test_no_journal_at_all_changes_nothing(self):
+        totp.LOG_SOCKET = os.path.join(totp.DIR, ".gone")
+        self.assertEqual(self.pam("000000"), 1)
+        self.assertEqual(len(totp.load("alice")["fails"]), 1)
+        self.assertEqual(self.pam("050471"), 0)
+
+    def test_a_reason_that_fails_changes_nothing(self):
+        with unittest.mock.patch.object(totp, "why_not", side_effect=TypeError("in the wording")):
+            for i in range(totp.FAIL_LIMIT):
+                self.assertEqual(self.pam("000000", now=self.now + i), 1)
+        self.assertEqual(len(totp.load("alice")["fails"]), totp.FAIL_LIMIT)
+        self.assertEqual(self.locks, ["alice"])                              # the SMS goes all the same
+        t = self.now + totp.FAIL_WINDOW
+        self.assertEqual(self.pam(totp.hotp(KEY, t // 30), now=t), 0)
+
+    def test_an_error_is_named_without_its_text(self):
+        for error, want in ((OSError(28, "text with\na secret"), "the check itself failed: OSError (ENOSPC)"),
+                            (ValueError("bad secret JBSWY3DP"), "the check itself failed: ValueError")):
+            stdin = io.TextIOWrapper(io.BytesIO(b"050471\0"))
+            with unittest.mock.patch.dict(os.environ, {"PAM_TYPE": "auth", "PAM_USER": "alice", "PAM_SERVICE": "sshd"}), \
+                    unittest.mock.patch.object(sys, "stdin", stdin), unittest.mock.patch.object(totp, "save", side_effect=error):
+                self.assertEqual(totp.safe_verify(), 1)
+            self.assertEqual(self.said(), [f"alice (sshd): {want}"])
+        odd = OSError(5, "x")
+        odd.errno = []                                                       # even an error made wrong only refuses
+        with unittest.mock.patch.object(totp, "verify", side_effect=odd), \
+                unittest.mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"1"))):
+            self.assertEqual(totp.safe_verify(), 1)
+
+    def test_nothing_is_said_to_the_person(self):
+        out, err = io.StringIO(), io.StringIO()
+        with unittest.mock.patch.object(sys, "stdout", out), unittest.mock.patch.object(sys, "stderr", err):
+            for typed in ("", "000000", "word", "000000", "000000", "000000"):
+                self.pam(typed)
+        self.assertEqual(out.getvalue() + err.getvalue(), "")
 
     def test_recovery_codes_work_once(self):
         codes, hashes = totp.new_codes()

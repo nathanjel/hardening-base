@@ -233,7 +233,8 @@ the computer had a WireGuard tunnel, remove its peer too (`sudo hb wg apply`).
 | A new phone | `sudo hb totp enrol bob` again, with bob present. The old app's codes stop working |
 | A lost phone | the same, at once. Until then, bob logs in with a recovery code, or over WireGuard with his key alone |
 | Few recovery codes left (`hb totp check` warns) | `sudo hb totp codes bob`: 10 new ones, and the old ones stop working |
-| Five wrong codes | every answer is refused for 15 minutes, a right one too. Wait; a text told you it happened |
+| Five wrong codes in 15 minutes | every answer is refused, a right one too, until the first of the five is 15 minutes old. Wait; a text told you it happened |
+| A code is refused | look for the reason in `sudo journalctl -t hb-totp -n 5`: not 6 digits (Num Lock off, a password), not the current code (another entry in the app, the phone's clock), already used, or too many wrong ones. The login itself never says |
 | Codes never work | the box's clock: `timedatectl` must say "System clock synchronized: yes" (`hb totp check` warns otherwise) |
 
 Bob can't enrol himself: until he has a code, his sudo refuses him. An admin always runs `enrol`.

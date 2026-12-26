@@ -33,13 +33,21 @@ check keeps its own per account, shared by both and by parallel attempts: after
 oldest is 15 minutes old, and hb notify sends an SMS (fail) when that starts.
 A right answer clears the count.
 
+Why an answer was refused goes to the journal (sudo journalctl -t hb-totp): not a
+code at all (a password, Num Lock off), not the current code, one already used,
+too many wrong answers, an error. Never the answer itself, and nothing to whoever
+is logging in: they see a plain refusal, whatever the reason. A journal that is
+full or gone costs the line, never the login.
+
 Config ([totp] in hb.toml): issuer, the name the authenticator app shows
 (default: this host's short name).
 """
 import contextlib
 import datetime
+import errno
 import grp
 import json
+import math
 import os
 import pwd
 import re
@@ -69,6 +77,7 @@ N_CODES, LOW_CODES = 10, 3
 # and every process calling this at once (they take the same lock).
 FAIL_LIMIT, FAIL_WINDOW = 5, 15 * 60
 PATH_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin"}
+LOG_SOCKET, LOG_PRI = "/dev/log", 10 * 8 + 5            # the journal's syslog socket; authpriv.notice
 
 # RFC 4226 / 6238 and the scrypt hashes live in lib/hbkit/otp.py, shared with the web shell.
 STEP, DIGITS, DRIFT = otp.STEP, otp.DIGITS, otp.DRIFT
@@ -149,12 +158,48 @@ def answer(data, text, now):
     return False, None
 
 
-def verify(env, raw, now=None):
-    """0 lets the login through; everything else, including any error, is 1."""
+def why_not(data, text, now):
+    """Why answer() refused TEXT, for the journal: the kind of answer it was, and nothing of the answer."""
+    if re.fullmatch(r"[0-9]{6}", text):
+        if not data.get("secret"):
+            return "6 digits, but the account has recovery codes only"
+        if match_totp(data["secret"], text, 0, now) is not None:
+            return "a code already used, or older than the last one used"
+        return "6 digits, but not the current code"
+    if not text:
+        return "an empty answer"
+    return "not one of the recovery codes left" if norm_code(text) else "neither 6 digits nor a recovery code"
+
+
+def what_failed(error):
+    """The kind of error only: its text could quote what it choked on."""
+    number = errno.errorcode.get(error.errno) if isinstance(error, OSError) else None
+    return f"the check itself failed: {type(error).__name__}" + (f" ({number})" if number else "")
+
+
+def tell(env, why):
+    """One line in the journal on why a login was refused; whoever is logging in sees none of it. why() words it.
+    Best effort: called when the verdict is in and the lock is free, and a journal that is full or gone costs the
+    line, not time (syslog(3) would wait for it)."""
+    try:
+        user, service = env.get("PAM_USER", ""), env.get("PAM_SERVICE", "")
+        user = user if USER.fullmatch(user) else "an account name hb doesn't take"
+        service = f" ({service})" if re.fullmatch(r"[a-z0-9-]{1,32}", service) else ""
+        line = f"<{LOG_PRI}>hb-totp[{os.getpid()}]: refused {user}{service}: {why()}"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.setblocking(False)
+            s.sendto(line.encode(), LOG_SOCKET)
+    except Exception:  # noqa: BLE001 - the log never decides a login
+        pass
+
+
+def judge(env, raw, now, why):
+    """verify's verdict. For a refusal it leaves in the list why a function that says the reason."""
     if env.get("PAM_TYPE") != "auth":
         return 1
     user = env.get("PAM_USER", "")
     if not USER.match(user):
+        why.append(lambda: "no code can be set up for it")
         return 1
     text = raw[:512].decode("utf-8", "replace").replace("\0", "").strip()
     with lock():
@@ -162,6 +207,7 @@ def verify(env, raw, now=None):
         now = time.time() if now is None else now
         data = load(user)
         if not usable(data):
+            why.append(lambda: "no code is set up for the account")
             return 1
         # a failure from the future (the clock went back) counts as now, rather than as expired,
         # and is kept as now, so it ages from here
@@ -171,6 +217,8 @@ def verify(env, raw, now=None):
             if any(t > now for t in seen):
                 data["fails"] = fails
                 save(user, data)
+            why.append(lambda: f"blocked after {FAIL_LIMIT} wrong answers, for another "
+                               f"{math.ceil(min(fails) + FAIL_WINDOW - now)} s; this one wasn't looked at")
             return 1                       # locked: not counted, so it ends FAIL_WINDOW after the oldest
         ok, left = answer(data, text, now)
         data["fails"] = [] if ok else fails + [now]
@@ -181,7 +229,18 @@ def verify(env, raw, now=None):
         return 0
     if len(data["fails"]) == FAIL_LIMIT:
         locked(user)
+    why.append(lambda: f"{why_not(data, text, now)}; wrong answer {len(data['fails'])} of {FAIL_LIMIT}"
+                       f" in {FAIL_WINDOW // 60} minutes")
     return 1
+
+
+def verify(env, raw, now=None):
+    """0 lets the login through; everything else, including any error, is 1, with the reason in the journal."""
+    why = []
+    rc = judge(env, raw, now, why)
+    for reason in why:
+        tell(env, reason)
+    return rc
 
 
 def locked(user):
@@ -210,7 +269,8 @@ def announce(user, left):
 def safe_verify():
     try:
         return verify(os.environ, sys.stdin.buffer.read(4096))
-    except Exception:  # noqa: BLE001 - any failure refuses the login
+    except Exception as e:  # noqa: BLE001 - any failure refuses the login
+        tell(os.environ, lambda: what_failed(e))
         return 1
 
 
